@@ -1,0 +1,351 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Key is one user's API key. Only the SHA-256 of the token is stored: keys are
+// 256 random bits, so a fast hash is enough and nothing at rest can be replayed.
+type Key struct {
+	ID      string    `json:"id"`
+	Hash    string    `json:"hash"`   // hex sha256 of the full token
+	Prefix  string    `json:"prefix"` // first characters of the token, for support
+	Owner   string    `json:"owner"`  // who it belongs to, e.g. "github:octocat" once sign-in exists
+	Label   string    `json:"label,omitempty"`
+	Created time.Time `json:"created"`
+	Revoked time.Time `json:"revoked,omitzero"`
+	// Per-key overrides; 0 means the server default.
+	MaxConcurrent int   `json:"max_concurrent,omitempty"`
+	DailyTokens   int64 `json:"daily_tokens,omitempty"`
+}
+
+func (k *Key) Active() bool { return k.Revoked.IsZero() }
+
+const tokenPrefix = "sk-bitllm-"
+
+func hashToken(tok string) string {
+	h := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(h[:])
+}
+
+type keyFile struct {
+	Keys []*Key `json:"keys"`
+}
+
+// Authenticator turns a presented token into a key. KeyStore is the only one
+// today; a GitHub sign-in flow would issue keys through KeyStore.Create with
+// Owner "github:<login>" and needs no change here.
+type Authenticator interface {
+	Lookup(token string) (*Key, bool)
+}
+
+// KeyStore keeps keys in a JSON file. The admin CLI (and later the sign-up
+// flow) writes it under an flock with an atomic rename; the server only
+// reads it and reloads it when its mtime or size changes, so a revoke takes
+// effect within a second without a restart.
+type KeyStore struct {
+	path string
+
+	mu      sync.Mutex
+	byHash  map[string]*Key
+	modTime time.Time
+	size    int64
+	checked time.Time
+}
+
+func OpenKeyStore(path string) (*KeyStore, error) {
+	s := &KeyStore{path: path, byHash: map[string]*Key{}}
+	if err := s.reload(true); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *KeyStore) reload(force bool) error {
+	st, err := os.Stat(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		s.byHash = map[string]*Key{}
+		s.modTime, s.size = time.Time{}, 0
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !force && st.ModTime().Equal(s.modTime) && st.Size() == s.size {
+		return nil
+	}
+	kf, err := readKeyFile(s.path)
+	if err != nil {
+		return err
+	}
+	m := make(map[string]*Key, len(kf.Keys))
+	for _, k := range kf.Keys {
+		m[k.Hash] = k
+	}
+	s.byHash, s.modTime, s.size = m, st.ModTime(), st.Size()
+	return nil
+}
+
+func (s *KeyStore) Lookup(token string) (*Key, bool) {
+	if token == "" {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now := time.Now(); now.Sub(s.checked) >= time.Second {
+		s.checked = now
+		if err := s.reload(false); err != nil {
+			// Keep serving the last good set rather than lock everyone out.
+			logger.Error("key file reload failed", "err", err)
+		}
+	}
+	k, ok := s.byHash[hashToken(token)]
+	if !ok || !k.Active() {
+		return nil, false
+	}
+	return k, true
+}
+
+func readKeyFile(path string) (*keyFile, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &keyFile{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var kf keyFile
+	if err := json.Unmarshal(b, &kf); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &kf, nil
+}
+
+// editKeys runs fn on the key file under an exclusive lock and writes the
+// result atomically.
+func editKeys(path string, fn func(*keyFile) error) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lf.Close()
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	kf, err := readKeyFile(path)
+	if err != nil {
+		return err
+	}
+	if err := fn(kf); err != nil {
+		return err
+	}
+	return writeJSONAtomic(path, kf)
+}
+
+func writeJSONAtomic(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// CreateKey adds a key and returns it with the plaintext token, which is never
+// stored and must be shown to the user once.
+func CreateKey(path, owner, label string) (*Key, string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, "", err
+	}
+	tok := tokenPrefix + base64.RawURLEncoding.EncodeToString(raw)
+	k := &Key{
+		ID:      "k_" + randomHex(6),
+		Hash:    hashToken(tok),
+		Prefix:  tok[:len(tokenPrefix)+4],
+		Owner:   owner,
+		Label:   label,
+		Created: time.Now().UTC().Truncate(time.Second),
+	}
+	err := editKeys(path, func(kf *keyFile) error {
+		kf.Keys = append(kf.Keys, k)
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return k, tok, nil
+}
+
+func RevokeKey(path, id string) error {
+	return editKeys(path, func(kf *keyFile) error {
+		for _, k := range kf.Keys {
+			if k.ID == id {
+				if !k.Active() {
+					return fmt.Errorf("%s is already revoked", id)
+				}
+				k.Revoked = time.Now().UTC().Truncate(time.Second)
+				return nil
+			}
+		}
+		return fmt.Errorf("no key %s", id)
+	})
+}
+
+// --- usage ---
+
+type Counts struct {
+	Requests int64 `json:"requests"`
+	Input    int64 `json:"input_tokens"`
+	Output   int64 `json:"output_tokens"`
+}
+
+func (c Counts) Total() int64 { return c.Input + c.Output }
+
+// Usage counts tokens per key per UTC day. The server is its only writer; it
+// keeps the counts in memory and writes them out every few seconds and at
+// shutdown, so the admin CLI sees them a few seconds late.
+type Usage struct {
+	path string
+	keep int // days kept
+
+	mu    sync.Mutex
+	days  map[string]map[string]*Counts // "2006-01-02" -> key id -> counts
+	dirty bool
+}
+
+func day(t time.Time) string { return t.UTC().Format(time.DateOnly) }
+
+func OpenUsage(path string) (*Usage, error) {
+	u := &Usage{path: path, keep: 35, days: map[string]map[string]*Counts{}}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return u, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &u.days); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return u, nil
+}
+
+func (u *Usage) Today(id string) Counts {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if c := u.days[day(time.Now())][id]; c != nil {
+		return *c
+	}
+	return Counts{}
+}
+
+func (u *Usage) Add(id string, in, out int64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	d := day(time.Now())
+	m := u.days[d]
+	if m == nil {
+		m = map[string]*Counts{}
+		u.days[d] = m
+	}
+	c := m[id]
+	if c == nil {
+		c = &Counts{}
+		m[id] = c
+	}
+	c.Requests++
+	c.Input += in
+	c.Output += out
+	u.dirty = true
+}
+
+func (u *Usage) Flush() error {
+	u.mu.Lock()
+	if !u.dirty || u.path == "" {
+		u.mu.Unlock()
+		return nil
+	}
+	var ds []string
+	for d := range u.days {
+		ds = append(ds, d)
+	}
+	sort.Strings(ds)
+	for len(ds) > u.keep {
+		delete(u.days, ds[0])
+		ds = ds[1:]
+	}
+	var v any
+	b, err := json.Marshal(u.days)
+	if err == nil {
+		err = json.Unmarshal(b, &v) // a snapshot, so the write runs unlocked
+	}
+	u.dirty = false
+	u.mu.Unlock()
+	if err == nil {
+		err = writeJSONAtomic(u.path, v)
+	}
+	if err != nil {
+		u.mu.Lock()
+		u.dirty = true
+		u.mu.Unlock()
+	}
+	return err
+}
+
+// Snapshot returns a copy of all kept days.
+func (u *Usage) Snapshot() map[string]map[string]Counts {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	out := map[string]map[string]Counts{}
+	for d, m := range u.days {
+		out[d] = map[string]Counts{}
+		for id, c := range m {
+			out[d][id] = *c
+		}
+	}
+	return out
+}

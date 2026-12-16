@@ -1,0 +1,161 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+)
+
+// usageFields covers both API shapes: OpenAI (prompt/completion) and
+// Anthropic (input/output plus the prompt-cache counts, which are input the
+// model processed and so count against the cap).
+type usageFields struct {
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+	InputTokens      int64 `json:"input_tokens"`
+	OutputTokens     int64 `json:"output_tokens"`
+	CacheCreation    int64 `json:"cache_creation_input_tokens"`
+	CacheRead        int64 `json:"cache_read_input_tokens"`
+}
+
+// usageDoc matches a non-streamed response of either API, an OpenAI stream
+// chunk and the Anthropic message_start / message_delta events.
+type usageDoc struct {
+	Usage   *usageFields `json:"usage"`
+	Message *struct {
+		Usage *usageFields `json:"usage"`
+	} `json:"message"`
+}
+
+const (
+	maxSSELine  = 1 << 20  // longer lines are skipped, not buffered
+	maxJSONBody = 32 << 20 // non-streamed bodies past this are estimated
+)
+
+// meter reads a response body as it passes to the client and picks out the
+// token counts. It never holds the stream back: Read returns whatever the
+// upstream returned, and the meter only looks at a copy. For SSE it keeps at
+// most one partial line; for JSON it keeps the body to parse it at the end.
+type meter struct {
+	body  io.ReadCloser
+	sse   bool
+	line  []byte
+	skip  bool // inside an over-long line
+	whole []byte
+	bytes int64
+
+	reported bool
+	in, out  int64
+	onClose  func(*meter)
+	closed   bool
+}
+
+func newMeter(body io.ReadCloser, sse bool, onClose func(*meter)) *meter {
+	return &meter{body: body, sse: sse, onClose: onClose}
+}
+
+func (m *meter) Read(p []byte) (int, error) {
+	n, err := m.body.Read(p)
+	if n > 0 {
+		m.feed(p[:n])
+	}
+	return n, err
+}
+
+func (m *meter) Close() error {
+	err := m.body.Close()
+	if !m.closed {
+		m.closed = true
+		m.finish()
+		if m.onClose != nil {
+			m.onClose(m)
+		}
+	}
+	return err
+}
+
+func (m *meter) feed(b []byte) {
+	m.bytes += int64(len(b))
+	if !m.sse {
+		if len(m.whole)+len(b) <= maxJSONBody {
+			m.whole = append(m.whole, b...)
+		}
+		return
+	}
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			m.appendLine(b)
+			return
+		}
+		m.appendLine(b[:i])
+		if !m.skip {
+			m.sseLine(m.line)
+		}
+		m.line, m.skip = m.line[:0], false
+		b = b[i+1:]
+	}
+}
+
+func (m *meter) appendLine(b []byte) {
+	if m.skip {
+		return
+	}
+	if len(m.line)+len(b) > maxSSELine {
+		m.skip, m.line = true, m.line[:0]
+		return
+	}
+	m.line = append(m.line, b...)
+}
+
+func (m *meter) sseLine(l []byte) {
+	l = bytes.TrimSuffix(l, []byte("\r"))
+	data, ok := bytes.CutPrefix(l, []byte("data:"))
+	if !ok || !bytes.Contains(data, []byte(`"usage"`)) {
+		return // cheap filter: most chunks are content deltas
+	}
+	m.parse(bytes.TrimSpace(data))
+}
+
+func (m *meter) parse(b []byte) {
+	var d usageDoc
+	if json.Unmarshal(b, &d) != nil {
+		return
+	}
+	m.take(d.Usage)
+	if d.Message != nil {
+		m.take(d.Message.Usage)
+	}
+}
+
+// take keeps the largest count seen for each side. OpenAI sends usage once;
+// Anthropic sends input in message_start and a cumulative output count in
+// each message_delta, so the maximum is the final figure in both cases.
+func (m *meter) take(u *usageFields) {
+	if u == nil {
+		return
+	}
+	m.reported = true
+	m.in = max(m.in, u.PromptTokens+u.InputTokens+u.CacheCreation+u.CacheRead)
+	m.out = max(m.out, u.CompletionTokens+u.OutputTokens)
+}
+
+func (m *meter) finish() {
+	if !m.sse && len(m.whole) > 0 {
+		m.parse(m.whole)
+		m.whole = nil
+	}
+	if m.sse && len(m.line) > 0 && !m.skip {
+		m.sseLine(m.line)
+	}
+}
+
+// tokens returns what to charge. A response without usage (an upstream that
+// ignored include_usage, or a stream cut short) is charged by size at four
+// bytes per token: an overcount, since the bytes include JSON framing.
+func (m *meter) tokens() (in, out int64, estimated bool) {
+	if m.reported {
+		return m.in, m.out, false
+	}
+	return 0, m.bytes / 4, true
+}

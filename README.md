@@ -1,0 +1,160 @@
+# bitllm-gateway
+
+A public API front for one BitLLM node. It lets developers try BitLLM from
+Claude Code, Cline or any OpenAI/Anthropic client with just an API key and
+nothing installed. It is a prototype of `bitllm-plan/gateway-mvp.md` and has
+not been deployed.
+
+    user --HTTPS + key--> [TLS: Caddy / Cloudflare] --> bitllm-gateway --> bitllm node gateway (127.0.0.1:7778, --gateway-key) --> p2p network
+
+What it does:
+
+- Forwards only `POST /v1/chat/completions`, `POST /v1/completions`,
+  `POST /v1/messages` and `GET /v1/models`. The node's dashboard and account
+  endpoints (`/`, `/account`, `/members`, ...) are never reachable; they get a 404.
+- Accepts the user's key as `Authorization: Bearer <key>` or `x-api-key: <key>`,
+  strips it, and sends the node's `--gateway-key` instead. It also strips
+  `Origin`, `Referer`, `Cookie` and `X-Forwarded-*`, and sets `Host` to the
+  upstream's, because the node refuses non-local hosts and cross-origin requests.
+- Applies per-key limits: max concurrent requests (default 2) and a daily token
+  cap (default 2,000,000, resets 00:00 UTC). Tokens are counted from the
+  response `usage` in both OpenAI and Anthropic shapes, streamed or not
+  (Anthropic `cache_*_input_tokens` count as input). SSE is metered on a copy
+  as it passes through: nothing is held back. A 2xx response that carries no
+  usage is charged at 4 bytes per token, which overcounts on purpose.
+- Refuses over-limit requests with 429 and `Retry-After`, using the error shape
+  of the endpoint: Anthropic `{"type":"error","error":{"type":"rate_limit_error",...}}`
+  on `/v1/messages`, OpenAI `{"error":{"type":...,"code":"daily_token_cap"|"concurrency_limit"}}`
+  elsewhere. Anthropic shape is also used on `/v1/models` for Anthropic SDK callers.
+- Filters `/v1/models` to models whose public probe
+  (`https://data.bitllm.org/network.json`) is `ok` or `busy`. The probe file
+  is cached for 2 minutes. If it cannot be fetched, the upstream list is
+  served unfiltered and the fetch is retried after 30 seconds.
+- Keeps `tee/` models off the gateway, both in the list and in requests (400).
+  The gateway's own node does the sealing, so the gateway would see the
+  plaintext anyway (see the design doc).
+- Streams without buffering and stops the upstream request when the client
+  disconnects.
+- Logs one JSON line per request with metadata only: time, key id, method,
+  path, model, stream, status, input/output tokens, whether they were
+  estimated, cancelled, latency. Prompts and completions are never logged.
+- Serves `GET /healthz` without a key: 200 `{"ok":true}` when the upstream
+  node answers, otherwise 503. The upstream check runs at most every 5 seconds.
+
+It is a single Go binary with no dependencies outside the standard library.
+
+## Run
+
+    go build -o bitllm-gateway .          # Go 1.25+; `mise.toml` pins 1.26
+    ./bitllm-gateway key create -owner github:octocat -label "first key"
+    BITLLM_GW_UPSTREAM_KEY=<node --gateway-key> ./bitllm-gateway serve
+
+Then point a client at it:
+
+    ANTHROPIC_BASE_URL=http://127.0.0.1:8899 ANTHROPIC_AUTH_TOKEN=<key> \
+      ANTHROPIC_MODEL=deepseek-v4.1-flash-1214-uncensored claude
+    # OpenAI clients: base URL http://127.0.0.1:8899/v1, API key <key>
+
+Claude Code also sends background requests (titles, summaries) to its "small
+fast model". Set `ANTHROPIC_SMALL_FAST_MODEL` to a BitLLM model too. Those
+requests count against the same concurrency and token limits.
+
+## Admin CLI
+
+    bitllm-gateway key create -owner WHO [-label TEXT]   # prints the key once
+    bitllm-gateway key revoke ID                         # live within ~1s, no restart
+    bitllm-gateway key list                              # with today's usage
+    bitllm-gateway usage [-days N]                       # tokens per key per UTC day
+
+Every command takes `-data DIR` (env `BITLLM_GW_DATA`, default `./data`).
+
+Storage is two JSON files, chosen over SQLite to keep a stdlib-only single
+binary:
+
+- `keys.json` (mode 0600) holds the SHA-256 of each key, never the key itself.
+  Keys are 256 random bits, so a fast hash is enough. Writers (the CLI, and later
+  sign-up) hold an `flock` and replace the file atomically. The server only
+  reads it and reloads it when its mtime or size changes. Each key can override
+  the defaults with `max_concurrent` / `daily_tokens` (edit by hand for now).
+- `usage.json` is written only by the server: every 5 seconds and at shutdown.
+  It keeps 35 days, so the CLI sees counts up to about 5 seconds late.
+
+**Sign-in seam:** the proxy authenticates through the `Authenticator`
+interface (`store.go`). GitHub sign-in should be a separate small handler or
+service that checks the account (age, one key per account) and calls
+`CreateKey(path, "github:<login>", ...)`, then shows the key once. Nothing in
+the proxy needs to change. Revoking a key is also how a bitllm-guard ban is
+applied.
+
+## Config
+
+| flag | env | default |
+|---|---|---|
+| `-listen` | `BITLLM_GW_LISTEN` | `127.0.0.1:8899` |
+| `-upstream` | `BITLLM_GW_UPSTREAM` | `http://127.0.0.1:7778` |
+| `-upstream-key` | `BITLLM_GW_UPSTREAM_KEY` | empty (use the env var; flags show in `ps`) |
+| `-max-concurrent` | `BITLLM_GW_MAX_CONCURRENT` | `2` |
+| `-daily-tokens` | `BITLLM_GW_DAILY_TOKENS` | `2000000` |
+| `-network-json` | `BITLLM_GW_NETWORK_JSON` | `https://data.bitllm.org/network.json` (empty = no filter) |
+| `-network-ttl` | | `2m` |
+| `-data` | `BITLLM_GW_DATA` | `./data` |
+
+## Tests
+
+    go test -race ./...
+
+The unit tests run against a fake upstream (httptest). They cover:
+
+- auth, both key headers, revocation, and that the upstream sees its own key
+- the route allowlist and refusal of `tee/` models
+- usage counting for OpenAI and Anthropic, streamed and not, including a usage
+  chunk split across writes and CRLF framing
+- the estimate when a response carries no usage
+- that streams are not buffered and that client cancellation reaches the upstream
+- the daily cap and the concurrency cap, each in both error shapes
+- model filtering, network.json caching and the unfiltered fallback
+- health, and that keys are hashed at rest and usage survives a restart
+
+## Known limitation: every gateway user is one peer
+
+All requests through the gateway reach hosts from the gateway node's one
+peer id. Hosts cannot tell gateway users apart, so:
+
+1. per-peer quotas and open slots on hosts treat all gateway users as one client;
+2. one abusive key can get the gateway node banned by the abuse guard
+   network-wide, which cuts off every gateway user;
+3. hosts cannot ban an individual abuser.
+
+The MVP's answer is option A from the design doc. The gateway enforces its own
+per-key limits here, a bitllm-guard verdict becomes a key revoke, and the
+gateway node is invited or exempted on our own servers (ring, Studio). Other
+hosts see it as one heavy member. A real fix needs a protocol change: either a
+per-key pseudonym that hosts can quota and deny (option B), or a node id per
+key (option C, rejected).
+
+Users must also be told that the gateway, and the host for non-tee models, can
+read their requests. For privacy or volume, they should run their own node.
+
+## Left for production
+
+- **TLS:** put Caddy (`gw.bitllm.org { reverse_proxy 127.0.0.1:8899 }`) or a
+  Cloudflare tunnel in front. Disable response buffering for SSE (Caddy streams
+  by default; on Cloudflare use a tunnel or check that SSE is not buffered).
+  Set a long proxy read timeout for streamed answers.
+- **Sign-up:** GitHub OAuth, minimum account age, one key per account, and a
+  "key shown once" page on bitllm.org.
+- **Deploy:** a small VPS, not seed1/seed2. Run a normal `bitllm` node there
+  with `--gateway 127.0.0.1:7778 --gateway-key …`, with this binary under
+  systemd, and invite the node or exempt it on our own hosts.
+- **Abuse:** apply bitllm-guard verdicts per key (auto-revoke). The guard rules
+  are not ported here.
+- **Usage limits:** limits are per process, so one instance only, or move
+  counters to a shared store. The cap is checked before a request, so one
+  request can overshoot it. Usage reported only at the end of a stream is
+  counted when the stream ends. Concurrency 429s are immediate and not queued.
+- **Upstream errors** pass through in the node's `{"error":{"message":...}}`
+  shape, even on `/v1/messages`.
+- `/v1/messages/count_tokens` is not offered, because the node does not serve
+  it.
+- Metrics and alerting (the logs are JSON lines on stdout, ready for journald
+  or Loki).
