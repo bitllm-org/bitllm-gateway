@@ -25,6 +25,9 @@ type Work struct {
 	DurMS     int64     `json:"dur_ms"`            // request start to last byte
 	TokS      float64   `json:"tok_s,omitempty"`   // output tokens per second after the first token (streams only)
 	Canceled  bool      `json:"canceled,omitempty"`
+	// Price: what the buyer was charged per million tokens, on a pass-through
+	// model. The provider is paid this, whatever it has changed its price to since.
+	Price *Price `json:"price,omitempty"`
 }
 
 // measure fills the timing fields from a finished meter.

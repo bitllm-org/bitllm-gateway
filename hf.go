@@ -28,16 +28,23 @@ type HFWeights struct {
 	Revision string `json:"revision"` // resolved to a commit
 	Hash     string `json:"weights_sha256"`
 	Files    int    `json:"files"`
+	Adapter  string `json:"adapter,omitempty"` // a LoRA served on top, org/name@commit
 }
 
-func (h HFWeights) String() string { return h.Repo + "@" + h.Revision }
+func (h HFWeights) String() string {
+	s := h.Repo + "@" + h.Revision
+	if h.Adapter != "" {
+		s += "+" + h.Adapter
+	}
+	return s
+}
 
 func parseHF(s string) (repo, rev string, err error) {
 	repo, rev, _ = strings.Cut(strings.TrimSpace(s), "@")
 	if rev == "" {
 		rev = "main"
 	}
-	if strings.Count(repo, "/") != 1 || strings.ContainsAny(repo+rev, " ?#\\\n") || len(repo) > 200 || len(rev) > 100 {
+	if strings.Count(repo, "/") != 1 || strings.ContainsAny(repo+rev, " +?#\\\n") || len(repo) > 200 || len(rev) > 100 {
 		return "", "", fmt.Errorf("weights must be a Hugging Face repo as org/name@revision, e.g. OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored@fd9ada7")
 	}
 	return repo, rev, nil
@@ -86,7 +93,25 @@ func (c *HFChecker) get(ctx context.Context, path string, v any) error {
 // model loads: those in model.safetensors.index.json when there is one
 // (a repo may also carry a patch or an adapter the engine does not load),
 // else every weight file.
+//
+// "base@rev+adapter@rev" is a public LoRA served on public base weights.
+// Its hash covers both, so it never counts as the base model's weights.
 func (c *HFChecker) Check(ctx context.Context, spec string) (HFWeights, error) {
+	base, adapter, both := strings.Cut(spec, "+")
+	w, err := c.checkRepo(ctx, base)
+	if err != nil || !both {
+		return w, err
+	}
+	a, err := c.checkRepo(ctx, adapter)
+	if err != nil {
+		return HFWeights{}, fmt.Errorf("adapter %s: %w", adapter, err)
+	}
+	h := sha256.Sum256([]byte(w.Hash + "+" + a.Hash))
+	w.Hash, w.Adapter, w.Files = hex.EncodeToString(h[:]), a.String(), w.Files+a.Files
+	return w, nil
+}
+
+func (c *HFChecker) checkRepo(ctx context.Context, spec string) (HFWeights, error) {
 	repo, rev, err := parseHF(spec)
 	if err != nil {
 		return HFWeights{}, err

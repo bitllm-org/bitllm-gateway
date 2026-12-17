@@ -290,6 +290,9 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 			p := ms.Pay[k.lane]
 			if ms.PassThrough {
 				p = ms.Sell
+				if w.Price != nil {
+					p = *w.Price
+				}
 			}
 			c := min(w.Cached, w.In)
 			l.USD += (float64(w.In-c)*p.In + float64(c)*p.Cached + float64(w.Out)*p.Out) / 1e6
@@ -464,9 +467,13 @@ func prepareStatement(data, specPath, node string, to time.Time) (Statement, *Le
 	if err != nil {
 		return Statement{}, nil, "", err
 	}
-	if ob, err := OpenOfferBook(filepath.Join(data, "offers.json")); err == nil {
-		spec = withOffers(spec, ob.List())
+	// A book that cannot be read must stop the run: without its offers their
+	// work would count as "not a model of this pool" and be forfeited.
+	ob, err := OpenOfferBook(filepath.Join(data, "offers.json"))
+	if err != nil {
+		return Statement{}, nil, "", err
 	}
+	spec = withOffers(spec, ob.All())
 	ledgerPath := filepath.Join(data, "payouts-ledger.json")
 	ledger, err := loadLedger(ledgerPath)
 	if err != nil {
@@ -500,6 +507,9 @@ func prepareStatement(data, specPath, node string, to time.Time) (Statement, *Le
 				owners[n.Node] = [2]string{o.Owner, o.Name}
 			}
 		}
+	}
+	for node, addr := range ob.PayTo() { // signed by the node itself: wins over the linked account
+		owners[node] = [2]string{addr, owners[node][1]}
 	}
 	st := BuildStatement(spec, work, to, audits, owners, ledger.Settled)
 	return st, ledger, ledgerPath, nil

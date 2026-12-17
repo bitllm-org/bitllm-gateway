@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,6 +25,9 @@ func fakeHF(t *testing.T) *httptest.Server {
 				map[string]any{"rfilename": "b.safetensors", "lfs": map[string]any{"sha256": strings.Repeat("b", 64)}},
 				map[string]any{"rfilename": "edit.safetensors", "lfs": map[string]any{"sha256": strings.Repeat("e", 64)}},
 			}})
+		case strings.HasPrefix(r.URL.Path, "/api/models/org/lora/revision/"):
+			json.NewEncoder(w).Encode(map[string]any{"sha": "def456", "siblings": []any{
+				map[string]any{"rfilename": "adapter_model.safetensors", "lfs": map[string]any{"sha256": strings.Repeat("c", 64)}}}})
 		case r.URL.Path == "/org/model/raw/abc123/model.safetensors.index.json":
 			json.NewEncoder(w).Encode(map[string]any{"weight_map": map[string]string{"x": "a.safetensors", "y": "b.safetensors", "z": "a.safetensors"}})
 		default:
@@ -56,5 +58,14 @@ func TestHFChecker(t *testing.T) {
 	if _, err := c.Check(context.Background(), "not-a-repo"); err == nil {
 		t.Fatal("bad name accepted")
 	}
-	_ = fmt.Sprint
+	// a LoRA on public base weights: both public, and not the base's hash
+	l, err := c.Check(context.Background(), "org/model@main+org/lora@main")
+	if err != nil || l.Hash == w.Hash || l.String() != "org/model@abc123+org/lora@def456" {
+		t.Fatalf("adapter: %+v %v", l, err)
+	}
+	for _, bad := range []string{"org/model@main+org/private@main", "org/model@main+", "org/model@main+org/lora@main+org/lora@main"} {
+		if _, err := c.Check(context.Background(), bad); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
 }

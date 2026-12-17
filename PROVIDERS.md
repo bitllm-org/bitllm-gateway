@@ -9,11 +9,16 @@ https://bitllm.org/llms-share.txt. Use `--announce` with your public address. Ch
 network sees you: `curl -s 127.0.0.1:7778/v1/models?peers=1` should list your node id under the
 model.
 
-## 2. Set where you are paid
+## 2. Let the pool's paid requests through
 
-Link your node to the Ethereum address that should receive USDC:
-`bitllm account link` (see the BitLLM README). Payouts go to that address; until it is linked
-they are listed by node id.
+All of the pool's buyers reach you from one node, the pool's. To your node that looks like one
+user, so your free daily quota would stop it. Restart your node with
+
+    --paid-peer <pool_node>
+
+where `pool_node` is in `GET https://api.bitllm.org/providers`. Its requests then skip your free
+limits and go first in the queue; your free users are served as before. The pool never sends you
+free requests. (Needs a BitLLM release newer than v0.8.21.)
 
 ## 3. Offer the model to the pool
 
@@ -21,18 +26,25 @@ they are listed by node id.
     bitllm-gateway provider -identity ~/.bitllm/identity.key \
       -model <model name as your node announces it> \
       -weights <org>/<repo>@<commit> \
-      -in 0.30 -cached 0.02 -out 1.20 -brand <your name>
+      -in 0.30 -cached 0.02 -out 1.20 -brand <your name> \
+      -pay-to 0x<your address>
+
+**`-pay-to`** is where you are paid: an address that can receive USDC on Base. It is signed with the
+offer, so only your node can change it, and it covers all models of that node. Check it twice: a
+transfer to a wrong address cannot be undone. Without it, payouts go to the account your node is
+linked to, if any.
 
 **Open weights only.** `-weights` names the public Hugging Face repo of exactly what you serve,
 fine-tunes and uncensored edits included. The pool reads the repo's metadata (no download),
 computes the BitLLM weights hash over the files in `model.safetensors.index.json` (the same hash
 `bitllm hash-model` prints for a copy of them) and shows the repo to buyers. Weights nobody can
-fetch are not listed.
+fetch, gated repos included, are not listed. A public LoRA on public base weights is written
+`<org>/<base>@<commit>+<org>/<adapter>@<commit>`.
 
 The offer is signed with your node's own key (the node id is the public key), so nothing has to
 be registered. The pool lists it when the signature verifies, the offer is fresh (signed in the
 last 10 minutes), the network shows your node serving the model, and the weights repo is public. Re-run to change the price;
-add `-withdraw` to leave. `GET https://api.bitllm.org/providers` lists current offers.
+add `-withdraw` to leave (work already done is still paid, at the price it was sold at). `GET https://api.bitllm.org/providers` lists current offers.
 
 Buyers pay exactly your price per million tokens. The pool keeps 1% of their top-ups, never a
 markup on your tokens. Free tokens are never spent on your models.
@@ -50,7 +62,7 @@ Nothing is decided by hand. It follows from what can be checked:
 A failed spot check forfeits everything not yet paid. Once anyone else serves the same weights,
 the two of you can score each other and you move to the first row.
 
-Payouts: weekly, in USDC, to your linked address, with a statement of the tokens you served
+Payouts: weekly, in USDC on Base, to your `-pay-to` address, from $1, with a statement of the tokens you served
 (measured per request by the pool). Each job also has a receipt your node signed: compare.
 
 ## 5. Abuse

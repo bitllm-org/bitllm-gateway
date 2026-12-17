@@ -119,7 +119,7 @@ func serve(args []string) error {
 	freePoolF := fs.Int64("free-pool", 0, "free tokens per UTC day for all keys together; 0 = no shared cap")
 	adminF := fs.String("admin", "127.0.0.1:8896", "admin listener (unmatched payments); never expose it through the tunnel")
 	guardF := fs.String("guard-verdicts", "", "the ring guard's verdicts.jsonl: suspend the key behind a ban of -pool-node")
-	poolNode := fs.String("pool-node", "", "peer id of the node this gateway sends through (for -guard-verdicts)")
+	poolNode := fs.String("pool-node", "", "peer id of the node this gateway sends through (for -guard-verdicts, and shown to providers)")
 	specF := fs.String("spec", env("BITLLM_GW_SPEC", ""), "pool spec (see pool.example.json): offer only its standard models; empty = every model the node offers")
 	fs.Parse(args)
 
@@ -138,7 +138,7 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	g := NewGateway(Config{Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily, PaidConcurrent: *paidConc},
+	g := NewGateway(Config{PoolNode: *poolNode, Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily, PaidConcurrent: *paidConc},
 		keys, usage, NewProbes(*netURL, *ttl))
 	if *openSignup {
 		g.signup = NewSignup(filepath.Join(*data, "keys.json"), *ipHeader)

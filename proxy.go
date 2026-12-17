@@ -33,6 +33,9 @@ type Config struct {
 	// MinFreeOutput: a free request must leave at least this many tokens
 	// for the answer (0 = 64).
 	MinFreeOutput int64
+	// PoolNode: peer id of the node requests go out through, shown to
+	// providers so they can exempt it from their free limits.
+	PoolNode string
 }
 
 type Gateway struct {
@@ -232,7 +235,7 @@ func (g *Gateway) authenticate(r *http.Request) (*Key, bool) {
 }
 
 // chargePaid bills the part of a request that went past the free daily cap.
-func (g *Gateway) chargePaid(key, model string, freeLeft, in, cached, out int64) {
+func (g *Gateway) chargePaid(key string, p Price, freeLeft, in, cached, out int64) {
 	if g.billing == nil || in+out == 0 {
 		return
 	}
@@ -241,7 +244,7 @@ func (g *Gateway) chargePaid(key, model string, freeLeft, in, cached, out int64)
 		return
 	}
 	frac := float64(over) / float64(in+out)
-	g.billing.Charge(key, int64(float64(g.billing.CostAt(g.sellPrice(model), in, cached, out))*frac+0.5))
+	g.billing.Charge(key, int64(float64(g.billing.CostAt(p, in, cached, out))*frac+0.5))
 }
 
 // sp is the spec in force (nil: every model the node offers).
@@ -270,9 +273,11 @@ func (g *Gateway) listedTEE(model string) bool {
 
 // sellPrice is what buyers pay for a model: the spec's price, else the
 // gateway's defaults.
-func (g *Gateway) sellPrice(model string) Price {
-	if g.sp() != nil {
-		if m := g.sp().Models[model]; m != nil && (m.Sell.In > 0 || m.Sell.Out > 0) {
+func (g *Gateway) sellPrice(model string) Price { return g.sellPriceIn(g.sp(), model) }
+
+func (g *Gateway) sellPriceIn(sp *PoolSpec, model string) Price {
+	if sp != nil {
+		if m := sp.Models[model]; m != nil && (m.Sell.In > 0 || m.Sell.Out > 0) {
 			return m.Sell
 		}
 	}
@@ -451,18 +456,28 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// One spec for the whole request: an offer withdrawn or repriced while it
+	// runs must not change what the buyer pays or lose the provider its work.
+	sp := g.sp()
 	kept := cands[:0]
 	for _, c := range cands {
+		if sp != nil && sp.Models[c] == nil {
+			continue // withdrawn just now
+		}
 		if !teeModel(c) || g.listedTEE(c) {
 			kept = append(kept, c)
 		}
 	}
-	if cands = kept; len(cands) == 0 {
+	if cands = kept; len(cands) == 0 && !teeModel(meta.Model) {
+		apiError(w, r, http.StatusServiceUnavailable, "upstream", "no provider offers this model right now")
+		return
+	}
+	if len(cands) == 0 {
 		apiError(w, r, http.StatusBadRequest, "invalid",
 			"tee/ models are not offered through the public gateway: the gateway would see the plaintext. Use your own node for end-to-end sealed requests")
 		return
 	}
-	freeOK := g.sp() == nil || g.sp().Models[cands[0]].Free
+	freeOK := sp == nil || sp.Models[cands[0]].Free
 
 	if !g.acquire(k.ID, maxConc) {
 		w.Header().Set("Retry-After", "2")
@@ -521,7 +536,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if paid && g.billing != nil {
 		var worst Price
 		for _, c := range cands {
-			p := g.sellPrice(c)
+			p := g.sellPriceIn(sp, c)
 			worst.In, worst.Out = max(worst.In, p.In), max(worst.Out, p.Out)
 		}
 		avail := g.billing.Available(k.ID)
@@ -565,17 +580,21 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		in, out, estimated := m.tokens()
 		total := in + out
 		free := min(total, reserved)
-		if g.sp() != nil && !g.sp().Models[served].Free {
+		if sp != nil && !sp.Models[served].Free {
 			free = 0 // a fallback to a partner's model is never free
 		}
 		g.usage.Add(k.ID, in, out)
 		g.ipUsage.Add(ip, free, 0)
 		g.free.add(time.Now(), free)
-		g.chargePaid(k.ID, served, free, in, m.cached, out)
+		price := g.sellPriceIn(sp, served)
+		g.chargePaid(k.ID, price, free, in, m.cached, out)
 		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
 		if total > 0 {
 			wk := Work{TS: start.UTC(), Key: k.ID, Model: served, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
 				Estimated: estimated, Stream: meta.Stream, Canceled: rec.Canceled}
+			if sp != nil && sp.Models[served].PassThrough {
+				wk.Price = &price
+			}
 			wk.measure(start, m)
 			rec.TTFTms, rec.TokS = wk.TTFTms, wk.TokS
 			g.work.Add(wk)
@@ -587,7 +606,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		provider = ""
 		last := i == len(cands)-1
 		net, peerID := cand, ""
-		if sp := g.sp(); sp != nil {
+		if sp != nil {
 			if ms := sp.Models[cand]; ms != nil && ms.NetModel != "" {
 				net, peerID = ms.NetModel, ms.Peer
 			}
@@ -617,8 +636,8 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 					resp.Header.Del(h)
 				}
 			}
-			if g.sp() != nil {
-				if ms := g.sp().Models[cand]; ms != nil && ms.Brand != "" {
+			if sp != nil {
+				if ms := sp.Models[cand]; ms != nil && ms.Brand != "" {
 					resp.Header.Set("X-Pool-Provider", ms.Brand)
 				}
 			}

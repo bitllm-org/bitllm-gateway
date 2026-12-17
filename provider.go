@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -114,7 +115,8 @@ type Offer struct {
 	Model    string `json:"model"` // the model's name on the network
 	Price    Price  `json:"price_usd_per_m"`
 	Brand    string `json:"brand,omitempty"`
-	Weights  string `json:"weights"` // public Hugging Face repo of the exact weights served, org/name@revision
+	Weights  string `json:"weights"`          // public Hugging Face repo of the exact weights served, org/name@revision
+	PayTo    string `json:"pay_to,omitempty"` // EVM address paid in USDC for all of this node's work; empty = the one given before, else the node's linked account
 	Withdraw bool   `json:"withdraw,omitempty"`
 	TS       int64  `json:"ts"`
 	Sig      string `json:"sig"` // base64 Ed25519 signature by the node key over Message()
@@ -123,8 +125,18 @@ type Offer struct {
 }
 
 func (o *Offer) Message() []byte {
-	return fmt.Appendf(nil, "bitllm-pool-offer v2\nnode=%s\nmodel=%s\nin=%g\ncached=%g\nout=%g\nbrand=%s\nweights=%s\nwithdraw=%t\nts=%d\n",
-		o.Node, o.Model, o.Price.In, o.Price.Cached, o.Price.Out, o.Brand, o.Weights, o.Withdraw, o.TS)
+	return fmt.Appendf(nil, "bitllm-pool-offer v3\nnode=%s\nmodel=%s\nin=%g\ncached=%g\nout=%g\nbrand=%s\nweights=%s\npay_to=%s\nwithdraw=%t\nts=%d\n",
+		o.Node, o.Model, o.Price.In, o.Price.Cached, o.Price.Out, o.Brand, o.Weights, o.PayTo, o.Withdraw, o.TS)
+}
+
+// validPayTo: a 0x address of 20 bytes, not the zero address (USDC refuses
+// transfers to it, so a payout there could never settle).
+func validPayTo(s string) bool {
+	if len(s) != 42 || !strings.HasPrefix(s, "0x") {
+		return false
+	}
+	b, err := hex.DecodeString(s[2:])
+	return err == nil && !bytes.Equal(b, make([]byte, 20))
 }
 
 func verifyNodeSig(node string, msg []byte, sig string) error {
@@ -168,7 +180,31 @@ func OpenOfferBook(path string) (*OfferBook, error) {
 	return ob, nil
 }
 
+// List is the offers buyers can use now.
 func (ob *OfferBook) List() []*Offer {
+	out := []*Offer{}
+	for _, o := range ob.All() {
+		if !o.Withdraw {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// PayTo maps a node to the address its newest offer naming one gave.
+func (ob *OfferBook) PayTo() map[string]string {
+	to, at := map[string]string{}, map[string]int64{}
+	for _, o := range ob.All() {
+		if o.PayTo != "" && o.TS >= at[o.Node] {
+			to[o.Node], at[o.Node] = o.PayTo, o.TS
+		}
+	}
+	return to
+}
+
+// All also has withdrawn offers: work done before the withdrawal is still
+// owed, and payouts need the offer's terms to pay it.
+func (ob *OfferBook) All() []*Offer {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	out := make([]*Offer, 0, len(ob.m))
@@ -194,6 +230,9 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 	if o.Model == "" || len(o.Model) > 200 || len(o.Brand) > 60 || strings.ContainsAny(o.Model+o.Brand, "\n\x00@") {
 		return errors.New("bad model or brand name")
 	}
+	if o.PayTo != "" && !validPayTo(o.PayTo) {
+		return errors.New("pay_to must be a 0x... EVM address that can receive USDC on Base")
+	}
 	if !o.Withdraw {
 		if o.Price.In < 0 || o.Price.Cached < 0 || o.Price.Out <= 0 || o.Price.In > 1000 || o.Price.Out > 1000 {
 			return errors.New("price must be USD per million tokens, output above 0 and at most 1000")
@@ -215,13 +254,20 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	name := offerName(o.Model, o.Node)
-	if old := ob.m[name]; old != nil && old.TS >= o.TS {
+	old := ob.m[name]
+	if old != nil && old.TS >= o.TS {
 		return errors.New("a newer offer from this node for this model is already in place")
 	}
-	if o.Withdraw {
-		delete(ob.m, name)
-	} else {
+	if old != nil && o.PayTo == "" {
+		o.PayTo = old.PayTo
+	}
+	switch {
+	case !o.Withdraw:
 		ob.m[name] = o
+	case old != nil: // keep its terms: earlier work is still owed
+		gone := *old
+		gone.Withdraw, gone.TS, gone.PayTo = true, o.TS, o.PayTo
+		ob.m[name] = &gone
 	}
 	list := make([]*Offer, 0, len(ob.m))
 	for _, x := range ob.m {
@@ -284,7 +330,7 @@ func (g *Gateway) serveProviders(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch {
 	case r.Method == "GET" && r.URL.Path == "/providers":
-		json.NewEncoder(w).Encode(map[string]any{"offers": g.offers.List(),
+		json.NewEncoder(w).Encode(map[string]any{"offers": g.offers.List(), "pool_node": g.cfg.PoolNode,
 			"how": "POST /providers/offer with an offer signed by your node key; see `bitllm-gateway provider -h`"})
 	case r.Method == "POST" && r.URL.Path == "/providers/offer":
 		var o Offer
@@ -302,7 +348,13 @@ func (g *Gateway) serveProviders(w http.ResponseWriter, r *http.Request) {
 		}
 		g.refreshSpec()
 		logger.Info("provider offer", "node", o.Node, "model", o.Model, "withdraw", o.Withdraw, "in", o.Price.In, "out", o.Price.Out)
-		json.NewEncoder(w).Encode(map[string]any{"ok": true, "listed_as": offerName(o.Model, o.Node), "withdrawn": o.Withdraw})
+		res := map[string]any{"ok": true, "listed_as": offerName(o.Model, o.Node), "withdrawn": o.Withdraw}
+		if to := g.offers.PayTo()[o.Node]; to != "" {
+			res["pay_to"] = to
+		} else {
+			res["pay_to_missing"] = "no pay_to address: earnings are kept until you sign an offer with one (-pay-to 0x...) or link the node to an account"
+		}
+		json.NewEncoder(w).Encode(res)
 	case r.Method == "POST" && r.URL.Path == "/providers/report":
 		var rp AbuseReport
 		if json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&rp) != nil {
@@ -472,6 +524,7 @@ func providerCmd(args []string) error {
 	out := fs.Float64("out", 0, "offer: USD per million output tokens")
 	brand := fs.String("brand", "", "offer: name shown to buyers")
 	weights := fs.String("weights", "", "offer: the public Hugging Face repo of the exact weights you serve, org/name@revision")
+	payTo := fs.String("pay-to", "", "offer: your 0x address, paid weekly in USDC on Base for all of this node's work (default: the one you gave before, else the account the node is linked to)")
 	withdraw := fs.Bool("withdraw", false, "offer: take the model off this pool")
 	report := fs.Bool("report", false, "report abuse instead of making an offer")
 	at := fs.String("at", "", "report: when the request started (RFC 3339)")
@@ -481,11 +534,12 @@ func providerCmd(args []string) error {
 		fmt.Fprint(os.Stderr, `bitllm-gateway provider: join a pool or report abuse, signed with your node key.
 
   offer:   bitllm-gateway provider -model lyber/deepseek-v4.1-flash-1214-abliterated -in 0.3 -cached 0.02 -out 1.2 -brand lyber \
+             -pay-to 0x<your address> \
              -weights <org>/<repo>@<commit>   (the public Hugging Face repo of exactly what you serve)
   remove:  bitllm-gateway provider -model ... -withdraw
   report:  bitllm-gateway provider -report -at 2026-12-18T10:04:00Z -category fraud_malware -reason "phishing kit"
 
-Payouts go to the address your node is claimed by (bitllm account link). The pool checks that the
+Payouts go to -pay-to (USDC on Base), or without it to the account your node is linked to. The pool checks that the
 network shows your node serving the model. Flags:
 `)
 		fs.PrintDefaults()
@@ -512,7 +566,7 @@ network shows your node serving the model. Flags:
 			fs.Usage()
 			return errors.New("-model is required")
 		}
-		o := &Offer{Node: node, Model: *model, Price: Price{In: *in, Cached: *cached, Out: *out}, Brand: *brand, Weights: *weights, Withdraw: *withdraw, TS: now}
+		o := &Offer{Node: node, Model: *model, Price: Price{In: *in, Cached: *cached, Out: *out}, Brand: *brand, Weights: *weights, PayTo: *payTo, Withdraw: *withdraw, TS: now}
 		o.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, o.Message()))
 		path, body = "/providers/offer", o
 	}

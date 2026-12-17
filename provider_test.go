@@ -133,6 +133,57 @@ func TestSelfServiceProvider(t *testing.T) {
 	}
 }
 
+const payA, payB = "0x1111111111111111111111111111111111111111", "0x2222222222222222222222222222222222222222"
+
+// A provider only types its address: it is signed with the offer, survives
+// a price change, and wins over the linked account. Work already done is
+// paid at the price it was sold at, also after the offer is gone.
+func TestOfferPayTo(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "offers.json")
+	ob, _ := OpenOfferBook(path)
+	_, key, _ := ed25519.GenerateKey(nil)
+	node := nodeID(key.Public().(ed25519.PublicKey))
+	now := time.Now()
+	accept := func(o *Offer) error {
+		o.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, o.Message()))
+		return ob.Accept(o, now, func(string, string) bool { return true }, func(string) (HFWeights, error) { return HFWeights{Hash: "h"}, nil })
+	}
+	offer := func(out float64, payTo string, age time.Duration) *Offer {
+		o := signedOffer(key, "tee/x", Price{Out: out}, "acme", now.Add(-age))
+		o.PayTo = payTo
+		return o
+	}
+	for _, bad := range []string{"0x123", "acme.eth", "0x" + strings.Repeat("0", 40), "0x" + strings.Repeat("g", 40)} {
+		if accept(offer(1, bad, 9*time.Minute)) == nil {
+			t.Fatalf("accepted pay_to %q", bad)
+		}
+	}
+	if err := accept(offer(4, payA, 8*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	swapped := offer(4, payA, 7*time.Minute)
+	swapped.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, swapped.Message()))
+	swapped.PayTo = payB // changed after signing
+	if ob.Accept(swapped, now, func(string, string) bool { return true }, nil) == nil {
+		t.Fatal("accepted a pay_to the node did not sign")
+	}
+	if err := accept(offer(9, "", 6*time.Minute)); err != nil || ob.PayTo()[node] != payA {
+		t.Fatalf("price change lost the address: %v %v", err, ob.PayTo())
+	}
+	gone := offer(0, "", 5*time.Minute)
+	gone.Withdraw = true
+	if err := accept(gone); err != nil || len(ob.List()) != 0 {
+		t.Fatalf("withdraw: %v %d", err, len(ob.List()))
+	}
+	ob, _ = OpenOfferBook(path) // as the payout run reads it
+	to := now.Add(24 * time.Hour)
+	work := []Work{{TS: now, Model: offerName("tee/x", node), Provider: node, Out: 1_000_000, Price: &Price{Out: 4}}}
+	st := BuildStatement(withOffers(&PoolSpec{HoldbackDays: 14}, ob.All()), work, to, nil, map[string][2]string{node: {ob.PayTo()[node]}}, nil)
+	if st.PayTo[payA] != 4 || st.Total[statusForfeited] != 0 {
+		t.Fatalf("owed %v forfeited %v", st.PayTo, st.Total[statusForfeited])
+	}
+}
+
 // Trust follows what can be checked: the pool's standard weights are
 // spot-checked, unknown weights are paid on time alone, TEE at once.
 func TestOfferTrustTiers(t *testing.T) {

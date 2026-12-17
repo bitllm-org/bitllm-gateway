@@ -129,3 +129,24 @@ func TestSettleRetriesOnlyWhatNeverLeft(t *testing.T) {
 		t.Fatalf("a broadcast transfer was resent: %d tries", tries)
 	}
 }
+
+// The address in a node's signed offer is where its payout goes, before
+// the account it is linked to; an unreadable offer book pays nobody.
+func TestSettlePaysOfferAddress(t *testing.T) {
+	c, sent := settleFixture(t)
+	book := filepath.Join(c.data, "offers.json")
+	os.WriteFile(book, []byte(`[{"node":"P","model":"x","price_usd_per_m":{"out":1},"pay_to":"`+payA+`","ts":1},
+		{"node":"Q","model":"x","price_usd_per_m":{"out":1},"pay_to":"`+payB+`","withdraw":true,"ts":1}]`), 0o600)
+	to := time.Now().UTC().Truncate(24 * time.Hour)
+	if err := settlePayouts(c, to); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(*sent, " ")
+	if len(*sent) != 2 || !strings.Contains(got, payA) || !strings.Contains(got, payB) {
+		t.Fatalf("sent to %v", *sent)
+	}
+	os.WriteFile(book, []byte("{broken"), 0o600)
+	if settlePayouts(c, to) == nil {
+		t.Fatal("an unreadable offer book must stop the run")
+	}
+}

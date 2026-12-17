@@ -34,7 +34,11 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 				line += "  (served by " + br + ")"
 			}
 			if hf := g.sp().Models[name].HF; hf != "" {
-				line += "\n      weights: https://huggingface.co/" + strings.Replace(hf, "@", "/tree/", 1)
+				repo, adapter, both := strings.Cut(hf, "+")
+				line += "\n      weights: https://huggingface.co/" + strings.Replace(repo, "@", "/tree/", 1)
+				if both {
+					line += "\n      adapter: https://huggingface.co/" + strings.Replace(adapter, "@", "/tree/", 1)
+				}
 			}
 			if g.listedTEE(name) {
 				line += "  [TEE at the host; this gateway still sees the text]"
