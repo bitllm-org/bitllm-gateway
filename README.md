@@ -198,16 +198,17 @@ address and keeps a prepaid USD balance per key in `billing.json`:
 
 - The amount has a unique tail (below one cent), so any wallet or exchange withdrawal works and
   nothing needs signing. Send exactly that amount in one transfer; a late payment still counts for
-  48 hours after the invoice expires. At most 3 open invoices per key.
+  48 hours after the invoice expires (by block time). At most 3 unpaid invoices per key.
 - A transfer that matches no invoice (e.g. an exchange rounded the amount) is kept as unmatched:
-  `curl 127.0.0.1:8896/admin/unmatched`, then
-  `curl -d '{"tx":"0x...","key":"k_..."}' 127.0.0.1:8896/admin/assign`. The admin listener is
-  local only; never route it through the tunnel. Transfers under $0.50 are ignored entirely.
+  `curl -H "X-Admin-Token: $BITLLM_GW_ADMIN_TOKEN" 127.0.0.1:8896/admin/unmatched`, then
+  `curl -H "X-Admin-Token: $BITLLM_GW_ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"tx":"0x...","key":"k_..."}' 127.0.0.1:8896/admin/assign`.
+  The admin listener is local only and needs the token; never route it through the tunnel. Transfers under $0.50 are ignored entirely.
 - The watcher polls public RPCs every 30 s, credits after 12 (Ethereum), 40 (Arbitrum) or
   20 (Base) confirmations, and rescans an overlap below its cursor every round, so an RPC node that
   lags once cannot lose a payment. It reads logs only; the gateway holds no private key.
 - Free tokens come first, counted per key, per client address (IPv6 by /48) and for all keys
-  together (`-free-pool`); a request reserves its estimated input before it starts. Past them, a
+  together (`-free-pool`). A request reserves its estimated input and output limit before it
+  starts; a free request's `max_tokens` is lowered to what is left. Past them, a
   key with a positive balance keeps going, gets `-paid-concurrent` slots and pays `-price-in`,
   `-price-cached`, `-price-out` per million tokens. A key owing more than a cent is refused until
   it prepays. A stream the client cuts is still charged for what it received.

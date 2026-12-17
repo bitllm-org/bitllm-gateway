@@ -199,7 +199,22 @@ func serve(args []string) error {
 		go b.Watch(ctx, every)
 		if *adminF != "" {
 			go func() {
-				if err := http.ListenAndServe(*adminF, b.AdminHandler()); err != nil {
+				keysPath := filepath.Join(*data, "keys.json")
+				exists := func(id string) bool {
+					kf, err := readKeyFile(keysPath)
+					if err != nil {
+						return false
+					}
+					for _, k := range kf.Keys {
+						if k.ID == id && k.Active() {
+							return true
+						}
+					}
+					return false
+				}
+				admin := &http.Server{Addr: *adminF, Handler: b.AdminHandler(os.Getenv("BITLLM_GW_ADMIN_TOKEN"), exists),
+					ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+				if err := admin.ListenAndServe(); err != nil {
 					logger.Error("admin listener", "err", err)
 				}
 			}()

@@ -153,6 +153,9 @@ type Statement struct {
 func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string]string, owners map[string][2]string, settled map[string]time.Time) Statement {
 	type key struct{ provider, model, lane, status, reason string }
 	acc := map[key]*Line{}
+	// Work is logged when a request ends but stamped with its start; leave
+	// a margin so a long stream still running at "to" is not settled past.
+	to = to.Add(-settleMargin)
 	// A provider that failed spot checks for any model forfeits all its
 	// unsettled work, held or not: that is what makes a 1% check bite.
 	failed := map[string]bool{}
@@ -249,6 +252,8 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 	})
 	return st
 }
+
+const settleMargin = time.Hour
 
 // Ledger records how far each provider+model has been paid, and every
 // committed statement.

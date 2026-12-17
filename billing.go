@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -92,7 +93,7 @@ type billingState struct {
 const (
 	invoiceTTL     = 2 * time.Hour
 	invoiceGrace   = 48 * time.Hour // a payment that arrives late still counts
-	maxOpenPerKey  = 3
+	maxOpenPerKey  = 3              // unpaid, until 2 h + 48 h after they were made
 	maxOpenInvoice = 5000
 	minUnits       = 500_000 // transfers under $0.50 are ignored and leave no record (dust)
 	maxWindow      = 2000
@@ -202,7 +203,7 @@ func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
 			continue
 		}
 		open++
-		if inv.Key == key && now.Before(inv.Expires) {
+		if inv.Key == key { // through the grace too: an expired invoice still holds its amount
 			mine++
 		}
 		if inv.Chain == chain {
@@ -210,7 +211,7 @@ func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
 		}
 	}
 	if mine >= maxOpenPerKey {
-		return nil, fmt.Errorf("this key has %d open invoices; pay one or wait for them to expire (2 h)", mine)
+		return nil, fmt.Errorf("this key has %d unpaid invoices; pay one, or each frees up 50 h after it was made", mine)
 	}
 	if open >= maxOpenInvoice {
 		return nil, fmt.Errorf("too many open invoices right now, try again later")
@@ -304,8 +305,10 @@ type logEntry struct {
 	Removed     bool     `json:"removed"`
 }
 
-// scan reads one window of Transfer logs to the pool address on a chain,
-// starting Overlap blocks below the cursor.
+// scan reads Transfer logs to the pool address on a chain: Overlap blocks
+// below the cursor again (a lagging RPC may have returned nothing for them),
+// then up to one window past it, in chunks of at most the window, so the
+// cursor moves on every round whatever the overlap.
 func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	var headHex string
 	if err := b.rpc(ctx, c.RPC, "eth_blockNumber", []any{}, &headHex); err != nil {
@@ -327,30 +330,49 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	if win == 0 {
 		win = maxWindow
 	}
-	from := cursor - min(cursor, c.Overlap)
-	if from >= safe {
+	from := cursor - min(cursor, c.Overlap) // exclusive
+	to := min(safe, cursor+win)
+	if to <= from {
 		return nil
 	}
-	to := min(safe, from+win)
 	topicTo := "0x000000000000000000000000" + strings.TrimPrefix(b.address, "0x")
 	var logs []logEntry
-	err = b.rpc(ctx, c.RPC, "eth_getLogs", []any{map[string]any{
-		"fromBlock": fmt.Sprintf("0x%x", from+1), "toBlock": fmt.Sprintf("0x%x", to),
-		"address": c.Token, "topics": []any{transferSig, nil, topicTo},
-	}}, &logs)
+	done := from
+	for done < to {
+		end := min(to, done+win)
+		var part []logEntry
+		err = b.rpc(ctx, c.RPC, "eth_getLogs", []any{map[string]any{
+			"fromBlock": fmt.Sprintf("0x%x", done+1), "toBlock": fmt.Sprintf("0x%x", end),
+			"address": c.Token, "topics": []any{transferSig, nil, topicTo},
+		}}, &part)
+		if err != nil {
+			break
+		}
+		logs = append(logs, part...)
+		done = end
+	}
+	// Block times, for logs worth crediting (rare: only transfers to us).
+	times := map[uint64]time.Time{}
+	for _, l := range logs {
+		if blk, perr := hexU(l.BlockNumber); perr == nil && blk > 0 {
+			if _, ok := times[blk]; !ok {
+				times[blk] = b.blockTime(ctx, c, blk)
+			}
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err != nil {
-		// Too many logs in the window (dust spam) or a range limit: ask for
-		// less next time instead of failing on the same window forever.
+		// Too many logs in a chunk (dust spam) or a range limit: ask for less
+		// next time instead of failing on the same range forever.
 		b.window[c.Name] = max(win/2, 10)
-		return err
+	} else {
+		b.window[c.Name] = min(win*2, maxWindow)
 	}
-	b.window[c.Name] = min(win*2, maxWindow)
-	now := b.now()
 	changed := !started
 	for _, l := range logs {
-		if !strings.EqualFold(l.Address, c.Token) || l.Removed || len(l.Topics) < 3 ||
+		blk, perr := hexU(l.BlockNumber)
+		if perr != nil || blk == 0 || !strings.EqualFold(l.Address, c.Token) || l.Removed || len(l.Topics) < 3 ||
 			!strings.EqualFold(l.Topics[2], topicTo) {
 			continue
 		}
@@ -362,14 +384,17 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 		if b.st.Seen[id] {
 			continue
 		}
-		blk, _ := hexU(l.BlockNumber)
 		b.st.Seen[id], b.st.SeenBlock[id] = true, blk
+		at := times[blk]
+		if at.IsZero() {
+			at = b.now()
+		}
 		fromAddr := "0x" + l.Topics[1][len(l.Topics[1])-40:]
-		b.creditLocked(c.Name, l.TxHash, fromAddr, v.Int64(), now)
+		b.creditLocked(c.Name, l.TxHash, fromAddr, v.Int64(), at)
 		changed = true
 	}
-	if to > cursor {
-		b.st.Cursor[c.Name] = to
+	if done > cursor {
+		b.st.Cursor[c.Name] = done
 		changed = true
 	}
 	// Forget seen logs well below what any rescan can reach again.
@@ -383,7 +408,23 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	if changed {
 		b.saveLocked()
 	}
-	return nil
+	return err
+}
+
+// blockTime is when a block was made, so a payment is matched by when it was
+// sent, not when the watcher saw it (an outage must not make it late).
+func (b *Billing) blockTime(ctx context.Context, c ChainCfg, blk uint64) time.Time {
+	var h struct {
+		Timestamp string `json:"timestamp"`
+	}
+	if b.rpc(ctx, c.RPC, "eth_getBlockByNumber", []any{fmt.Sprintf("0x%x", blk), false}, &h) != nil {
+		return time.Time{}
+	}
+	ts, err := hexU(h.Timestamp)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Unix(int64(ts), 0)
 }
 
 // Watch scans every chain until ctx ends.
@@ -471,6 +512,11 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 func (b *Billing) Assign(tx, key string) (int64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for _, inv := range b.st.Invoices {
+		if strings.EqualFold(inv.PaidTx, tx) {
+			return 0, fmt.Errorf("%s already paid invoice %s", tx, inv.ID)
+		}
+	}
 	for i, u := range b.st.Unmatched {
 		if strings.EqualFold(u.Tx, tx) {
 			b.st.Balances[key] += u.Units
@@ -483,7 +529,10 @@ func (b *Billing) Assign(tx, key string) (int64, error) {
 	return 0, fmt.Errorf("no unmatched transfer %s", tx)
 }
 
-func (b *Billing) AdminHandler() http.Handler {
+// AdminHandler serves the admin API. Every call needs the token as
+// X-Admin-Token (a browser page cannot set it without a preflight, which
+// this listener does not answer), and assign needs JSON and a real key.
+func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /admin/unmatched", func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
@@ -493,9 +542,17 @@ func (b *Billing) AdminHandler() http.Handler {
 		json.NewEncoder(w).Encode(u)
 	})
 	mux.HandleFunc("POST /admin/assign", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "Content-Type: application/json", 415)
+			return
+		}
 		var req struct{ Tx, Key string }
 		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || req.Tx == "" || req.Key == "" {
 			http.Error(w, `send {"tx": "0x...", "key": "k_..."}`, 400)
+			return
+		}
+		if !keyExists(req.Key) {
+			http.Error(w, "no active key "+req.Key, 404)
 			return
 		}
 		units, err := b.Assign(req.Tx, req.Key)
@@ -505,5 +562,11 @@ func (b *Billing) AdminHandler() http.Handler {
 		}
 		fmt.Fprintf(w, "credited %.6f USD to %s\n", float64(units)/1e6, req.Key)
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Admin-Token")), []byte(token)) != 1 {
+			http.Error(w, "X-Admin-Token required", 401)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }

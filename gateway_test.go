@@ -154,6 +154,9 @@ func newFixture(t *testing.T, cfg Config, probes *Probes) *fixture {
 	if cfg.DailyTokens == 0 {
 		cfg.DailyTokens = 2_000_000
 	}
+	if cfg.MinFreeOutput == 0 {
+		cfg.MinFreeOutput = 1 // tests use tiny daily caps
+	}
 	g := NewGateway(cfg, keys, usage, probes)
 	srv := httptest.NewServer(g.Handler())
 	t.Cleanup(srv.Close)
@@ -445,7 +448,7 @@ func TestDailyCap(t *testing.T) {
 	}
 	// 5 free tokens left, and this request's input alone is estimated larger:
 	// refused before it reaches the upstream, so the cap is not overrun.
-	if resp, body := f.do("POST", msgURL, anBody, f.xkey()); resp.StatusCode != 429 || !strings.Contains(body, "larger than the 5 free tokens") {
+	if resp, body := f.do("POST", msgURL, anBody, f.xkey()); resp.StatusCode != 429 || !strings.Contains(body, "does not fit in the 5 free tokens") {
 		t.Fatalf("over-size request: %d %s", resp.StatusCode, body)
 	}
 	resp, body := f.do("POST", chatURL, oaBody, f.bearer())

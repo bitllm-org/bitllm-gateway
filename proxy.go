@@ -29,6 +29,9 @@ type Config struct {
 	ClientIPHeader string
 	// MaxInflight: requests in flight for all keys together (0 = 64).
 	MaxInflight int
+	// MinFreeOutput: a free request must leave at least this many tokens
+	// for the answer (0 = 64).
+	MinFreeOutput int64
 }
 
 type Gateway struct {
@@ -75,6 +78,9 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 		g.cfg.MaxInflight = 64
 	}
 	g.slots = make(chan struct{}, cfg.MaxInflight)
+	if g.cfg.MinFreeOutput == 0 {
+		g.cfg.MinFreeOutput = 64
+	}
 	g.ipUsage, _ = OpenUsage("") // in memory; serve swaps in a persisted one
 	g.free = &freePool{store: g.ipUsage}
 	g.proxy = &httputil.ReverseProxy{
@@ -289,31 +295,22 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if paid && g.cfg.PaidConcurrent > maxConc {
 		maxConc = g.cfg.PaidConcurrent
 	}
-	if !g.acquire(k.ID, maxConc) {
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "concurrency",
-			fmt.Sprintf("too many concurrent requests for this key (max %d); retry when one finishes", maxConc))
-		return
-	}
-	defer g.release(k.ID)
-	select {
-	case g.slots <- struct{}{}:
-		defer func() { <-g.slots }()
-	default:
-		w.Header().Set("Retry-After", "5")
-		apiError(w, r, http.StatusServiceUnavailable, "concurrency", "the gateway is at capacity; retry in a few seconds")
-		return
-	}
-
 	if r.URL.Path == "/v1/models" {
+		if !g.acquire(k.ID, maxConc) {
+			w.Header().Set("Retry-After", "2")
+			apiError(w, r, http.StatusTooManyRequests, "concurrency", "too many concurrent requests for this key")
+			return
+		}
+		defer g.release(k.ID)
 		g.models(w, r)
 		return
 	}
 
-	// A deadline on the body only, so a slow upload cannot hold a slot for
-	// ever. A server-wide ReadTimeout would also cut long streamed answers.
+	// The body is read before any slot is taken, under a short deadline of
+	// its own, so a slow upload holds nothing. (A server-wide ReadTimeout
+	// would also cut long streamed answers.)
 	rc := http.NewResponseController(w)
-	rc.SetReadDeadline(time.Now().Add(2 * time.Minute))
+	rc.SetReadDeadline(time.Now().Add(15 * time.Second))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.cfg.MaxBody))
 	rc.SetReadDeadline(time.Time{})
 	if err != nil {
@@ -326,8 +323,10 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var meta struct {
-		Model  string `json:"model"`
-		Stream bool   `json:"stream"`
+		Model     string `json:"model"`
+		Stream    bool   `json:"stream"`
+		MaxTokens int64  `json:"max_tokens"`
+		MaxCompl  int64  `json:"max_completion_tokens"`
 	}
 	if err := json.Unmarshal(body, &meta); err != nil {
 		apiError(w, r, http.StatusBadRequest, "invalid", "request body is not valid JSON")
@@ -345,19 +344,40 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !g.acquire(k.ID, maxConc) {
+		w.Header().Set("Retry-After", "2")
+		apiError(w, r, http.StatusTooManyRequests, "concurrency",
+			fmt.Sprintf("too many concurrent requests for this key (max %d); retry when one finishes", maxConc))
+		return
+	}
+	defer g.release(k.ID)
+	select {
+	case g.slots <- struct{}{}:
+		defer func() { <-g.slots }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		apiError(w, r, http.StatusServiceUnavailable, "concurrency", "the gateway is at capacity; retry in a few seconds")
+		return
+	}
+
 	// Free tokens first. They are counted per key, per client address (so
-	// more keys from one address add nothing) and for all keys together, and
-	// a request reserves its input up front so that parallel requests cannot
-	// all spend the same remainder. Past the free tokens, a key with a
+	// more keys from one address add nothing) and for all keys together. A
+	// request reserves its input and its output limit up front, so parallel
+	// requests cannot spend the same remainder; a free request's output
+	// limit is lowered to what is left. Past the free tokens, a key with a
 	// positive balance goes on and pays per token.
 	est := int64(len(body))/4 + 1
+	outCap := meta.MaxTokens
+	if meta.MaxCompl > 0 {
+		outCap = meta.MaxCompl
+	}
 	ip := "ip:" + g.ipBucket(r)
-	freeLeft, why := g.freeRoom(k.ID, ip, daily)
-	if !paid && freeLeft < est {
+	freeLeft, allowedOut, reserved, why := g.admitFree(k.ID, ip, daily, est, outCap, paid)
+	if !paid && reserved == 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(secondsToUTCMidnight()))
 		msg := "daily free token cap reached: no free tokens left today " + why
 		if freeLeft > 0 {
-			msg = fmt.Sprintf("this request (about %d input tokens) is larger than the %d free tokens left today %s", est, freeLeft, why)
+			msg = fmt.Sprintf("this request (about %d input tokens) does not fit in the %d free tokens left today %s", est, freeLeft, why)
 		}
 		msg += ". Free tokens reset at 00:00 UTC. Run your own node for more: https://bitllm.org"
 		if g.billing != nil {
@@ -366,8 +386,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusTooManyRequests, "quota", msg)
 		return
 	}
-	reserved := min(est, freeLeft)
-	g.reserve(k.ID, ip, reserved)
+	if !paid && (outCap <= 0 || outCap > allowedOut) {
+		body = setMaxTokens(body, meta.MaxCompl > 0, allowedOut)
+	}
 
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
@@ -408,11 +429,11 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		m.Close() // idempotent; makes sure the tail is parsed
 		in, out, estimated := m.tokens()
 		total := in + out
-		free := min(total, freeLeft)
+		free := min(total, reserved)
 		g.usage.Add(k.ID, in, out)
 		g.ipUsage.Add(ip, free, 0)
 		g.free.add(time.Now(), free)
-		g.chargePaid(k.ID, freeLeft, in, m.cached, out)
+		g.chargePaid(k.ID, free, in, m.cached, out)
 		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
 		if total > 0 {
 			wk := Work{TS: start.UTC(), Key: k.ID, Model: meta.Model, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
@@ -425,36 +446,71 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
+// setMaxTokens rewrites the output limit of a request body (max_tokens, or
+// max_completion_tokens when the client used that).
+func setMaxTokens(body []byte, completion bool, n int64) []byte {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil {
+		return body
+	}
+	name := "max_tokens"
+	if completion {
+		name = "max_completion_tokens"
+	}
+	m[name], _ = json.Marshal(n)
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // maxDebt: a key that owes more than this (micro-USD) is refused until it
 // prepays. Debt comes only from the one request that ran past the free tokens.
 const maxDebt = 10_000
 
-// freeRoom is how many free tokens a request may still use: the least of
-// what is left to the key, to its client address and to everyone today,
-// after what requests in flight have reserved. why says which ran out.
-func (g *Gateway) freeRoom(key, ip string, daily int64) (int64, string) {
+// admitFree decides, under one lock, how many free tokens a request may use
+// and reserves them, so that parallel requests cannot spend the same
+// remainder. Left is the least of what remains to the key, to its client
+// address and to everyone today, after what requests in flight reserved;
+// why says which one binds. A paid request reserves what free tokens it may
+// use (its input and output limit, at most what is left). A free request
+// needs room for its input and MinFreeOutput of answer; it reserves its
+// input plus an output limit lowered to what is left (allowedOut), or
+// nothing when it does not fit (reserved 0: refuse it).
+func (g *Gateway) admitFree(key, ip string, daily, est, outCap int64, paid bool) (left, allowedOut, reserved int64, why string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	left := daily - g.usage.Today(key).Total() - g.resv[key]
-	why := fmt.Sprintf("for this key (%d a day)", daily)
+	left = daily - g.usage.Today(key).Total() - g.resv[key]
+	why = fmt.Sprintf("for this key (%d a day)", daily)
 	if l := daily - g.ipUsage.Today(ip).Total() - g.resv[ip]; l < left {
 		left, why = l, fmt.Sprintf("for your address (%d a day, whatever the number of keys)", daily)
 	}
 	if p := g.free.left(time.Now()) - g.resv[poolResv]; p < left {
 		left, why = p, "for all keys together"
 	}
-	return max(0, left), why
+	left = max(0, left)
+	if paid {
+		reserved = min(left, est+max(outCap, 0))
+	} else {
+		allowedOut = left - est
+		if allowedOut < g.cfg.MinFreeOutput {
+			return left, 0, 0, why
+		}
+		if outCap > 0 && outCap < allowedOut {
+			allowedOut = outCap
+		}
+		reserved = est + allowedOut
+	}
+	if reserved > 0 {
+		g.resv[key] += reserved
+		g.resv[ip] += reserved
+		g.resv[poolResv] += reserved
+	}
+	return left, allowedOut, reserved, why
 }
 
 const poolResv = "\x00pool"
-
-func (g *Gateway) reserve(key, ip string, n int64) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.resv[key] += n
-	g.resv[ip] += n
-	g.resv[poolResv] += n
-}
 
 func (g *Gateway) unreserve(key, ip string, n int64) {
 	g.mu.Lock()

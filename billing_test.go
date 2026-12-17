@@ -100,10 +100,7 @@ func TestPaidPastFreeCap(t *testing.T) {
 	if resp, _ := f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth); resp.StatusCode != 200 {
 		t.Fatalf("first %d", resp.StatusCode)
 	}
-	// 30 tokens total: 10 past the cap, but no balance yet, so it is still
-	// served (the cap is checked before the request) ...
-	f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
-	// ... and now the key is refused, with a pointer to /billing
+	// 5 left, less than this request's input: refused, with a pointer to /billing
 	resp, body := f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
 	if resp.StatusCode != 429 || !strings.Contains(body, "/billing/invoice") {
 		t.Fatalf("want 429 with billing hint, got %d %s", resp.StatusCode, body)
@@ -114,13 +111,13 @@ func TestPaidPastFreeCap(t *testing.T) {
 	if resp, _ := f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth); resp.StatusCode != 200 {
 		t.Fatalf("paid request %d", resp.StatusCode)
 	}
-	// 10 in + 5 out, all past the cap: 10*1 + 5*4 = 30 micro-USD
-	if got := b.Balance(f.keyID); got != 1_000_000-30 {
-		t.Fatalf("balance %d, want %d", got, 1_000_000-30)
+	// 10 in + 5 out = 15 tokens, 5 of them still free: 10/15 of (10*1 + 5*4) = 20 micro-USD
+	if got := b.Balance(f.keyID); got != 1_000_000-20 {
+		t.Fatalf("balance %d, want %d", got, 1_000_000-20)
 	}
 	// /billing shows it
 	resp, body = f.do("GET", "/billing", "", auth)
-	if resp.StatusCode != 200 || !strings.Contains(body, `"balance_usd":0.99997`) {
+	if resp.StatusCode != 200 || !strings.Contains(body, `"balance_usd":0.99998`) {
 		t.Fatalf("billing %d %s", resp.StatusCode, body)
 	}
 	resp, body = f.do("POST", "/billing/invoice", `{"usd":5,"chain":"base"}`, auth)
@@ -214,7 +211,7 @@ func TestInvoiceLimitsAndRounding(t *testing.T) {
 	}
 	b.NewInvoice("k1", "base", 5)
 	b.NewInvoice("k1", "base", 5)
-	if _, err := b.NewInvoice("k1", "base", 5); err == nil || !strings.Contains(err.Error(), "open invoices") {
+	if _, err := b.NewInvoice("k1", "base", 5); err == nil || !strings.Contains(err.Error(), "unpaid invoices") {
 		t.Fatalf("fourth open invoice: %v", err)
 	}
 	if _, err := b.NewInvoice("k2", "base", 5); err != nil {
