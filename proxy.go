@@ -47,11 +47,12 @@ type Gateway struct {
 	proxy   *httputil.ReverseProxy
 	client  *http.Client
 
-	mu       sync.Mutex
-	inflight map[string]int
-	slots    chan struct{}    // MaxInflight
-	resv     map[string]int64 // free tokens reserved by requests in flight, per key, per address and for the pool
-	ipUsage  *Usage           // free tokens used per client address per day
+	mu        sync.Mutex
+	inflight  map[string]int
+	slots     chan struct{}    // MaxInflight
+	readSlots chan struct{}    // request bodies being read at once
+	resv      map[string]int64 // free tokens reserved by requests in flight, per key, per address and for the pool
+	ipUsage   *Usage           // free tokens used per client address per day
 
 	healthMu sync.Mutex
 	healthAt time.Time
@@ -78,6 +79,7 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 		g.cfg.MaxInflight = 64
 	}
 	g.slots = make(chan struct{}, cfg.MaxInflight)
+	g.readSlots = make(chan struct{}, 16)
 	if g.cfg.MinFreeOutput == 0 {
 		g.cfg.MinFreeOutput = 64
 	}
@@ -309,10 +311,27 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// The body is read before any slot is taken, under a short deadline of
 	// its own, so a slow upload holds nothing. (A server-wide ReadTimeout
 	// would also cut long streamed answers.)
+	// At most 2 bodies per key and 16 overall are buffered at once, so
+	// parallel uploads cannot exhaust memory.
+	if !g.acquire("read:"+k.ID, 2) {
+		w.Header().Set("Retry-After", "2")
+		apiError(w, r, http.StatusTooManyRequests, "concurrency", "too many uploads in flight for this key")
+		return
+	}
+	select {
+	case g.readSlots <- struct{}{}:
+	default:
+		g.release("read:" + k.ID)
+		w.Header().Set("Retry-After", "2")
+		apiError(w, r, http.StatusServiceUnavailable, "concurrency", "the gateway is at capacity; retry in a few seconds")
+		return
+	}
 	rc := http.NewResponseController(w)
 	rc.SetReadDeadline(time.Now().Add(15 * time.Second))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.cfg.MaxBody))
 	rc.SetReadDeadline(time.Time{})
+	<-g.readSlots
+	g.release("read:" + k.ID)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
@@ -386,7 +405,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusTooManyRequests, "quota", msg)
 		return
 	}
-	if !paid && (outCap <= 0 || outCap > allowedOut) {
+	if !paid {
 		body = setMaxTokens(body, meta.MaxCompl > 0, allowedOut)
 	}
 
@@ -447,11 +466,19 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 // setMaxTokens rewrites the output limit of a request body (max_tokens, or
-// max_completion_tokens when the client used that).
+// max_completion_tokens when the client used that). Every case variant of
+// both names goes first: Go reads them case-insensitively (the last one
+// wins) while the node and vLLM read only the exact key, so a body with
+// "max_tokens":100000 and "Max_Tokens":10 must not slip past the limit.
 func setMaxTokens(body []byte, completion bool, n int64) []byte {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(body, &m) != nil {
 		return body
+	}
+	for k := range m {
+		if strings.EqualFold(k, "max_tokens") || strings.EqualFold(k, "max_completion_tokens") {
+			delete(m, k)
+		}
 	}
 	name := "max_tokens"
 	if completion {

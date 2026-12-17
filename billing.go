@@ -252,7 +252,8 @@ func (b *Billing) pruneLocked(now time.Time) {
 // credit matches one incoming transfer to an open invoice. Called with b.mu held.
 func (b *Billing) creditLocked(chain, tx, from string, units int64, at time.Time) {
 	for _, inv := range b.st.Invoices {
-		if inv.Chain == chain && inv.PaidTx == "" && inv.Units == units && at.Before(inv.Expires.Add(invoiceGrace)) {
+		if inv.Chain == chain && inv.PaidTx == "" && inv.Units == units && at.Before(inv.Expires.Add(invoiceGrace)) &&
+			!at.Before(inv.Created.Add(-5*time.Minute)) { // a transfer older than the invoice is not its payment
 			inv.PaidTx, inv.PaidAt = tx, at
 			b.st.Balances[inv.Key] += units
 			logger.Info("payment credited", "key", inv.Key, "chain", chain, "usd", float64(units)/1e6, "tx", tx)
@@ -332,32 +333,62 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	}
 	from := cursor - min(cursor, c.Overlap) // exclusive
 	to := min(safe, cursor+win)
-	if to <= from {
+	if to <= from || (started && to <= cursor && from >= cursor) {
 		return nil
 	}
 	topicTo := "0x000000000000000000000000" + strings.TrimPrefix(b.address, "0x")
-	var logs []logEntry
-	done := from
-	for done < to {
-		end := min(to, done+win)
-		var part []logEntry
-		err = b.rpc(ctx, c.RPC, "eth_getLogs", []any{map[string]any{
-			"fromBlock": fmt.Sprintf("0x%x", done+1), "toBlock": fmt.Sprintf("0x%x", end),
-			"address": c.Token, "topics": []any{transferSig, nil, topicTo},
-		}}, &part)
-		if err != nil {
-			break
+	fetch := func(lo, hi uint64) ([]logEntry, uint64, error) { // (lo, hi], in window-sized chunks
+		var out []logEntry
+		done := lo
+		for done < hi {
+			end := min(hi, done+win)
+			var part []logEntry
+			if err := b.rpc(ctx, c.RPC, "eth_getLogs", []any{map[string]any{
+				"fromBlock": fmt.Sprintf("0x%x", done+1), "toBlock": fmt.Sprintf("0x%x", end),
+				"address": c.Token, "topics": []any{transferSig, nil, topicTo},
+			}}, &part); err != nil {
+				return out, done, err
+			}
+			out = append(out, part...)
+			done = end
 		}
-		logs = append(logs, part...)
-		done = end
+		return out, done, nil
 	}
-	// Block times, for logs worth crediting (rare: only transfers to us).
+	// The overlap below the cursor is a second look; an error there is
+	// logged but does not hold the cursor back. Only the new range does.
+	var logs []logEntry
+	if started && from < cursor {
+		old, _, oerr := fetch(from, cursor)
+		if oerr != nil {
+			logger.Warn("chain rescan failed", "chain", c.Name, "err", oerr)
+		}
+		logs = old
+	}
+	fresh, done, err := fetch(cursor, to)
+	logs = append(logs, fresh...)
+	// Keep only logs worth crediting before asking for block times, so dust
+	// cannot turn into thousands of RPC calls.
+	b.mu.Lock()
+	kept := logs[:0]
+	for _, l := range logs {
+		blk, perr := hexU(l.BlockNumber)
+		if perr != nil || blk == 0 || !strings.EqualFold(l.Address, c.Token) || l.Removed || len(l.Topics) < 3 ||
+			!strings.EqualFold(l.Topics[2], topicTo) {
+			continue
+		}
+		v, ok := new(big.Int).SetString(strings.TrimPrefix(l.Data, "0x"), 16)
+		if !ok || !v.IsInt64() || v.Int64() < minUnits || b.st.Seen[c.Name+":"+l.TxHash+":"+l.LogIndex] {
+			continue
+		}
+		kept = append(kept, l)
+	}
+	b.mu.Unlock()
+	logs = kept
 	times := map[uint64]time.Time{}
 	for _, l := range logs {
-		if blk, perr := hexU(l.BlockNumber); perr == nil && blk > 0 {
-			if _, ok := times[blk]; !ok {
-				times[blk] = b.blockTime(ctx, c, blk)
-			}
+		blk, _ := hexU(l.BlockNumber)
+		if _, ok := times[blk]; !ok {
+			times[blk] = b.blockTime(ctx, c, blk)
 		}
 	}
 	b.mu.Lock()

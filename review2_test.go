@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The real chain configs (Arbitrum's overlap is larger than the window):
@@ -97,5 +98,25 @@ func TestAssignRefusesPaidTx(t *testing.T) {
 	b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: "base", Tx: inv.PaidTx, Units: inv.Units})
 	if _, err := b.Assign(inv.PaidTx, "k2"); err == nil {
 		t.Fatal("a paid tx was assigned again")
+	}
+}
+
+func TestSetMaxTokensCaseVariants(t *testing.T) {
+	b := setMaxTokens([]byte(`{"model":"m","max_tokens":100000,"Max_Tokens":10,"MAX_COMPLETION_TOKENS":5}`), false, 500)
+	var m map[string]any
+	json.Unmarshal(b, &m)
+	if len(m) != 2 || m["max_tokens"] != float64(500) {
+		t.Fatalf("rewritten body %s", b)
+	}
+}
+
+func TestTransferOlderThanInvoiceDoesNotPayIt(t *testing.T) {
+	b, _ := newTestBilling(t, t.TempDir())
+	inv, _ := b.NewInvoice("k1", "base", 5)
+	b.mu.Lock()
+	b.creditLocked("base", "0xold", "0xabc", inv.Units, inv.Created.Add(-time.Hour))
+	b.mu.Unlock()
+	if b.Balance("k1") != 0 || len(b.st.Unmatched) != 1 {
+		t.Fatalf("an older transfer paid a newer invoice")
 	}
 }
