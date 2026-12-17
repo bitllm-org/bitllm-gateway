@@ -57,6 +57,7 @@ const usageText = `usage:
   bitllm-gateway usage   [-days N]        tokens per key per day
   bitllm-gateway provider -model M -in X -out Y [-brand B]   (a provider's agent: offer a model, signed by the node key)
   bitllm-gateway payouts -spec pool.json [-to D] [-json] [-commit]
+  bitllm-gateway settle -refunds -payouts [-dry-run]   pay refunds and statements from the pool wallet
                                            what each provider is owed, from work.jsonl
 
 Every command takes -data DIR (env BITLLM_GW_DATA, default ./data), where
@@ -80,6 +81,8 @@ func main() {
 		err = payoutsCmd(os.Args[2:])
 	case "provider":
 		err = providerCmd(os.Args[2:])
+	case "settle":
+		err = settleCmd(os.Args[2:])
 	case "-h", "--help", "help":
 		fmt.Print(usageText)
 	default:

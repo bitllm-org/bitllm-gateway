@@ -135,6 +135,7 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", g.health)
 	mux.HandleFunc("GET /{$}", g.serveIndex)
 	mux.HandleFunc("/keys", g.serveSignup)
+	mux.HandleFunc("GET /payouts", g.servePayouts)
 	mux.HandleFunc("/providers", g.serveProviders)
 	mux.HandleFunc("/providers/", g.serveProviders)
 	mux.HandleFunc("/billing", g.serveBilling)

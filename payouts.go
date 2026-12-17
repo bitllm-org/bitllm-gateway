@@ -335,11 +335,17 @@ const settleMargin = time.Hour
 // committed statement.
 type Ledger struct {
 	Settled map[string]time.Time `json:"settled"`
-	Runs    []struct {
-		At    time.Time          `json:"at"`
-		To    time.Time          `json:"to"`
-		PayTo map[string]float64 `json:"pay_to"`
-	} `json:"runs"`
+	Runs    []LedgerRun          `json:"runs"`
+}
+
+// LedgerRun is one settled statement: what each address was paid, and the
+// transaction that paid it (empty when paid by hand or not sent on chain).
+type LedgerRun struct {
+	At    time.Time          `json:"at"`
+	To    time.Time          `json:"to"`
+	PayTo map[string]float64 `json:"pay_to"`
+	Chain string             `json:"chain,omitempty"`
+	Txs   map[string]string  `json:"txs,omitempty"`
 }
 
 func loadLedger(path string) (*Ledger, error) {
@@ -395,48 +401,10 @@ func payoutsCmd(args []string) error {
 		}
 		to = t
 	}
-	spec, err := LoadSpec(*specPath)
+	st, ledger, ledgerPath, err := prepareStatement(*data, *specPath, *node, to)
 	if err != nil {
 		return err
 	}
-	if ob, err := OpenOfferBook(filepath.Join(*data, "offers.json")); err == nil {
-		spec = withOffers(spec, ob.List())
-	}
-	ledgerPath := filepath.Join(*data, "payouts-ledger.json")
-	ledger, err := loadLedger(ledgerPath)
-	if err != nil {
-		return err
-	}
-	work, err := ReadWork(filepath.Join(*data, "work.jsonl"), time.Time{}, to)
-	if err != nil {
-		return err
-	}
-	base := strings.TrimSuffix(*node, "/")
-	audits := map[string]string{}
-	var ad auditDoc
-	if err := fetchJSON(base+"/audits", &ad); err != nil {
-		fmt.Fprintln(os.Stderr, "warning: no audit states, every line is held:", err)
-	} else {
-		if !ad.Enabled {
-			fmt.Fprintln(os.Stderr, "warning: the pool's node runs without --audit, so nothing is spot-checked and every line is held")
-		}
-		for _, p := range ad.Peers {
-			audits[p.Peer+"\x00"+p.Model] = p.State
-		}
-	}
-	owners := map[string][2]string{}
-	var od ownerDoc
-	if err := fetchJSON(base+"/credits", &od); err != nil {
-		fmt.Fprintln(os.Stderr, "warning: no owner table, paying by node id:", err)
-	}
-	for _, o := range od {
-		for _, n := range o.Nodes {
-			if o.Owner != "" {
-				owners[n.Node] = [2]string{o.Owner, o.Name}
-			}
-		}
-	}
-	st := BuildStatement(spec, work, to, audits, owners, ledger.Settled)
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -452,11 +420,7 @@ func payoutsCmd(args []string) error {
 				ledger.Settled[pm] = t
 			}
 		}
-		ledger.Runs = append(ledger.Runs, struct {
-			At    time.Time          `json:"at"`
-			To    time.Time          `json:"to"`
-			PayTo map[string]float64 `json:"pay_to"`
-		}{time.Now().UTC(), to, st.PayTo})
+		ledger.Runs = append(ledger.Runs, LedgerRun{At: time.Now().UTC(), To: to, PayTo: st.PayTo})
 		if err := writeJSONAtomic(ledgerPath, ledger); err != nil {
 			return err
 		}
@@ -491,4 +455,52 @@ func printStatement(st Statement, to time.Time) {
 			fmt.Printf("  %s  %.4f USD\n", who, usd)
 		}
 	}
+}
+
+// prepareStatement loads the spec (with offers), the ledger, the work log,
+// the pool node's audit states and owner table, and builds the statement.
+func prepareStatement(data, specPath, node string, to time.Time) (Statement, *Ledger, string, error) {
+	spec, err := LoadSpec(specPath)
+	if err != nil {
+		return Statement{}, nil, "", err
+	}
+	if ob, err := OpenOfferBook(filepath.Join(data, "offers.json")); err == nil {
+		spec = withOffers(spec, ob.List())
+	}
+	ledgerPath := filepath.Join(data, "payouts-ledger.json")
+	ledger, err := loadLedger(ledgerPath)
+	if err != nil {
+		return Statement{}, nil, "", err
+	}
+	work, err := ReadWork(filepath.Join(data, "work.jsonl"), time.Time{}, to)
+	if err != nil {
+		return Statement{}, nil, "", err
+	}
+	base := strings.TrimSuffix(node, "/")
+	audits := map[string]string{}
+	var ad auditDoc
+	if err := fetchJSON(base+"/audits", &ad); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: no audit states, every line is held:", err)
+	} else {
+		if !ad.Enabled {
+			fmt.Fprintln(os.Stderr, "warning: the pool's node runs without --audit, so nothing is spot-checked and every line is held")
+		}
+		for _, p := range ad.Peers {
+			audits[p.Peer+"\x00"+p.Model] = p.State
+		}
+	}
+	owners := map[string][2]string{}
+	var od ownerDoc
+	if err := fetchJSON(base+"/credits", &od); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: no owner table, paying by node id:", err)
+	}
+	for _, o := range od {
+		for _, n := range o.Nodes {
+			if o.Owner != "" {
+				owners[n.Node] = [2]string{o.Owner, o.Name}
+			}
+		}
+	}
+	st := BuildStatement(spec, work, to, audits, owners, ledger.Settled)
+	return st, ledger, ledgerPath, nil
 }

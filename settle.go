@@ -1,0 +1,407 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// settle pays out from the pool wallet with no person involved: refunds
+// buyers asked for, and providers' weekly statements. It signs USDC
+// transfers with Foundry's cast from the wallet's 12 words, and keeps a
+// journal so that a crash between sending and recording never sends twice.
+// Without gas it sends nothing.
+
+type settleCfg struct {
+	data, specPath, node, admin, adminToken string
+	mnemonic, cast                          string
+	chain                                   ChainCfg
+	dryRun                                  bool
+	minPayout                               float64
+	skip                                    map[string]bool                                                      // owner addresses paid to themselves: settled, not sent
+	sendFn                                  func(chain ChainCfg, addr string, units int64) (string, bool, error) // tests replace it
+}
+
+type journalEntry struct {
+	Kind  string    `json:"kind"`  // refund | payout
+	ID    string    `json:"id"`    // refund id, or run-to:address
+	To    string    `json:"to"`    // address
+	Units int64     `json:"units"` // micro-USDC
+	Chain string    `json:"chain"`
+	Stage string    `json:"stage"` // intent | sent
+	Tx    string    `json:"tx,omitempty"`
+	At    time.Time `json:"at"`
+}
+
+func journalPath(data string) string { return filepath.Join(data, "settle-journal.jsonl") }
+
+func readJournal(data string) (map[string]journalEntry, error) {
+	f, err := os.Open(journalPath(data))
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]journalEntry{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	last := map[string]journalEntry{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var e journalEntry
+		if json.Unmarshal(sc.Bytes(), &e) == nil {
+			last[e.Kind+":"+e.ID] = e
+		}
+	}
+	return last, sc.Err()
+}
+
+func appendJournal(data string, e journalEntry) error {
+	f, err := os.OpenFile(journalPath(data), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, _ := json.Marshal(e)
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// gasOK: enough native coin on the chain to send a few transfers.
+func (c *settleCfg) gasOK() (bool, string) { return c.gasOn(c.chain) }
+
+func (c *settleCfg) gasOn(chain ChainCfg) (bool, string) {
+	if c.sendFn != nil {
+		return true, "" // tests
+	}
+	out, err := exec.Command(c.cast, "balance", "--ether", "--rpc-url", chain.RPC, c.walletAddress()).Output()
+	if err != nil {
+		return false, "cannot read the wallet's gas balance: " + err.Error()
+	}
+	v, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if v < 0.00002 {
+		return false, fmt.Sprintf("the pool wallet has %s ETH on %s: add a little for gas", strings.TrimSpace(string(out)), chain.Name)
+	}
+	return true, ""
+}
+
+func (c *settleCfg) walletAddress() string {
+	b, _ := os.ReadFile(filepath.Join(filepath.Dir(c.mnemonic), "address"))
+	return strings.TrimSpace(string(b))
+}
+
+// send broadcasts a transfer of units of the chain's USDC to addr and
+// waits for it to be mined. It returns broadcast=false when nothing left
+// this machine (safe to try again), and the tx hash as soon as it did.
+// The words are read by cast from the file, never logged.
+func (c *settleCfg) send(chain ChainCfg, addr string, units int64) (tx string, broadcast bool, err error) {
+	cmd := exec.Command(c.cast, "send", chain.Token, "transfer(address,uint256)(bool)", addr, strconv.FormatInt(units, 10),
+		"--mnemonic", c.mnemonic, "--rpc-url", chain.RPC, "--async")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	tx = strings.TrimSpace(string(out))
+	if err != nil || !strings.HasPrefix(tx, "0x") || len(tx) != 66 {
+		return "", false, fmt.Errorf("cast send: %v: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	rc := exec.Command(c.cast, "receipt", tx, "status", "--rpc-url", chain.RPC, "--confirmations", "1")
+	st, err := rc.Output()
+	if err != nil {
+		return tx, true, fmt.Errorf("sent %s, no receipt yet: %v", tx, err)
+	}
+	if !okStatus(string(st)) {
+		return tx, true, fmt.Errorf("transfer %s failed on chain (status %s)", tx, strings.TrimSpace(string(st)))
+	}
+	return tx, true, nil
+}
+
+func (c *settleCfg) transfer(chain ChainCfg, addr string, units int64) (string, bool, error) {
+	if c.sendFn != nil {
+		return c.sendFn(chain, addr, units)
+	}
+	return c.send(chain, addr, units)
+}
+
+func (c *settleCfg) adminDo(method, path string, body any, v any) error {
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, c.admin+path, rd)
+	req.Header.Set("X-Admin-Token", c.adminToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("%s %s: %d %s", method, path, resp.StatusCode, b)
+	}
+	if v != nil {
+		return json.NewDecoder(resp.Body).Decode(v)
+	}
+	return nil
+}
+
+// settleRefunds pays every refund the gateway has set aside.
+func settleRefunds(c *settleCfg) error {
+	var open []Refund
+	if err := c.adminDo("GET", "/admin/refunds", nil, &open); err != nil {
+		return err
+	}
+	if len(open) == 0 {
+		return nil
+	}
+	j, err := readJournal(c.data)
+	if err != nil {
+		return err
+	}
+	for _, rf := range open {
+		chain, ok := chainByName(rf.Chain)
+		if !ok {
+			logger.Error("refund on an unknown chain", "id", rf.ID, "chain", rf.Chain)
+			continue
+		}
+		key := "refund:" + rf.ID
+		if e, seen := j[key]; seen && e.Stage != "failed" {
+			if e.Stage == "sent" { // sent before, not marked: just mark it
+				if err := c.adminDo("POST", "/admin/refunds/paid", map[string]string{"id": rf.ID, "tx": e.Tx}, nil); err != nil {
+					return err
+				}
+				continue
+			}
+			if e.Stage == "broadcast" && c.mined(chain, e.Tx) {
+				appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "sent", Tx: e.Tx, At: time.Now().UTC()})
+				c.adminDo("POST", "/admin/refunds/paid", map[string]string{"id": rf.ID, "tx": e.Tx}, nil)
+				continue
+			}
+			// it may or may not have gone out: never resend
+			logger.Error("refund in flight with no confirmed result; not resending", "id", rf.ID, "stage", e.Stage, "tx", e.Tx)
+			continue
+		}
+		if ok, why := c.gasOn(chain); !ok && !c.dryRun {
+			logger.Warn("refund waits for gas", "id", rf.ID, "why", why)
+			continue
+		}
+		if c.dryRun {
+			logger.Info("dry run: would refund", "id", rf.ID, "usd", float64(rf.Units)/1e6, "to", rf.Address, "chain", rf.Chain)
+			continue
+		}
+		if err := appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "intent", At: time.Now().UTC()}); err != nil {
+			return err
+		}
+		tx, out, err := c.transfer(chain, rf.Address, rf.Units)
+		if !out {
+			appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, Stage: "failed", At: time.Now().UTC()})
+			logger.Error("refund not sent, will retry", "id", rf.ID, "err", err)
+			continue
+		}
+		if err != nil {
+			appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
+			logger.Error("refund sent, result unknown", "id", rf.ID, "tx", tx, "err", err)
+			continue
+		}
+		appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "sent", Tx: tx, At: time.Now().UTC()})
+		if err := c.adminDo("POST", "/admin/refunds/paid", map[string]string{"id": rf.ID, "tx": tx}, nil); err != nil {
+			return err
+		}
+		logger.Info("refund paid", "id", rf.ID, "usd", float64(rf.Units)/1e6, "to", rf.Address, "tx", tx)
+	}
+	return nil
+}
+
+// mined: a transaction succeeded on chain.
+func (c *settleCfg) mined(chain ChainCfg, tx string) bool {
+	if tx == "" || c.sendFn != nil {
+		return false
+	}
+	out, err := exec.Command(c.cast, "receipt", tx, "status", "--rpc-url", chain.RPC).Output()
+	return err == nil && okStatus(string(out))
+}
+
+// okStatus reads a receipt status as cast prints it ("true", "1" or "0x1").
+func okStatus(s string) bool {
+	s = strings.TrimSpace(s)
+	return s == "true" || s == "1" || s == "0x1" || strings.HasPrefix(s, "1 ")
+}
+
+func chainByName(name string) (ChainCfg, bool) {
+	for _, c := range defaultChains {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return ChainCfg{}, false
+}
+
+// settlePayouts pays this week's statement: every claimed owner owed at
+// least minPayout gets one USDC transfer; the ledger then records it, with
+// the transaction, so it is never paid twice. Unclaimed nodes and small
+// amounts stay unsettled and carry over.
+func settlePayouts(c *settleCfg, to time.Time) error {
+	st, ledger, ledgerPath, err := prepareStatement(c.data, c.specPath, c.node, to)
+	if err != nil {
+		return err
+	}
+	j, err := readJournal(c.data)
+	if err != nil {
+		return err
+	}
+	run := LedgerRun{At: time.Now().UTC(), To: to, PayTo: map[string]float64{}, Chain: c.chain.Name, Txs: map[string]string{}}
+	paidOwner := map[string]bool{}
+	for who, usd := range st.PayTo {
+		addr := strings.ToLower(who)
+		switch {
+		case strings.HasPrefix(who, "node:"):
+			logger.Info("payout held: node has no payout address yet", "node", strings.TrimPrefix(who, "node:"), "usd", usd)
+			continue
+		case c.skip[addr]:
+			paidOwner[addr] = true // the pool's own hardware: settled, nothing to send
+			run.PayTo[who] = usd
+			continue
+		case usd < c.minPayout:
+			logger.Info("payout carried over: below the minimum", "to", who, "usd", usd)
+			continue
+		}
+		units := int64(math.Floor(usd * 1e6))
+		id := to.Format(time.DateOnly) + ":" + addr
+		if e, seen := j["payout:"+id]; seen && e.Stage != "failed" {
+			if e.Stage == "sent" || (e.Stage == "broadcast" && c.mined(c.chain, e.Tx)) {
+				paidOwner[addr], run.PayTo[who], run.Txs[who] = true, usd, e.Tx
+			} else {
+				logger.Error("payout in flight with no confirmed result; not resending", "to", who, "stage", e.Stage, "tx", e.Tx)
+			}
+			continue
+		}
+		if c.dryRun {
+			logger.Info("dry run: would pay", "to", who, "usd", usd, "chain", c.chain.Name)
+			continue
+		}
+		if err := appendJournal(c.data, journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Chain: c.chain.Name, Stage: "intent", At: time.Now().UTC()}); err != nil {
+			return err
+		}
+		tx, out, err := c.transfer(c.chain, addr, units)
+		if !out {
+			appendJournal(c.data, journalEntry{Kind: "payout", ID: id, Stage: "failed", At: time.Now().UTC()})
+			logger.Error("payout not sent, will retry", "to", who, "err", err)
+			continue
+		}
+		if err != nil {
+			appendJournal(c.data, journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Chain: c.chain.Name, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
+			logger.Error("payout sent, result unknown", "to", who, "tx", tx, "err", err)
+			continue
+		}
+		appendJournal(c.data, journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Chain: c.chain.Name, Stage: "sent", Tx: tx, At: time.Now().UTC()})
+		paidOwner[addr], run.PayTo[who], run.Txs[who] = true, usd, tx
+		logger.Info("payout sent", "to", who, "usd", usd, "tx", tx)
+	}
+	if c.dryRun {
+		return nil
+	}
+	// Settle a provider's work only when what it was owed reached its owner
+	// (or the owner is the pool itself). Unclaimed nodes, amounts carried
+	// over and failed transfers stay unsettled and come back next time.
+	owner, owed := map[string]string{}, map[string]bool{}
+	for _, l := range st.Lines {
+		if l.Owner != "" {
+			owner[l.Provider] = strings.ToLower(l.Owner)
+		}
+		if l.Status == statusPaid {
+			owed[l.Provider] = true
+		}
+	}
+	for pm, t := range st.Settle {
+		provider, _, _ := strings.Cut(pm, "\x00")
+		if owed[provider] && !paidOwner[owner[provider]] {
+			continue
+		}
+		if t.After(ledger.Settled[pm]) {
+			ledger.Settled[pm] = t
+		}
+	}
+	ledger.Runs = append(ledger.Runs, run)
+	return writeJSONAtomic(ledgerPath, ledger)
+}
+
+func settleCmd(args []string) error {
+	fs := flag.NewFlagSet("settle", flag.ExitOnError)
+	c := &settleCfg{skip: map[string]bool{}}
+	fs.StringVar(&c.data, "data", defaultDataDir(), "gateway data directory")
+	fs.StringVar(&c.specPath, "spec", "pool.json", "pool spec")
+	fs.StringVar(&c.node, "node", env("BITLLM_GW_UPSTREAM", "http://127.0.0.1:7778"), "the pool's own node")
+	fs.StringVar(&c.admin, "admin", "http://127.0.0.1:8896", "the gateway's admin listener")
+	fs.StringVar(&c.mnemonic, "wallet", filepath.Join(os.Getenv("HOME"), ".config/bitllm/pool-wallet/account.words"), "the pool wallet's 12 words (address in the same directory)")
+	fs.StringVar(&c.cast, "cast", "cast", "Foundry cast binary")
+	chainName := fs.String("chain", "base", "chain for provider payouts")
+	refunds := fs.Bool("refunds", false, "pay refunds buyers asked for")
+	payouts := fs.Bool("payouts", false, "pay providers' statements")
+	fs.BoolVar(&c.dryRun, "dry-run", false, "log what would be sent, send nothing")
+	fs.Float64Var(&c.minPayout, "min-payout", 1, "smallest payout in USD; less carries over")
+	skip := fs.String("skip", "", "comma-separated owner addresses that are the pool's own (settled, not sent)")
+	fs.Parse(args)
+	c.adminToken = os.Getenv("BITLLM_GW_ADMIN_TOKEN")
+	for _, a := range strings.Split(*skip, ",") {
+		if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
+			c.skip[a] = true
+		}
+	}
+	ch, ok := chainByName(*chainName)
+	if !ok {
+		return fmt.Errorf("unknown chain %q", *chainName)
+	}
+	if v := os.Getenv("BITLLM_GW_SETTLE_RPC"); v != "" { // a local fork, for testing
+		ch.RPC = v
+		for i := range defaultChains {
+			defaultChains[i].RPC = v
+		}
+	}
+	c.chain = ch
+	if !c.dryRun {
+		if ok, why := c.gasOK(); !ok {
+			logger.Warn("settle: sending nothing", "why", why)
+			c.dryRun = true
+		}
+	}
+	if *refunds {
+		if err := settleRefunds(c); err != nil {
+			return err
+		}
+	}
+	if *payouts {
+		return settlePayouts(c, time.Now().UTC().Truncate(24*time.Hour))
+	}
+	return nil
+}
+
+// servePayouts publishes every settled statement: what each address was
+// paid and the transaction, so anyone can check them on chain.
+func (g *Gateway) servePayouts(w http.ResponseWriter, r *http.Request) {
+	l, err := loadLedger(filepath.Join(filepath.Dir(g.workPath), "payouts-ledger.json"))
+	if err != nil {
+		apiError(w, r, http.StatusInternalServerError, "upstream", "ledger unreadable")
+		return
+	}
+	runs := l.Runs
+	if runs == nil {
+		runs = []LedgerRun{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"runs": runs,
+		"note": "Every provider payout of this pool, with its transaction. Payouts to the pool's own hardware are settled without a transfer."})
+}

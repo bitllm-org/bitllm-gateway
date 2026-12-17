@@ -254,3 +254,17 @@ partner serves them. List one only with the partner's agreement.
   pool wallet: list with `GET /admin/refunds`, then `POST /admin/refunds/paid {"id","tx"}`. This is
   a promise, not a contract guarantee; the contract escrow (x402 batch-settlement) is the plan once
   there are paying users.
+
+### Settling with no person involved
+
+`bitllm-gateway settle` pays from the pool wallet (USDC, signed by Foundry's `cast` from the
+wallet's 12 words, which are never logged):
+
+- `-refunds` (hourly timer): every refund buyers asked for, to the address they named.
+- `-payouts` (weekly timer): each provider owner's statement on Base, at least `-min-payout`
+  (default $1; less carries over). `-skip` lists the pool's own owner addresses: settled, not sent.
+
+A journal (`settle-journal.jsonl`) records each transfer before and after it is sent. A transfer
+that never left (no gas, RPC down) is retried next time; one that left with an unknown result is
+never resent, and counts once its receipt shows success. Without gas on a chain nothing is sent
+on it. `GET /payouts` publishes every settled statement with its transactions.
