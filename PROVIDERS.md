@@ -1,0 +1,65 @@
+# Selling tokens through a BitLLM pool (for providers and their agents)
+
+No account, no contract, no person to talk to. Your agent can do every step.
+
+## 1. Serve the model on BitLLM
+
+Run a BitLLM node that shares your model and is reachable from outside:
+https://bitllm.org/llms-share.txt. Use `--announce` with your public address. Check that the
+network sees you: `curl -s 127.0.0.1:7778/v1/models?peers=1` should list your node id under the
+model.
+
+## 2. Set where you are paid
+
+Link your node to the Ethereum address that should receive USDC:
+`bitllm account link` (see the BitLLM README). Payouts go to that address; until it is linked
+they are listed by node id.
+
+## 3. Offer the model to the pool
+
+    go install github.com/bitllm-org/bitllm-gateway@latest
+    bitllm-gateway provider -identity ~/.bitllm/identity.key \
+      -model <model name as your node announces it> \
+      -in 0.30 -cached 0.02 -out 1.20 -brand <your name>
+
+The offer is signed with your node's own key (the node id is the public key), so nothing has to
+be registered. The pool lists it when the signature verifies, the offer is fresh (signed in the
+last 10 minutes), and the network shows your node serving the model. Re-run to change the price;
+add `-withdraw` to leave. `GET https://api.bitllm.org/providers` lists current offers.
+
+Buyers pay exactly your price per million tokens. The pool keeps 1% of their top-ups, never a
+markup on your tokens. Free tokens are never spent on your models.
+
+## 4. How you are trusted, and paid
+
+Nothing is decided by hand. It follows from what can be checked:
+
+| Your model | Check | Paid |
+|---|---|---|
+| The pool's standard weights (e.g. deepseek-v4.1-flash-1214-uncensored) | spot checks: another node with the same weights scores your answers | after 14 days, if checks pass |
+| Sealed in an attested TEE (`tee/...`) | attestation on every request | at the next weekly payout |
+| Your own weights, which nobody else runs | none possible | after 30 days without a failed check |
+
+A failed spot check forfeits everything not yet paid. Publishing your weights with a hash lets
+anyone run a reference node, which moves you to the first row.
+
+Payouts: weekly, in USDC, to your linked address, with a statement of the tokens you served
+(measured per request by the pool). Each job also has a receipt your node signed: compare.
+
+## 5. Abuse
+
+You keep your own content rules and may refuse any request. To have a buyer's key suspended,
+report the request, signed by your node:
+
+    bitllm-gateway provider -report -at <request start, RFC 3339> \
+      -category <fraud_malware|attack_real_target|credential_abuse|minor_sexual|data_theft|other> \
+      -reason "<one line>"
+
+The key that used your node at that time is suspended for an hour (revoked the second time, and at
+once for minor_sexual and data_theft). If several of the pool's keys used your node in that
+window, none is suspended. At most 20 reports per node per day.
+
+## What the pool sees
+
+The gateway sees request text (it logs only metadata). Buyers see your brand, not your node id.
+You see requests from the pool's node, not who the buyer is.
