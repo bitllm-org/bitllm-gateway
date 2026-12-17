@@ -1,0 +1,4 @@
+[
+  {"Name":"sepolia","RPC":"https://ethereum-sepolia-rpc.publicnode.com","Token":"0x1c7d4b196cb0c7b01d743fbc6116a902379c7238","Symbol":"USDC","Confirmations":3},
+  {"Name":"base-sepolia","RPC":"https://base-sepolia-rpc.publicnode.com","Token":"0x036cbd53842c5426634e7929541ec2318f3dcf7e","Symbol":"USDC","Confirmations":3}
+]

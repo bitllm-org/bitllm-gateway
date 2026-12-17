@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -100,6 +101,7 @@ func serve(args []string) error {
 	data := fs.String("data", defaultDataDir(), "directory for keys.json and usage.json")
 	payTo := fs.String("pay-to", env("BITLLM_GW_PAY_TO", ""), "EVM address that receives USDC prepayments; empty = free only (env BITLLM_GW_PAY_TO)")
 	chainsF := fs.String("chains", env("BITLLM_GW_CHAINS", "ethereum,arbitrum,base"), "chains to accept USDC on")
+	chainsFile := fs.String("chains-file", "", "JSON list of chains [{Name,RPC,Token,Symbol,Confirmations}] replacing the built-in ones (testnets, a local fork)")
 	priceIn := fs.Float64("price-in", 0.015, "paid usage: USD per million input tokens")
 	priceCached := fs.Float64("price-cached", 0.004, "paid usage: USD per million input tokens served from the prefix cache")
 	priceOut := fs.Float64("price-out", 0.20, "paid usage: USD per million output tokens")
@@ -156,8 +158,19 @@ func serve(args []string) error {
 	defer stop()
 	if *payTo != "" {
 		var cs []ChainCfg
+		known := defaultChains
+		if *chainsFile != "" {
+			raw, err := os.ReadFile(*chainsFile)
+			if err != nil {
+				return err
+			}
+			known = nil
+			if err := json.Unmarshal(raw, &known); err != nil {
+				return fmt.Errorf("%s: %w", *chainsFile, err)
+			}
+		}
 		for _, name := range strings.Split(*chainsF, ",") {
-			for _, c := range defaultChains {
+			for _, c := range known {
 				if c.Name == strings.TrimSpace(name) {
 					cs = append(cs, c)
 				}
@@ -168,7 +181,13 @@ func serve(args []string) error {
 			return err
 		}
 		g.billing = b
-		go b.Watch(ctx, 30*time.Second)
+		every := 30 * time.Second
+		if v := os.Getenv("BITLLM_GW_SCAN_EVERY"); v != "" {
+			if d, err := time.ParseDuration(v); err == nil {
+				every = d
+			}
+		}
+		go b.Watch(ctx, every)
 		logger.Info("taking USDC prepayments", "pay_to", *payTo, "chains", *chainsF, "price_in", *priceIn, "price_cached", *priceCached, "price_out", *priceOut)
 	}
 	go func() {
