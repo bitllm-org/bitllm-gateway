@@ -166,7 +166,7 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 	return out, nil
 }
 
-var errNeedsBalance = errors.New("this model is not covered by free tokens; prepay to use it: POST /billing/invoice {\"usd\": 5, \"chain\": \"base\"}")
+var errNeedsBalance = errors.New("this model is not covered by free tokens; prepay to use it: POST /billing/invoice {\"usd\": 5, \"chain\": \"ethereum\"}")
 
 func contains(list []string, s string) bool {
 	for _, x := range list {

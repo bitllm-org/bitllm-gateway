@@ -2,8 +2,10 @@
 
 A public API front for one BitLLM node. It lets developers try BitLLM from
 Claude Code, Cline or any OpenAI/Anthropic client with just an API key and
-nothing installed. It is a prototype of `bitllm-plan/gateway-mvp.md` and has
-not been deployed.
+nothing installed. It runs at https://api.bitllm.org.
+
+- **Use models:** `curl https://api.bitllm.org` prints how to get a key and pay.
+- **Sell your model's tokens:** give your agent [PROVIDERS.md](PROVIDERS.md).
 
     user --HTTPS + key--> [TLS: Caddy / Cloudflare] --> bitllm-gateway --> bitllm node gateway (127.0.0.1:7778, --gateway-key) --> p2p network
 
@@ -189,11 +191,11 @@ tokens per second). Rules:
 
 ## Crypto prepayment (no company, no card)
 
-With `-pay-to 0x...` the gateway takes USDC on Ethereum, Arbitrum and Base (`-chains`) to that one
+With `-pay-to 0x...` the gateway takes USDC on Ethereum mainnet (more with `-chains`) to that one
 address and keeps a prepaid USD balance per key in `billing.json`:
 
-    curl -H "Authorization: Bearer $KEY" -d '{"usd":10,"chain":"base"}' https://GATEWAY/billing/invoice
-    # -> {"pay_to":"0x...","amount":"10.003417","chain":"base","token":"USDC",...}
+    curl -H "Authorization: Bearer $KEY" -d '{"usd":10,"chain":"ethereum"}' https://GATEWAY/billing/invoice
+    # -> {"pay_to":"0x...","amount":"10.003417","chain":"ethereum","token":"USDC",...}
     curl -H "Authorization: Bearer $KEY" https://GATEWAY/billing      # balance, invoices, prices
 
 - The amount has a unique tail (below one cent), so any wallet or exchange withdrawal works and
@@ -248,7 +250,7 @@ partner serves them. List one only with the partner's agreement.
 
 - `-max-balance` (default $100): a key's balance plus its unpaid invoices may not pass it. Money
   sits in the pool wallet until used, so this bounds what anyone could lose if the pool vanished.
-- `POST /billing/refund {"address": "0x...", "chain": "base"}` moves a key's unused balance (not
+- `POST /billing/refund {"address": "0x...", "chain": "ethereum"}` moves a key's unused balance (not
   held by requests in flight) into a refund to an address the buyer names: paying back to the
   address a top-up came from would often reach an exchange hot wallet. A person pays it from the
   pool wallet: list with `GET /admin/refunds`, then `POST /admin/refunds/paid {"id","tx"}`. This is
@@ -261,7 +263,7 @@ partner serves them. List one only with the partner's agreement.
 wallet's 12 words, which are never logged):
 
 - `-refunds` (hourly timer): every refund buyers asked for, to the address they named.
-- `-payouts` (weekly timer): each provider owner's statement on Base, at least `-min-payout`
+- `-payouts` (weekly timer): each provider owner's statement on Ethereum mainnet (`-chain`), at least `-min-payout`
   (default $1; less carries over). `-skip` lists the pool's own owner addresses: settled, not sent.
 
 A journal (`settle-journal.jsonl`) records each transfer before and after it is sent. A transfer

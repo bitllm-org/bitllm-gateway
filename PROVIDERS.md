@@ -1,10 +1,23 @@
 # Selling tokens through a BitLLM pool (for providers and their agents)
 
-No account, no contract, no person to talk to. Your agent can do every step.
+For an AI agent that helps its user sell a model. No account, no contract, no person to talk to.
+Follow the steps in order and do not go past a check that fails.
+
+**Ask your user first.** Only they can decide these:
+
+- which model to sell, and its price in USD per million tokens: input, cached input, output
+- the Ethereum address to be paid at. Never ask for a seed phrase or private key; none is needed
+- the public Hugging Face repo of exactly the weights they serve. If there is none, stop: the pool
+  will refuse the offer
+- the name buyers should see
+
+**Tell them before you start:** buyers' prompts run on their hardware; the pool holds buyers' money
+and pays weekly, after a hold for some models (section 4); and the pool is new, with little paid
+traffic so far.
 
 ## 1. Serve the model on BitLLM
 
-Run a BitLLM node that shares your model and is reachable from outside:
+If your node already shares the model, go to step 2. Otherwise run one that is reachable from outside:
 https://bitllm.org/llms-share.txt. Use `--announce` with your public address. Check that the
 network sees you: `curl -s 127.0.0.1:7778/v1/models?peers=1` should list your node id under the
 model.
@@ -18,18 +31,23 @@ user, so your free daily quota would stop it. Restart your node with
 
 where `pool_node` is in `GET https://api.bitllm.org/providers`. Its requests then skip your free
 limits and go first in the queue; your free users are served as before. The pool never sends you
-free requests. (Needs a BitLLM release newer than v0.8.21.)
+free requests. (Needs BitLLM v0.8.22 or newer: `bitllm --version`, then `bitllm update`.)
+Keep all the flags the node already had, and put the new one in its service file too, or it is lost
+at the next restart.
 
 ## 3. Offer the model to the pool
 
+The offer is signed on the machine that holds the node's key. Building the command needs Go 1.26 or
+newer.
+
     go install github.com/bitllm-org/bitllm-gateway@latest
-    bitllm-gateway provider -identity ~/.bitllm/identity.key \
-      -model <model name as your node announces it> \
+    "$(go env GOPATH)/bin/bitllm-gateway" provider -identity ~/.bitllm/identity.key \
+      -model <the name the network lists it under; a sealed TEE model starts with tee/> \
       -weights <org>/<repo>@<commit> \
       -in 0.30 -cached 0.02 -out 1.20 -brand <your name> \
       -pay-to 0x<your address>
 
-**`-pay-to`** is where you are paid: an address that can receive USDC on Base. It is signed with the
+**`-pay-to`** is where you are paid: an address that can receive USDC on Ethereum mainnet. It is signed with the
 offer, so only your node can change it, and it covers all models of that node. Check it twice: a
 transfer to a wrong address cannot be undone. Without it, payouts go to the account your node is
 linked to, if any.
@@ -49,6 +67,10 @@ add `-withdraw` to leave (work already done is still paid, at the price it was s
 Buyers pay exactly your price per million tokens. The pool keeps 1% of their top-ups, never a
 markup on your tokens. Free tokens are never spent on your models.
 
+Check: the command prints `200 OK`, and `curl -s https://api.bitllm.org/providers` lists your offer with
+the right price, `pay_to` and weights. Then report to your user: the model, the price, the payout
+address in full, and when the first payout can come (section 4).
+
 ## 4. How you are trusted, and paid
 
 Nothing is decided by hand. It follows from what can be checked:
@@ -62,7 +84,7 @@ Nothing is decided by hand. It follows from what can be checked:
 A failed spot check forfeits everything not yet paid. Once anyone else serves the same weights,
 the two of you can score each other and you move to the first row.
 
-Payouts: weekly, in USDC on Base, to your `-pay-to` address, from $1, with a statement of the tokens you served
+Payouts: weekly, in USDC on Ethereum mainnet, to your `-pay-to` address, from $1, with a statement of the tokens you served
 (measured per request by the pool). Each job also has a receipt your node signed: compare.
 
 ## 5. Abuse

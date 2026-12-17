@@ -80,13 +80,13 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Strings(chains)
 		fmt.Fprintf(&b, "3. Prepay for more (USDC on %s; the pool keeps %g%% of each top-up as its fee,\n   token prices are the providers' own):\n\n", strings.Join(chains, ", "), bl.TopupFee*100)
-		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"base\"}' %s/billing/invoice\n\n", base)
+		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"ethereum\"}' %s/billing/invoice\n\n", base)
 		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one transfer, from any wallet or exchange. It is credited\n")
 		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n", base)
 		if bl.MaxBalance > 0 {
 			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small.\n", bl.MaxBalance/1e6)
 		}
-		fmt.Fprintf(&b, "   Unused balance back: POST %s/billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"base\"}.\n", base)
+		fmt.Fprintf(&b, "   Unused balance back: POST %s/billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"ethereum\"}.\n", base)
 		fmt.Fprintf(&b, "   Sent automatically, usually within an hour; a promise of this pool, not a contract guarantee.\n\n")
 	}
 	fmt.Fprintf(&b, "Selling tokens: any BitLLM host can join by itself, no contract: https://github.com/bitllm-org/bitllm-gateway/blob/main/PROVIDERS.md\n\n")

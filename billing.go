@@ -67,8 +67,9 @@ type ChainCfg struct {
 	VerifyRPC string
 }
 
-// Defaults: USDC on Ethereum, Arbitrum and Base. The buyer picks; Ethereum
-// costs more gas but depends on no single sequencer.
+// Known chains. The pool uses Ethereum mainnet only unless -chains says
+// otherwise: it depends on no single sequencer, and money comes in and goes
+// out on the same chain.
 var defaultChains = []ChainCfg{
 	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75, VerifyRPC: "https://eth.drpc.org"},
 	{Name: "arbitrum", RPC: "https://arb1.arbitrum.io/rpc", Token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", Symbol: "USDC", Confirmations: 40, Overlap: 2400, VerifyRPC: "https://arbitrum.drpc.org"},
@@ -694,7 +695,7 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 			Chain string  `json:"chain"`
 		}
 		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil {
-			apiError(w, r, http.StatusBadRequest, "invalid", `send {"usd": 10, "chain": "base"}`)
+			apiError(w, r, http.StatusBadRequest, "invalid", `send {"usd": 10, "chain": "ethereum"}`)
 			return
 		}
 		inv, err := b.NewInvoice(k.ID, req.Chain, req.USD)
@@ -718,7 +719,7 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 			Chain   string `json:"chain"`
 		}
 		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil {
-			apiError(w, r, http.StatusBadRequest, "invalid", `send {"address": "0x...", "chain": "base"}`)
+			apiError(w, r, http.StatusBadRequest, "invalid", `send {"address": "0x...", "chain": "ethereum"}`)
 			return
 		}
 		rf, err := b.RequestRefund(k.ID, req.Chain, req.Address)

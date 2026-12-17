@@ -106,7 +106,7 @@ func serve(args []string) error {
 	ttl := fs.Duration("network-ttl", 2*time.Minute, "how long to cache network.json")
 	data := fs.String("data", defaultDataDir(), "directory for keys.json and usage.json")
 	payTo := fs.String("pay-to", env("BITLLM_GW_PAY_TO", ""), "EVM address that receives USDC prepayments; empty = free only (env BITLLM_GW_PAY_TO)")
-	chainsF := fs.String("chains", env("BITLLM_GW_CHAINS", "ethereum,arbitrum,base"), "chains to accept USDC on")
+	chainsF := fs.String("chains", env("BITLLM_GW_CHAINS", "ethereum"), "chains to accept USDC on, of ethereum, arbitrum, base")
 	chainsFile := fs.String("chains-file", "", "JSON list of chains [{Name,RPC,Token,Symbol,Confirmations}] replacing the built-in ones (testnets, a local fork)")
 	priceIn := fs.Float64("price-in", 0.015, "paid usage: USD per million input tokens")
 	priceCached := fs.Float64("price-cached", 0.004, "paid usage: USD per million input tokens served from the prefix cache")

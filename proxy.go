@@ -381,7 +381,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	bal := g.billing.Balance(k.ID)
 	if bal < -maxDebt {
 		apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
-			"this key owes $%.4f from requests that ran past its free tokens; prepay to go on: POST /billing/invoice {\"usd\": 5, \"chain\": \"base\"}", float64(-bal)/1e6))
+			"this key owes $%.4f from requests that ran past its free tokens; prepay to go on: POST /billing/invoice {\"usd\": 5, \"chain\": \"ethereum\"}", float64(-bal)/1e6))
 		return
 	}
 	paid := bal > 0
@@ -520,7 +520,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		msg += ". Free tokens reset at 00:00 UTC. Run your own node for more: https://bitllm.org"
 		if g.billing != nil {
-			msg += `. Or prepay in USDC: POST /billing/invoice {"usd": 5, "chain": "base"} with this key`
+			msg += `. Or prepay in USDC: POST /billing/invoice {"usd": 5, "chain": "ethereum"} with this key`
 		}
 		apiError(w, r, http.StatusTooManyRequests, "quota", msg)
 		return

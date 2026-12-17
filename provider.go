@@ -231,7 +231,7 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 		return errors.New("bad model or brand name")
 	}
 	if o.PayTo != "" && !validPayTo(o.PayTo) {
-		return errors.New("pay_to must be a 0x... EVM address that can receive USDC on Base")
+		return errors.New("pay_to must be a 0x... EVM address that can receive USDC on Ethereum mainnet")
 	}
 	if !o.Withdraw {
 		if o.Price.In < 0 || o.Price.Cached < 0 || o.Price.Out <= 0 || o.Price.In > 1000 || o.Price.Out > 1000 {
@@ -524,7 +524,7 @@ func providerCmd(args []string) error {
 	out := fs.Float64("out", 0, "offer: USD per million output tokens")
 	brand := fs.String("brand", "", "offer: name shown to buyers")
 	weights := fs.String("weights", "", "offer: the public Hugging Face repo of the exact weights you serve, org/name@revision")
-	payTo := fs.String("pay-to", "", "offer: your 0x address, paid weekly in USDC on Base for all of this node's work (default: the one you gave before, else the account the node is linked to)")
+	payTo := fs.String("pay-to", "", "offer: your 0x address, paid weekly in USDC on Ethereum mainnet for all of this node's work (default: the one you gave before, else the account the node is linked to)")
 	withdraw := fs.Bool("withdraw", false, "offer: take the model off this pool")
 	report := fs.Bool("report", false, "report abuse instead of making an offer")
 	at := fs.String("at", "", "report: when the request started (RFC 3339)")
@@ -539,7 +539,7 @@ func providerCmd(args []string) error {
   remove:  bitllm-gateway provider -model ... -withdraw
   report:  bitllm-gateway provider -report -at 2026-12-18T10:04:00Z -category fraud_malware -reason "phishing kit"
 
-Payouts go to -pay-to (USDC on Base), or without it to the account your node is linked to. The pool checks that the
+Payouts go to -pay-to (USDC on Ethereum mainnet), or without it to the account your node is linked to. The pool checks that the
 network shows your node serving the model. Flags:
 `)
 		fs.PrintDefaults()

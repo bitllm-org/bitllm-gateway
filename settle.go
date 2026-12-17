@@ -30,6 +30,7 @@ type settleCfg struct {
 	chain                                   ChainCfg
 	dryRun                                  bool
 	minPayout                               float64
+	maxRefundGwei                           float64
 	skip                                    map[string]bool                                                      // owner addresses paid to themselves: settled, not sent
 	sendFn                                  func(chain ChainCfg, addr string, units int64) (string, bool, error) // tests replace it
 }
@@ -92,8 +93,35 @@ func (c *settleCfg) gasOn(chain ChainCfg) (bool, string) {
 		return false, "cannot read the wallet's gas balance: " + err.Error()
 	}
 	v, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
-	if v < 0.00002 {
-		return false, fmt.Sprintf("the pool wallet has %s ETH on %s: add a little for gas", strings.TrimSpace(string(out)), chain.Name)
+	gwei, err := c.gasPrice(chain)
+	if err != nil {
+		return false, "cannot read the gas price: " + err.Error()
+	}
+	if need := max(0.00002, 3*transferGas*gwei/1e9); v < need { // a few transfers
+		return false, fmt.Sprintf("the pool wallet has %s ETH on %s and needs %.6f: add a little for gas", strings.TrimSpace(string(out)), chain.Name, need)
+	}
+	return true, ""
+}
+
+const transferGas = 65_000 // a USDC transfer
+
+func (c *settleCfg) gasPrice(chain ChainCfg) (gwei float64, err error) {
+	out, err := exec.Command(c.cast, "gas-price", "--rpc-url", chain.RPC).Output()
+	if err != nil {
+		return 0, err
+	}
+	wei, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	return wei / 1e9, err
+}
+
+// refundGasOK: refunds may be small and a buyer can ask for many, so they
+// wait for cheap gas; the hourly run tries again.
+func (c *settleCfg) refundGasOK(chain ChainCfg) (bool, string) {
+	if ok, why := c.gasOn(chain); !ok || c.sendFn != nil || c.maxRefundGwei <= 0 {
+		return ok, why
+	}
+	if gwei, err := c.gasPrice(chain); err != nil || gwei > c.maxRefundGwei {
+		return false, fmt.Sprintf("gas is %.2f gwei on %s, above -max-refund-gwei %g (%v)", gwei, chain.Name, c.maxRefundGwei, err)
 	}
 	return true, ""
 }
@@ -195,7 +223,7 @@ func settleRefunds(c *settleCfg) error {
 			logger.Error("refund in flight with no confirmed result; not resending", "id", rf.ID, "stage", e.Stage, "tx", e.Tx)
 			continue
 		}
-		if ok, why := c.gasOn(chain); !ok && !c.dryRun {
+		if ok, why := c.refundGasOK(chain); !ok && !c.dryRun {
 			logger.Warn("refund waits for gas", "id", rf.ID, "why", why)
 			continue
 		}
@@ -348,11 +376,12 @@ func settleCmd(args []string) error {
 	fs.StringVar(&c.admin, "admin", "http://127.0.0.1:8896", "the gateway's admin listener")
 	fs.StringVar(&c.mnemonic, "wallet", filepath.Join(os.Getenv("HOME"), ".config/bitllm/pool-wallet/account.words"), "the pool wallet's 12 words (address in the same directory)")
 	fs.StringVar(&c.cast, "cast", "cast", "Foundry cast binary")
-	chainName := fs.String("chain", "base", "chain for provider payouts")
+	chainName := fs.String("chain", "ethereum", "chain for provider payouts")
 	refunds := fs.Bool("refunds", false, "pay refunds buyers asked for")
 	payouts := fs.Bool("payouts", false, "pay providers' statements")
 	fs.BoolVar(&c.dryRun, "dry-run", false, "log what would be sent, send nothing")
 	fs.Float64Var(&c.minPayout, "min-payout", 1, "smallest payout in USD; less carries over")
+	fs.Float64Var(&c.maxRefundGwei, "max-refund-gwei", 2, "refunds wait while gas costs more than this; 0 = never wait")
 	skip := fs.String("skip", "", "comma-separated owner addresses that are the pool's own (settled, not sent)")
 	fs.Parse(args)
 	c.adminToken = os.Getenv("BITLLM_GW_ADMIN_TOKEN")
