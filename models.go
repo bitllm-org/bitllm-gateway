@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -124,5 +125,55 @@ func filterModels(body []byte, usable map[string]bool, allowTEE func(string) boo
 		kept = append(kept, raw)
 	}
 	doc["data"], _ = json.Marshal(kept)
+	return json.Marshal(doc)
+}
+
+// addRoutes lists each route (a buyer-facing model served by several
+// providers) as a model, shaped like the first of its providers that is
+// listed, so OpenAI and Anthropic clients read it like any other.
+func addRoutes(body []byte, routes map[string][]string) ([]byte, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+	var data []json.RawMessage
+	if err := json.Unmarshal(doc["data"], &data); err != nil {
+		return nil, err
+	}
+	byID := map[string]json.RawMessage{}
+	for _, raw := range data {
+		var m struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw, &m) == nil {
+			byID[m.ID] = raw
+		}
+	}
+	names := make([]string, 0, len(routes))
+	for n := range routes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		for _, c := range routes[name] {
+			raw, ok := byID[c]
+			if !ok {
+				continue
+			}
+			var m map[string]json.RawMessage
+			if json.Unmarshal(raw, &m) != nil {
+				break
+			}
+			m["id"], _ = json.Marshal(name)
+			if _, ok := m["display_name"]; ok {
+				m["display_name"], _ = json.Marshal(name)
+			}
+			if b, err := json.Marshal(m); err == nil {
+				data = append(data, b)
+			}
+			break
+		}
+	}
+	doc["data"], _ = json.Marshal(data)
 	return json.Marshal(doc)
 }

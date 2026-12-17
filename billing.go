@@ -32,8 +32,11 @@ type Billing struct {
 	// PriceIn / PriceCached / PriceOut: what paid usage costs, USD per
 	// million tokens. Cached is input served from the prefix cache.
 	PriceIn, PriceCached, PriceOut float64
-	client                         *http.Client
-	now                            func() time.Time
+	// TopupFee: the pool's income, a share of each top-up kept as a fee
+	// (0.05 = 5%), as OpenRouter does; token prices pass through unmarked.
+	TopupFee float64
+	client   *http.Client
+	now      func() time.Time
 
 	mu     sync.Mutex
 	st     billingState
@@ -74,6 +77,7 @@ type Invoice struct {
 	Created time.Time `json:"created"`
 	Expires time.Time `json:"expires"`
 	PaidTx  string    `json:"paid_tx,omitempty"`
+	Fee     int64     `json:"fee,omitempty"` // micro-USD kept by the pool when paid
 	PaidAt  time.Time `json:"paid_at,omitzero"`
 }
 
@@ -267,14 +271,18 @@ func (b *Billing) pruneLocked(now time.Time) {
 	b.st.Invoices = kept
 }
 
+// fee is the pool's share of a top-up, in micro-USD.
+func (b *Billing) fee(units int64) int64 { return int64(float64(units)*b.TopupFee + 0.5) }
+
 // credit matches one incoming transfer to an open invoice. Called with b.mu held.
 func (b *Billing) creditLocked(chain, tx, from string, units int64, at time.Time) {
 	for _, inv := range b.st.Invoices {
 		if inv.Chain == chain && inv.PaidTx == "" && inv.Units == units && at.Before(inv.Expires.Add(invoiceGrace)) &&
 			!at.Before(inv.Created.Add(-5*time.Minute)) { // a transfer older than the invoice is not its payment
 			inv.PaidTx, inv.PaidAt = tx, at
-			b.st.Balances[inv.Key] += units
-			logger.Info("payment credited", "key", inv.Key, "chain", chain, "usd", float64(units)/1e6, "tx", tx)
+			inv.Fee = b.fee(units)
+			b.st.Balances[inv.Key] += units - inv.Fee
+			logger.Info("payment credited", "key", inv.Key, "chain", chain, "usd", float64(units)/1e6, "fee", float64(inv.Fee)/1e6, "tx", tx)
 			return
 		}
 	}
@@ -625,7 +633,9 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
 			"invoice": inv.ID, "chain": c.Name, "token": c.Symbol, "token_contract": c.Token,
 			"pay_to": b.address, "amount": fmt.Sprintf("%d.%06d", inv.Units/1e6, inv.Units%1e6),
-			"expires_at": inv.Expires,
+			"expires_at":  inv.Expires,
+			"credit_usd":  float64(inv.Units-b.fee(inv.Units)) / 1e6,
+			"fee_percent": b.TopupFee * 100,
 			"note": "Send exactly this amount, in one transfer, on this chain. The last digits identify your payment. " +
 				"It is credited after the chain confirms it, usually within a few minutes.",
 		})
@@ -666,7 +676,7 @@ func (b *Billing) Assign(tx, key string) (int64, error) {
 	}
 	for i, u := range b.st.Unmatched {
 		if strings.EqualFold(u.Tx, tx) {
-			b.st.Balances[key] += u.Units
+			b.st.Balances[key] += u.Units - b.fee(u.Units)
 			b.st.Unmatched = append(b.st.Unmatched[:i], b.st.Unmatched[i+1:]...)
 			b.saveLocked()
 			logger.Info("unmatched payment assigned", "key", key, "usd", float64(u.Units)/1e6, "tx", tx)

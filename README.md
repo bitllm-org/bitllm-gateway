@@ -228,3 +228,18 @@ may set:
 
 Partner models keep their own names on the network (`lyber/...`, `phala/...`), so only that
 partner serves them. List one only with the partner's agreement.
+
+### One model, several providers (OpenRouter conventions)
+
+- `routes` in the spec maps a buyer-facing model name to the network models that may serve it,
+  one per provider: `"routes": {"deepseek-v4.1-flash-1214": ["deepseek-v4.1-flash-1214-uncensored",
+  "lyber/deepseek-v4.1-flash-1214-abliterated"]}`. Route only the same weights, or name the route
+  so buyers know the provider may change behaviour.
+- Buyers may send OpenRouter's `provider` object: `order`, `only`, `ignore` (brands or network
+  names), `sort` (`price` default, `throughput`, `latency`, from measured speed), `max_price`
+  (`prompt`, `completion`, USD per million) and `allow_fallbacks` (default true). When a provider
+  cannot answer before anything reached the buyer, the next one is tried.
+- Prices pass through: a partner model with `pass_through` is sold at its `price_usd_per_m` and the
+  partner is paid exactly that. The pool's income is `-topup-fee` (default 5%) of each top-up.
+- Free tokens apply only to models marked `free` (the pool's own hardware). A key without a
+  balance is routed to those only; partner models need a prepaid balance (402 otherwise).

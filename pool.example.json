@@ -21,7 +21,9 @@
       "fast": {
         "max_ttft_ms": 4000,
         "min_tok_s": 20
-      }
+      },
+      "free": true,
+      "brand": "BitLLM ring"
     }
   },
   "trusted_providers": [

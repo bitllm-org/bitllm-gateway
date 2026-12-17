@@ -20,10 +20,10 @@ func TestPartnerModelPricingAndBrand(t *testing.T) {
 	if resp.StatusCode != 200 || resp.Header.Get("X-Pool-Provider") != "lyber" {
 		t.Fatalf("status %d brand %q", resp.StatusCode, resp.Header.Get("X-Pool-Provider"))
 	}
-	// 10 in + 5 out at the model's price: 10*10 + 5*40 = 300, of which the
-	// one free token left today covers 1/15: 280 charged
-	if got := b.Balance(f.keyID); got != 1_000_000-280 {
-		t.Fatalf("balance %d, want %d", got, 1_000_000-280)
+	// 10 in + 5 out at the partner's price, none of it free (free tokens
+	// are for the pool's own hardware): 10*10 + 5*40 = 300
+	if got := b.Balance(f.keyID); got != 1_000_000-300 {
+		t.Fatalf("balance %d, want %d", got, 1_000_000-300)
 	}
 }
 
@@ -50,9 +50,17 @@ func TestListedTEEModel(t *testing.T) {
 	if resp, _ := f.do("POST", chatURL, `{"model":"tee/secret"}`, f.bearer()); resp.StatusCode != 400 {
 		t.Fatalf("unlisted tee/: %d", resp.StatusCode)
 	}
-	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{"tee/secret": {Verify: "tee", Brand: "Phala"}, "good": {}}}
+	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{"tee/secret": {Verify: "tee", Brand: "Phala"}, "good": {Free: true}}}
+	if resp, _ := f.do("POST", chatURL, `{"model":"tee/secret"}`, f.bearer()); resp.StatusCode != 402 {
+		t.Fatalf("partner tee/ on free tokens: %d", resp.StatusCode)
+	}
+	b, _ := newTestBilling(t, f.dir)
+	f.gw.billing = b
+	b.mu.Lock()
+	b.st.Balances[f.keyID] = 1_000_000
+	b.mu.Unlock()
 	if resp, _ := f.do("POST", chatURL, `{"model":"tee/secret"}`, f.bearer()); resp.StatusCode != 200 {
-		t.Fatalf("listed tee/: %d", resp.StatusCode)
+		t.Fatalf("listed tee/ with a balance: %d", resp.StatusCode)
 	}
 	_, body := f.do("GET", "/v1/models", "", f.bearer())
 	if !strings.Contains(body, "tee/secret") {

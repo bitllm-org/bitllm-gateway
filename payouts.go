@@ -24,6 +24,12 @@ type PoolSpec struct {
 	// deters a cheat that saves a little on every request if getting caught
 	// costs far more than the one checked request.
 	HoldbackDays int `json:"holdback_days"`
+	// Routes: a buyer-facing model name -> the network models (one per
+	// provider) that may serve it. A request for a route is sent to the best
+	// of them by the buyer's "provider" preferences, falling back to the
+	// next when one cannot answer. List only models with the same weights,
+	// or say plainly in the name that the provider may change behaviour.
+	Routes map[string][]string `json:"routes,omitempty"`
 	// Trusted: the pool's own hardware. Paid without spot checks: nobody
 	// else can score it when it is the only server of a model, and the pool
 	// would only be checking itself.
@@ -55,6 +61,13 @@ type ModelSpec struct {
 	// HoldbackDays overrides the pool's holdback for this model (e.g. a
 	// shorter one for a known partner). Nil = the pool's.
 	HoldbackDays *int `json:"holdback_days,omitempty"`
+	// PassThrough: the provider is paid exactly what buyers pay (Sell), in
+	// every lane: a partner who set its own price gets it in full.
+	PassThrough bool `json:"pass_through,omitempty"`
+	// Free: free tokens may be spent on this model. Only for the pool's
+	// own hardware: on a partner's model the pool would be paying the
+	// partner for what buyers got free.
+	Free bool `json:"free,omitempty"`
 	// Brand: who serves it, shown to buyers (X-Pool-Provider, the usage
 	// page). Empty = not shown.
 	Brand string `json:"brand,omitempty"`
@@ -105,6 +118,9 @@ func LoadSpec(path string) (*PoolSpec, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	for name, m := range s.Models {
+		if m.PassThrough {
+			continue // paid at its sell price
+		}
 		for _, l := range []string{laneFast, laneEconomy} {
 			if _, ok := m.Pay[l]; !ok {
 				return nil, fmt.Errorf("%s: model %s has no %q price", path, name, l)
@@ -248,6 +264,9 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 		l.Out += w.Out
 		if ok {
 			p := ms.Pay[k.lane]
+			if ms.PassThrough {
+				p = ms.Sell
+			}
 			c := min(w.Cached, w.In)
 			l.USD += (float64(w.In-c)*p.In + float64(c)*p.Cached + float64(w.Out)*p.Out) / 1e6
 		}

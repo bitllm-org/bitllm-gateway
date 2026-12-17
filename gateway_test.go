@@ -33,12 +33,15 @@ type fakeUpstream struct {
 	hits     atomic.Int32
 	// hold, when set, blocks each completion until it is closed or the
 	// request is cancelled; canceled is signalled on cancellation.
-	hold     chan struct{}
-	canceled chan struct{}
-	release  chan struct{} // streaming: second chunk waits for this
-	noUsage  bool
-	failWith int    // answer completions with this status and the node's "no peer" text
-	failBody string // or this body
+	hold      chan struct{}
+	canceled  chan struct{}
+	release   chan struct{} // streaming: second chunk waits for this
+	noUsage   bool
+	failWith  int    // answer completions with this status and the node's "no peer" text
+	failBody  string // or this body
+	failModel string // only for this model ("" = all)
+	lastBody  string // the last completion request body received
+	lastModel string
 }
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {
@@ -66,7 +69,16 @@ func (f *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.hits.Add(1)
-	if f.failWith != 0 {
+	raw, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(strings.NewReader(string(raw)))
+	var peek struct {
+		Model string `json:"model"`
+	}
+	json.Unmarshal(raw, &peek)
+	f.mu.Lock()
+	f.lastBody, f.lastModel = string(raw), peek.Model
+	f.mu.Unlock()
+	if f.failWith != 0 && (f.failModel == "" || f.failModel == peek.Model) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(f.failWith)
 		if f.failBody != "" {
@@ -684,7 +696,7 @@ func TestWorkLogRecordsProviderAndTiming(t *testing.T) {
 
 func TestSpecLimitsModels(t *testing.T) {
 	f := newFixture(t, Config{}, nil)
-	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{"good": {}}}
+	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true}}}
 	resp, body := f.do("GET", "/v1/models", "", f.bearer())
 	if resp.StatusCode != 200 || !strings.Contains(body, `"good"`) || strings.Contains(body, "busy-one") {
 		t.Fatalf("models %d %s", resp.StatusCode, body)

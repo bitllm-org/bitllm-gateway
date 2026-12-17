@@ -38,6 +38,27 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			}
 			fmt.Fprintln(&b, line)
 		}
+		if len(g.spec.Routes) > 0 {
+			fmt.Fprintf(&b, "\nModels with several providers (one name; the gateway picks the cheapest that answers,\nor follow OpenRouter-style \"provider\": {\"order\", \"only\", \"ignore\", \"sort\", \"max_price\", \"allow_fallbacks\"}):\n")
+			rn := make([]string, 0, len(g.spec.Routes))
+			for n := range g.spec.Routes {
+				rn = append(rn, n)
+			}
+			sort.Strings(rn)
+			for _, n := range rn {
+				var parts []string
+				for _, c := range g.spec.Routes[n] {
+					br := c
+					if ms := g.spec.Models[c]; ms != nil && ms.Brand != "" {
+						br = ms.Brand
+					}
+					p := g.sellPrice(c)
+					parts = append(parts, fmt.Sprintf("%s $%g/$%g", br, p.In, p.Out))
+				}
+				fmt.Fprintf(&b, "  %s  (%s)\n", n, strings.Join(parts, ", "))
+			}
+		}
+		fmt.Fprintln(&b, "\nFree tokens apply to the pool's own hardware only; partner models need a prepaid balance.")
 		fmt.Fprintln(&b)
 	}
 	fmt.Fprintf(&b, "1. Get a key (one per address per day, shown once):\n\n    curl -X POST %s/keys\n\n", base)
@@ -51,7 +72,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			chains = append(chains, n)
 		}
 		sort.Strings(chains)
-		fmt.Fprintf(&b, "3. Prepay for more (USDC on %s):\n\n", strings.Join(chains, ", "))
+		fmt.Fprintf(&b, "3. Prepay for more (USDC on %s; the pool keeps %g%% of each top-up as its fee,\n   token prices are the providers' own):\n\n", strings.Join(chains, ", "), bl.TopupFee*100)
 		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"base\"}' %s/billing/invoice\n\n", base)
 		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one transfer, from any wallet or exchange. It is credited\n")
 		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n\n", base)

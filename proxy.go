@@ -53,6 +53,7 @@ type Gateway struct {
 	readSlots chan struct{}    // request bodies being read at once
 	resv      map[string]int64 // free tokens reserved by requests in flight, per key, per address and for the pool
 	ipUsage   *Usage           // free tokens used per client address per day
+	stats     statsBook        // recent speed per network model, for provider sort=throughput/latency
 
 	healthMu sync.Mutex
 	healthAt time.Time
@@ -392,26 +393,41 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var meta struct {
-		Model     string `json:"model"`
-		Stream    bool   `json:"stream"`
-		MaxTokens int64  `json:"max_tokens"`
-		MaxCompl  int64  `json:"max_completion_tokens"`
+		Model     string        `json:"model"`
+		Stream    bool          `json:"stream"`
+		MaxTokens int64         `json:"max_tokens"`
+		MaxCompl  int64         `json:"max_completion_tokens"`
+		Provider  ProviderPrefs `json:"provider"`
 	}
 	if err := json.Unmarshal(body, &meta); err != nil {
 		apiError(w, r, http.StatusBadRequest, "invalid", "request body is not valid JSON")
 		return
 	}
 	rec.Model, rec.Stream = meta.Model, meta.Stream
-	if teeModel(meta.Model) && !g.listedTEE(meta.Model) {
+	// Which network models may answer, best first: one per provider of the
+	// requested model, filtered and ordered by the buyer's "provider"
+	// preferences. Free tokens only go to the pool's own hardware.
+	cands, cerr := g.candidates(meta.Model, meta.Provider, !paid)
+	if cerr != nil {
+		if errors.Is(cerr, errNeedsBalance) {
+			apiError(w, r, http.StatusPaymentRequired, "quota", cerr.Error())
+		} else {
+			apiError(w, r, http.StatusBadRequest, "invalid", cerr.Error())
+		}
+		return
+	}
+	kept := cands[:0]
+	for _, c := range cands {
+		if !teeModel(c) || g.listedTEE(c) {
+			kept = append(kept, c)
+		}
+	}
+	if cands = kept; len(cands) == 0 {
 		apiError(w, r, http.StatusBadRequest, "invalid",
 			"tee/ models are not offered through the public gateway: the gateway would see the plaintext. Use your own node for end-to-end sealed requests")
 		return
 	}
-	if g.spec != nil && g.spec.Models[meta.Model] == nil {
-		apiError(w, r, http.StatusBadRequest, "invalid",
-			fmt.Sprintf("model %q is not offered by this pool; GET /v1/models lists what is. Every model on the network is reachable from your own node: https://bitllm.org", meta.Model))
-		return
-	}
+	freeOK := g.spec == nil || g.spec.Models[cands[0]].Free
 
 	if !g.acquire(k.ID, maxConc) {
 		w.Header().Set("Retry-After", "2")
@@ -441,7 +457,11 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		outCap = meta.MaxCompl
 	}
 	ip := "ip:" + g.ipBucket(r)
-	freeLeft, allowedOut, reserved, why := g.admitFree(k.ID, ip, daily, est, outCap, paid)
+	var freeLeft, allowedOut, reserved int64
+	var why string
+	if freeOK {
+		freeLeft, allowedOut, reserved, why = g.admitFree(k.ID, ip, daily, est, outCap, paid)
+	}
 	if !paid && reserved == 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(secondsToUTCMidnight()))
 		msg := "daily free token cap reached: no free tokens left today " + why
@@ -464,43 +484,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 
 	var m *meter
 	var provider string
-	proxy := *g.proxy
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		for h := range resp.Header { // which node answered is the pool's business, not the buyer's
-			if strings.HasPrefix(strings.ToLower(h), "x-bitllm-") {
-				if strings.EqualFold(h, "X-Bitllm-Peer") {
-					provider = resp.Header.Get(h)
-				}
-				resp.Header.Del(h)
-			}
-		}
-		if g.spec != nil {
-			if ms := g.spec.Models[meta.Model]; ms != nil && ms.Brand != "" {
-				resp.Header.Set("X-Pool-Provider", ms.Brand)
-			}
-		}
-		if resp.StatusCode/100 != 2 {
-			// errors carry no usage and are not charged
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			resp.Body.Close()
-			if st, nb, ok := friendlyUpstreamError(r, resp.StatusCode, raw, meta.Model); ok {
-				resp.StatusCode, raw = st, nb
-				resp.Header.Set("Content-Type", "application/json")
-				if st == 503 && resp.Header.Get("Retry-After") == "" {
-					resp.Header.Set("Retry-After", "30")
-				}
-			}
-			resp.Body = io.NopCloser(bytes.NewReader(raw))
-			resp.ContentLength = int64(len(raw))
-			resp.Header.Set("Content-Length", strconv.Itoa(len(raw)))
-			return nil
-		}
-		sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
-		m = newMeter(resp.Body, sse, nil)
-		m.bodyIn = est
-		resp.Body = m
-		return nil
-	}
+	served := cands[0]
 	// Accounting runs in a defer: when the client goes away mid-stream the
 	// reverse proxy aborts the handler with a panic, and whatever was
 	// generated until then must still be counted, charged and logged.
@@ -517,20 +501,83 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		in, out, estimated := m.tokens()
 		total := in + out
 		free := min(total, reserved)
+		if g.spec != nil && !g.spec.Models[served].Free {
+			free = 0 // a fallback to a partner's model is never free
+		}
 		g.usage.Add(k.ID, in, out)
 		g.ipUsage.Add(ip, free, 0)
 		g.free.add(time.Now(), free)
-		g.chargePaid(k.ID, meta.Model, free, in, m.cached, out)
+		g.chargePaid(k.ID, served, free, in, m.cached, out)
 		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
 		if total > 0 {
-			wk := Work{TS: start.UTC(), Key: k.ID, Model: meta.Model, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
+			wk := Work{TS: start.UTC(), Key: k.ID, Model: served, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
 				Estimated: estimated, Stream: meta.Stream, Canceled: rec.Canceled}
 			wk.measure(start, m)
 			rec.TTFTms, rec.TokS = wk.TTFTms, wk.TokS
 			g.work.Add(wk)
+			g.stats.add(served, wk.TokS, wk.TTFTms)
 		}
 	}()
-	proxy.ServeHTTP(w, r)
+	for i, cand := range cands {
+		served = cand
+		last := i == len(cands)-1
+		fwd := rewriteForProvider(body, cand)
+		r.Body = io.NopCloser(bytes.NewReader(fwd))
+		r.ContentLength = int64(len(fwd))
+		retry := false
+		proxy := *g.proxy
+		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, errRetry) {
+				retry = true // nothing was written; the loop tries the next provider
+				return
+			}
+			g.proxy.ErrorHandler(w, r, err)
+		}
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			for h := range resp.Header { // which node answered is the pool's business, not the buyer's
+				if strings.HasPrefix(strings.ToLower(h), "x-bitllm-") {
+					if strings.EqualFold(h, "X-Bitllm-Peer") {
+						provider = resp.Header.Get(h)
+					}
+					resp.Header.Del(h)
+				}
+			}
+			if g.spec != nil {
+				if ms := g.spec.Models[cand]; ms != nil && ms.Brand != "" {
+					resp.Header.Set("X-Pool-Provider", ms.Brand)
+				}
+			}
+			if resp.StatusCode/100 != 2 {
+				// errors carry no usage and are not charged
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+				if st, nb, ok := friendlyUpstreamError(r, resp.StatusCode, raw, meta.Model); ok {
+					if !last {
+						logger.Info("provider unavailable, trying the next", "model", cand, "status", resp.StatusCode)
+						return errRetry
+					}
+					resp.StatusCode, raw = st, nb
+					resp.Header.Set("Content-Type", "application/json")
+					if st == 503 && resp.Header.Get("Retry-After") == "" {
+						resp.Header.Set("Retry-After", "30")
+					}
+				}
+				resp.Body = io.NopCloser(bytes.NewReader(raw))
+				resp.ContentLength = int64(len(raw))
+				resp.Header.Set("Content-Length", strconv.Itoa(len(raw)))
+				return nil
+			}
+			sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+			m = newMeter(resp.Body, sse, nil)
+			m.bodyIn = est
+			resp.Body = m
+			return nil
+		}
+		proxy.ServeHTTP(w, r)
+		if !retry {
+			break
+		}
+	}
 }
 
 // setMaxTokens rewrites the output limit of a request body (max_tokens, or
@@ -649,6 +696,9 @@ func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := filterModels(b, usable, g.listedTEE)
+	if err == nil && g.spec != nil && len(g.spec.Routes) > 0 {
+		out, err = addRoutes(out, g.spec.Routes)
+	}
 	if err != nil {
 		apiError(w, r, http.StatusBadGateway, "upstream", "the BitLLM node sent a model list this gateway cannot read")
 		return
