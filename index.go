@@ -83,6 +83,13 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"ethereum\"}' %s/billing/invoice\n\n", base)
 		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one transfer, from any wallet or exchange. It is credited\n")
 		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n", base)
+		for _, c := range bl.chains {
+			if c.Router != "" {
+				fmt.Fprintf(&b, "   ETH works too, from your own wallet (not an exchange): send the transaction in pay_with_eth (to, value_wei,\n")
+				fmt.Fprintf(&b, "   data). It buys exactly the invoice's USDC and returns the unspent ETH. Never send plain ETH to pay_to.\n")
+				break
+			}
+		}
 		if bl.MaxBalance > 0 {
 			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small.\n", bl.MaxBalance/1e6)
 		}

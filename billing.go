@@ -48,6 +48,9 @@ type Billing struct {
 	holds  map[string]int64  // micro-USD held by paid requests in flight, per key
 	dirty  bool              // balances changed by Charge, saved by Flush
 	window map[string]uint64 // blocks per eth_getLogs call, halved on errors
+
+	quoteMu sync.Mutex
+	quotes  map[string]ethQuote // chain -> last ETH price
 }
 
 type ChainCfg struct {
@@ -65,13 +68,18 @@ type ChainCfg struct {
 	// transfer (successful, same block and log) before it is credited, so
 	// one lying or broken endpoint cannot mint balance. Empty = no check.
 	VerifyRPC string
+	// Uniswap v3 on this chain, to pay a USDC invoice in ETH (ethpay.go).
+	// No Router = USDC only.
+	ChainID              int
+	WETH, Router, Quoter string
 }
 
 // Known chains. The pool uses Ethereum mainnet only unless -chains says
 // otherwise: it depends on no single sequencer, and money comes in and goes
 // out on the same chain.
 var defaultChains = []ChainCfg{
-	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75, VerifyRPC: "https://eth.drpc.org"},
+	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75, VerifyRPC: "https://eth.drpc.org",
+		ChainID: 1, WETH: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", Router: "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45", Quoter: "0x61ffe014ba17989e743c5f6cb21bf9697530b21e"},
 	{Name: "arbitrum", RPC: "https://arb1.arbitrum.io/rpc", Token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", Symbol: "USDC", Confirmations: 40, Overlap: 2400, VerifyRPC: "https://arbitrum.drpc.org"},
 	{Name: "base", RPC: "https://base-rpc.publicnode.com", Token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", Symbol: "USDC", Confirmations: 20, Overlap: 300, VerifyRPC: "https://mainnet.base.org"},
 }
@@ -156,6 +164,7 @@ func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, 
 	b.st = billingState{Balances: map[string]int64{}, Cursor: map[string]uint64{}, Seen: map[string]bool{}, SeenBlock: map[string]uint64{}}
 	b.window = map[string]uint64{}
 	b.holds = map[string]int64{}
+	b.quotes = map[string]ethQuote{}
 	if raw, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(raw, &b.st); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
@@ -703,16 +712,14 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 			apiError(w, r, http.StatusBadRequest, "invalid", err.Error())
 			return
 		}
-		c := b.chains[inv.Chain]
-		json.NewEncoder(w).Encode(map[string]any{
-			"invoice": inv.ID, "chain": c.Name, "token": c.Symbol, "token_contract": c.Token,
-			"pay_to": b.address, "amount": fmt.Sprintf("%d.%06d", inv.Units/1e6, inv.Units%1e6),
-			"expires_at":  inv.Expires,
-			"credit_usd":  float64(inv.Units-b.fee(inv.Units)) / 1e6,
-			"fee_percent": b.TopupFee * 100,
-			"note": "Send exactly this amount, in one transfer, on this chain. The last digits identify your payment. " +
-				"It is credited after the chain confirms it, usually within a few minutes.",
-		})
+		json.NewEncoder(w).Encode(b.invoiceView(r.Context(), *inv))
+	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/billing/invoice/"):
+		inv, ok := b.invoiceOf(k.ID, strings.TrimPrefix(r.URL.Path, "/billing/invoice/"))
+		if !ok {
+			apiError(w, r, http.StatusNotFound, "not_found", "this key has no such invoice")
+			return
+		}
+		json.NewEncoder(w).Encode(b.invoiceView(r.Context(), inv))
 	case r.Method == "POST" && r.URL.Path == "/billing/refund":
 		var req struct {
 			Address string `json:"address"`

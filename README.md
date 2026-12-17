@@ -201,6 +201,12 @@ address and keeps a prepaid USD balance per key in `billing.json`:
 - The amount has a unique tail (below one cent), so any wallet or exchange withdrawal works and
   nothing needs signing. Send exactly that amount in one transfer; a late payment still counts for
   48 hours after the invoice expires (by block time). At most 3 unpaid invoices per key.
+- **ETH works too.** The invoice carries `pay_with_eth`: one transaction (`to`, `value_wei`, `data`) the buyer sends
+  from their own wallet. Uniswap's router turns the ETH into exactly the invoice's USDC for the pool address and returns the
+  unspent ETH in the same transaction, so the pool never holds ETH or sets its price, and the watcher sees an ordinary
+  USDC transfer. It is valid for 30 minutes; `GET /billing/invoice/ID` gives a fresh one. With Foundry:
+  `cast send TO DATA --value VALUE_WEI`. Plain ETH sent to `pay_to` is not credited, and exchange withdrawals cannot
+  carry the call: use USDC from an exchange. Refunds are in USDC.
 - A transfer that matches no invoice (e.g. an exchange rounded the amount) is kept as unmatched:
   `curl -H "X-Admin-Token: $BITLLM_GW_ADMIN_TOKEN" 127.0.0.1:8896/admin/unmatched`, then
   `curl -H "X-Admin-Token: $BITLLM_GW_ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"tx":"0x...","key":"k_..."}' 127.0.0.1:8896/admin/assign`.
