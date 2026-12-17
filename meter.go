@@ -55,6 +55,8 @@ type meter struct {
 	closed   bool
 
 	firstToken time.Time // first SSE chunk that carries generated text
+	textChunks int64     // SSE chunks that carry generated text: at least one token each
+	bodyIn     int64     // input estimate from the request size, for answers that report no usage
 	lastByte   time.Time
 	now        func() time.Time
 }
@@ -121,8 +123,11 @@ func (m *meter) appendLine(b []byte) {
 func (m *meter) sseLine(l []byte) {
 	l = bytes.TrimSuffix(l, []byte("\r"))
 	data, ok := bytes.CutPrefix(l, []byte("data:"))
-	if ok && m.firstToken.IsZero() && carriesText(data) {
-		m.firstToken = m.now()
+	if ok && carriesText(data) {
+		m.textChunks++
+		if m.firstToken.IsZero() {
+			m.firstToken = m.now()
+		}
 	}
 	if !ok || !bytes.Contains(data, []byte(`"usage"`)) {
 		return // cheap filter: most chunks are content deltas
@@ -168,14 +173,27 @@ func (m *meter) finish() {
 	}
 }
 
-// tokens returns what to charge. A response without usage (an upstream that
-// ignored include_usage, or a stream cut short) is charged by size at four
-// bytes per token: an overcount, since the bytes include JSON framing.
+// tokens returns what to charge. Reported usage is trusted, but never below
+// what was seen: a stream the client cut before its usage chunk (or one that
+// only carried Anthropic's opening output count) is charged at least one
+// token per text chunk received, and its input from the request size.
+// Without any usage a non-streamed body is charged by size at four bytes per
+// token, an overcount since the bytes include JSON framing.
 func (m *meter) tokens() (in, out int64, estimated bool) {
-	if m.reported {
-		return m.in, m.out, false
+	in, out = m.in, m.out
+	if !m.reported {
+		in, estimated = m.bodyIn, true
+		if !m.sse {
+			out = m.bytes / 4
+		}
 	}
-	return 0, m.bytes / 4, true
+	if in == 0 && m.bodyIn > 0 {
+		in, estimated = m.bodyIn, true
+	}
+	if m.textChunks > out {
+		out, estimated = m.textChunks, true
+	}
+	return in, out, estimated
 }
 
 // carriesText reports whether an SSE data payload holds generated text, so the

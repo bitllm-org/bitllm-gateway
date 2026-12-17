@@ -134,7 +134,13 @@ func serve(args []string) error {
 	if *openSignup {
 		g.signup = NewSignup(filepath.Join(*data, "keys.json"), *ipHeader)
 	}
-	g.free = &freePool{limit: *freePoolF}
+	ipUsage, err := OpenUsage(filepath.Join(*data, "free-usage.json"))
+	if err != nil {
+		return err
+	}
+	g.ipUsage = ipUsage
+	g.free = &freePool{limit: *freePoolF, store: ipUsage}
+	g.cfg.ClientIPHeader = *ipHeader
 	if *specF != "" {
 		spec, err := LoadSpec(*specF)
 		if err != nil {
@@ -202,6 +208,9 @@ func serve(args []string) error {
 			case <-t.C:
 				if err := usage.Flush(); err != nil {
 					logger.Error("usage flush failed", "err", err)
+				}
+				if err := g.ipUsage.Flush(); err != nil {
+					logger.Error("free usage flush failed", "err", err)
 				}
 			}
 		}

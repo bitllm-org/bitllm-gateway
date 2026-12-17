@@ -32,9 +32,23 @@ func NewSignup(keysPath, proxyHeader string) *Signup {
 	return &Signup{keysPath: keysPath, TrustProxyHeader: proxyHeader, now: time.Now, byIP: map[string]time.Time{}}
 }
 
-func (s *Signup) clientIP(r *http.Request) string {
-	if s.TrustProxyHeader != "" {
-		if v := strings.TrimSpace(strings.Split(r.Header.Get(s.TrustProxyHeader), ",")[0]); v != "" {
+func (s *Signup) clientIP(r *http.Request) string { return clientIP(r, s.TrustProxyHeader) }
+
+// ipBucket groups IPv6 clients by /48: providers often hand one user a /56
+// or a /48, so a /64 would give one person thousands of addresses.
+func ipBucket(ip string) string {
+	p := net.ParseIP(ip)
+	if p != nil && p.To4() == nil {
+		return p.Mask(net.CIDRMask(48, 128)).String()
+	}
+	return ip
+}
+
+// clientIP is the caller's address: from header when the gateway sits behind
+// a proxy that sets it (and nothing else can reach the gateway), else the TCP peer.
+func clientIP(r *http.Request, header string) string {
+	if header != "" {
+		if v := strings.TrimSpace(strings.Split(r.Header.Get(header), ",")[0]); v != "" {
 			return v
 		}
 	}
@@ -45,13 +59,15 @@ func (s *Signup) clientIP(r *http.Request) string {
 	return host
 }
 
-// ipBucket groups IPv6 clients by /64, which one user usually owns whole.
-func ipBucket(ip string) string {
-	p := net.ParseIP(ip)
-	if p != nil && p.To4() == nil {
-		return p.Mask(net.CIDRMask(64, 128)).String()
-	}
-	return ip
+// hashedBucket is what is stored about an address: a short hash of its
+// bucket, never the address.
+func hashedBucket(ip string) string {
+	h := sha256.Sum256([]byte("bitllm-gw-ip:" + ipBucket(ip)))
+	return hex.EncodeToString(h[:8])
+}
+
+func (g *Gateway) ipBucket(r *http.Request) string {
+	return hashedBucket(clientIP(r, g.cfg.ClientIPHeader))
 }
 
 func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
@@ -65,8 +81,7 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusMethodNotAllowed, "invalid", "POST /keys to get a key")
 		return
 	}
-	h := sha256.Sum256([]byte("bitllm-gw-ip:" + ipBucket(s.clientIP(r))))
-	ipKey := hex.EncodeToString(h[:8]) // never store the address itself
+	ipKey := hashedBucket(s.clientIP(r)) // never store the address itself
 	s.mu.Lock()
 	now := s.now()
 	if last, ok := s.byIP[ipKey]; ok && now.Sub(last) < 24*time.Hour {
@@ -109,35 +124,25 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 
 // freePool caps the free tokens all keys together use per UTC day, so that
 // many anonymous keys cannot add up to more than the pool chooses to give.
+// It counts in the same persisted store as the per-address usage, so a
+// restart does not hand out the day's free tokens again.
 type freePool struct {
-	mu    sync.Mutex
-	day   string
-	used  int64
 	limit int64 // 0 = no shared cap
+	store *Usage
 }
 
-func (f *freePool) room(now time.Time) bool {
-	if f == nil || f.limit <= 0 {
-		return true
+const poolCounter = "pool"
+
+func (f *freePool) left(now time.Time) int64 {
+	if f == nil || f.limit <= 0 || f.store == nil {
+		return 1 << 62
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.roll(now)
-	return f.used < f.limit
+	return f.limit - f.store.Today(poolCounter).Input
 }
 
 func (f *freePool) add(now time.Time, n int64) {
-	if f == nil || f.limit <= 0 || n <= 0 {
+	if f == nil || f.limit <= 0 || f.store == nil || n <= 0 {
 		return
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.roll(now)
-	f.used += n
-}
-
-func (f *freePool) roll(now time.Time) {
-	if d := now.UTC().Format(time.DateOnly); d != f.day {
-		f.day, f.used = d, 0
-	}
+	f.store.Add(poolCounter, n, 0)
 }

@@ -443,8 +443,10 @@ func TestDailyCap(t *testing.T) {
 	if resp, _ := f.do("POST", chatURL, oaBody, f.bearer()); resp.StatusCode != 200 { // 15 tokens
 		t.Fatal(resp.StatusCode)
 	}
-	if resp, _ := f.do("POST", msgURL, anBody, f.xkey()); resp.StatusCode != 200 { // 22 more: over
-		t.Fatal(resp.StatusCode)
+	// 5 free tokens left, and this request's input alone is estimated larger:
+	// refused before it reaches the upstream, so the cap is not overrun.
+	if resp, body := f.do("POST", msgURL, anBody, f.xkey()); resp.StatusCode != 429 || !strings.Contains(body, "larger than the 5 free tokens") {
+		t.Fatalf("over-size request: %d %s", resp.StatusCode, body)
 	}
 	resp, body := f.do("POST", chatURL, oaBody, f.bearer())
 	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") == "" {
@@ -457,8 +459,8 @@ func TestDailyCap(t *testing.T) {
 	if resp.StatusCode != 429 || anthropicError(t, body) != "rate_limit_error" {
 		t.Fatalf("anthropic over cap: %d %s", resp.StatusCode, body)
 	}
-	if n := f.up.hits.Load(); n != 2 {
-		t.Fatalf("upstream hits %d, want 2", n)
+	if n := f.up.hits.Load(); n != 1 {
+		t.Fatalf("upstream hits %d, want 1", n)
 	}
 	// Per-key override lifts the cap for that key only.
 	editKeys(filepath.Join(f.dir, "keys.json"), func(kf *keyFile) error {

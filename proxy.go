@@ -24,6 +24,9 @@ type Config struct {
 	MaxBody       int64
 	// PaidConcurrent: concurrent requests for a key with a positive balance.
 	PaidConcurrent int
+	// ClientIPHeader: take the client address from this header (e.g.
+	// CF-Connecting-IP behind a Cloudflare tunnel). Empty = the TCP peer.
+	ClientIPHeader string
 }
 
 type Gateway struct {
@@ -41,6 +44,8 @@ type Gateway struct {
 
 	mu       sync.Mutex
 	inflight map[string]int
+	resv     map[string]int64 // free tokens reserved by requests in flight, per key, per address and for the pool
+	ipUsage  *Usage           // free tokens used per client address per day
 
 	healthMu sync.Mutex
 	healthAt time.Time
@@ -61,7 +66,9 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 		cfg.MaxBody = 16 << 20 // the node's own request limit
 	}
 	g := &Gateway{cfg: cfg, auth: auth, usage: usage, probes: probes,
-		inflight: map[string]int{}, client: &http.Client{Timeout: 3 * time.Second}}
+		inflight: map[string]int{}, resv: map[string]int64{}, client: &http.Client{Timeout: 3 * time.Second}}
+	g.ipUsage, _ = OpenUsage("") // in memory; serve swaps in a persisted one
+	g.free = &freePool{store: g.ipUsage}
 	g.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(cfg.Upstream) // also sets Host to the upstream's, which the node insists be local
@@ -264,29 +271,15 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	maxConc, daily := g.limits(k)
-	// Free tokens first; past the daily cap a key with a positive balance
-	// goes on and pays per token.
-	paid := g.billing.Balance(k.ID) > 0
+	bal := g.billing.Balance(k.ID)
+	if bal < -maxDebt {
+		apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
+			"this key owes $%.4f from requests that ran past its free tokens; prepay to go on: POST /billing/invoice {\"usd\": 5, \"chain\": \"base\"}", float64(-bal)/1e6))
+		return
+	}
+	paid := bal > 0
 	if paid && g.cfg.PaidConcurrent > maxConc {
 		maxConc = g.cfg.PaidConcurrent
-	}
-	usedBefore := g.usage.Today(k.ID).Total()
-	freeLeft := max(0, daily-usedBefore)
-	poolOpen := g.free.room(time.Now())
-	if !poolOpen {
-		freeLeft = 0
-	}
-	if freeLeft == 0 && !paid {
-		w.Header().Set("Retry-After", strconv.Itoa(secondsToUTCMidnight()))
-		msg := fmt.Sprintf("daily free token cap reached (%d of %d tokens); it resets at 00:00 UTC. Run your own node for more: https://bitllm.org", usedBefore, daily)
-		if !poolOpen {
-			msg = "today's free tokens for all keys are used up; they reset at 00:00 UTC. Run your own node for more: https://bitllm.org"
-		}
-		if g.billing != nil {
-			msg += `. Or prepay in USDC: POST /billing/invoice {"usd": 10, "chain": "base"} with this key`
-		}
-		apiError(w, r, http.StatusTooManyRequests, "quota", msg)
-		return
 	}
 	if !g.acquire(k.ID, maxConc) {
 		w.Header().Set("Retry-After", "2")
@@ -330,6 +323,31 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("model %q is not offered by this pool; GET /v1/models lists what is. Every model on the network is reachable from your own node: https://bitllm.org", meta.Model))
 		return
 	}
+
+	// Free tokens first. They are counted per key, per client address (so
+	// more keys from one address add nothing) and for all keys together, and
+	// a request reserves its input up front so that parallel requests cannot
+	// all spend the same remainder. Past the free tokens, a key with a
+	// positive balance goes on and pays per token.
+	est := int64(len(body))/4 + 1
+	ip := "ip:" + g.ipBucket(r)
+	freeLeft, why := g.freeRoom(k.ID, ip, daily)
+	if !paid && freeLeft < est {
+		w.Header().Set("Retry-After", strconv.Itoa(secondsToUTCMidnight()))
+		msg := "daily free token cap reached: no free tokens left today " + why
+		if freeLeft > 0 {
+			msg = fmt.Sprintf("this request (about %d input tokens) is larger than the %d free tokens left today %s", est, freeLeft, why)
+		}
+		msg += ". Free tokens reset at 00:00 UTC. Run your own node for more: https://bitllm.org"
+		if g.billing != nil {
+			msg += `. Or prepay in USDC: POST /billing/invoice {"usd": 5, "chain": "base"} with this key`
+		}
+		apiError(w, r, http.StatusTooManyRequests, "quota", msg)
+		return
+	}
+	reserved := min(est, freeLeft)
+	g.reserve(k.ID, ip, reserved)
+
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 
@@ -337,37 +355,93 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	var provider string
 	proxy := *g.proxy
 	proxy.ModifyResponse = func(resp *http.Response) error {
+		for h := range resp.Header { // which node answered is the pool's business, not the buyer's
+			if strings.HasPrefix(strings.ToLower(h), "x-bitllm-") {
+				if strings.EqualFold(h, "X-Bitllm-Peer") {
+					provider = resp.Header.Get(h)
+				}
+				resp.Header.Del(h)
+			}
+		}
 		if resp.StatusCode/100 != 2 {
 			return nil // errors carry no usage and are not charged
 		}
-		provider = resp.Header.Get("X-Bitllm-Peer")
 		sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 		m = newMeter(resp.Body, sse, nil)
+		m.bodyIn = est
 		resp.Body = m
 		return nil
 	}
-	proxy.ServeHTTP(w, r)
-
-	if m != nil {
+	// Accounting runs in a defer: when the client goes away mid-stream the
+	// reverse proxy aborts the handler with a panic, and whatever was
+	// generated until then must still be counted, charged and logged.
+	defer func() {
+		g.unreserve(k.ID, ip, reserved)
+		if r.Context().Err() != nil {
+			rec.Canceled = true
+		}
+		if m == nil {
+			g.usage.Add(k.ID, 0, 0)
+			return
+		}
 		m.Close() // idempotent; makes sure the tail is parsed
-		in, out, est := m.tokens()
+		in, out, estimated := m.tokens()
+		total := in + out
+		free := min(total, freeLeft)
 		g.usage.Add(k.ID, in, out)
+		g.ipUsage.Add(ip, free, 0)
+		g.free.add(time.Now(), free)
 		g.chargePaid(k.ID, freeLeft, in, m.cached, out)
-		g.free.add(time.Now(), min(in+out, freeLeft))
-		rec.In, rec.Out, rec.Estimated = in, out, est
-		rec.Provider = provider
-		if in+out > 0 {
+		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
+		if total > 0 {
 			wk := Work{TS: start.UTC(), Key: k.ID, Model: meta.Model, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
-				Estimated: est, Stream: meta.Stream, Canceled: r.Context().Err() != nil}
+				Estimated: estimated, Stream: meta.Stream, Canceled: rec.Canceled}
 			wk.measure(start, m)
 			rec.TTFTms, rec.TokS = wk.TTFTms, wk.TokS
 			g.work.Add(wk)
 		}
-	} else {
-		g.usage.Add(k.ID, 0, 0)
+	}()
+	proxy.ServeHTTP(w, r)
+}
+
+// maxDebt: a key that owes more than this (micro-USD) is refused until it
+// prepays. Debt comes only from the one request that ran past the free tokens.
+const maxDebt = 10_000
+
+// freeRoom is how many free tokens a request may still use: the least of
+// what is left to the key, to its client address and to everyone today,
+// after what requests in flight have reserved. why says which ran out.
+func (g *Gateway) freeRoom(key, ip string, daily int64) (int64, string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	left := daily - g.usage.Today(key).Total() - g.resv[key]
+	why := fmt.Sprintf("for this key (%d a day)", daily)
+	if l := daily - g.ipUsage.Today(ip).Total() - g.resv[ip]; l < left {
+		left, why = l, fmt.Sprintf("for your address (%d a day, whatever the number of keys)", daily)
 	}
-	if r.Context().Err() != nil {
-		rec.Canceled = true
+	if p := g.free.left(time.Now()) - g.resv[poolResv]; p < left {
+		left, why = p, "for all keys together"
+	}
+	return max(0, left), why
+}
+
+const poolResv = "\x00pool"
+
+func (g *Gateway) reserve(key, ip string, n int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.resv[key] += n
+	g.resv[ip] += n
+	g.resv[poolResv] += n
+}
+
+func (g *Gateway) unreserve(key, ip string, n int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, id := range []string{key, ip, poolResv} {
+		if g.resv[id] -= n; g.resv[id] <= 0 {
+			delete(g.resv, id)
+		}
 	}
 }
 

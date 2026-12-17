@@ -149,7 +149,7 @@ func TestCachedInputIsCheaper(t *testing.T) {
 func TestSignupAndFreePool(t *testing.T) {
 	f := newFixture(t, Config{DailyTokens: 1000}, nil)
 	f.gw.signup = NewSignup(filepath.Join(f.dir, "keys.json"), "X-Real-IP")
-	f.gw.free = &freePool{limit: 20}
+	f.gw.free = &freePool{limit: 20, store: f.gw.ipUsage}
 	resp, body := f.do("POST", "/keys", "", hdr{"X-Real-IP": "203.0.113.7"})
 	if resp.StatusCode != 201 || !strings.Contains(body, `"key":"sk-bitllm-`) {
 		t.Fatalf("signup %d %s", resp.StatusCode, body)
@@ -170,7 +170,7 @@ func TestSignupAndFreePool(t *testing.T) {
 	f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
 	f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
 	resp, body = f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
-	if resp.StatusCode != 429 || !strings.Contains(body, "all keys") {
+	if resp.StatusCode != 429 || !strings.Contains(body, "all keys together") {
 		t.Fatalf("want shared-pool 429, got %d %s", resp.StatusCode, body)
 	}
 }
