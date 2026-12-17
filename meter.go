@@ -182,7 +182,7 @@ func (m *meter) tokens() (in, out int64, estimated bool) {
 // first such chunk marks the time to first token. The role-only opening chunk
 // (OpenAI) and message_start / ping events (Anthropic) do not count.
 func carriesText(data []byte) bool {
-	for _, k := range [][]byte{[]byte(`"content":"`), []byte(`"text":"`), []byte(`"reasoning_content":"`), []byte(`"thinking":"`)} {
+	for _, k := range [][]byte{[]byte(`"content":"`), []byte(`"text":"`), []byte(`"reasoning_content":"`), []byte(`"reasoning":"`), []byte(`"thinking":"`)} {
 		if i := bytes.Index(data, k); i >= 0 && i+len(k) < len(data) && data[i+len(k)] != '"' {
 			return true
 		}

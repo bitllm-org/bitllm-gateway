@@ -84,7 +84,7 @@ func TestLane(t *testing.T) {
 
 func TestCarriesText(t *testing.T) {
 	yes := []string{`{"choices":[{"delta":{"content":"Hi"}}]}`, `{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}`,
-		`{"choices":[{"delta":{"reasoning_content":"hm"}}]}`}
+		`{"choices":[{"delta":{"reasoning_content":"hm"}}]}`, `{"choices":[{"delta":{"reasoning":"We need"}}]}`}
 	no := []string{`{"choices":[{"delta":{"role":"assistant","content":""}}]}`, `{"type":"message_start","message":{"usage":{"input_tokens":3}}}`, `{"type":"ping"}`}
 	for _, s := range yes {
 		if !carriesText([]byte(s)) {

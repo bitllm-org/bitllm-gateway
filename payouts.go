@@ -215,7 +215,11 @@ func BuildStatement(spec *PoolSpec, work []Work, from, to time.Time, audits map[
 
 func fetchJSON(url string, v any) error {
 	c := &http.Client{Timeout: 15 * time.Second}
-	resp, err := c.Get(url)
+	req, _ := http.NewRequest("GET", url, nil)
+	if k := os.Getenv("BITLLM_GW_UPSTREAM_KEY"); k != "" {
+		req.Header.Set("Authorization", "Bearer "+k) // the node's --gateway-key
+	}
+	resp, err := c.Do(req)
 	if err != nil {
 		return err
 	}
