@@ -209,7 +209,7 @@ func (g *Gateway) authenticate(r *http.Request) (*Key, bool) {
 }
 
 // chargePaid bills the part of a request that went past the free daily cap.
-func (g *Gateway) chargePaid(key string, freeLeft, in, cached, out int64) {
+func (g *Gateway) chargePaid(key, model string, freeLeft, in, cached, out int64) {
 	if g.billing == nil || in+out == 0 {
 		return
 	}
@@ -218,7 +218,21 @@ func (g *Gateway) chargePaid(key string, freeLeft, in, cached, out int64) {
 		return
 	}
 	frac := float64(over) / float64(in+out)
-	g.billing.Charge(key, int64(float64(g.billing.Cost(in, cached, out))*frac+0.5))
+	g.billing.Charge(key, int64(float64(g.billing.CostAt(g.sellPrice(model), in, cached, out))*frac+0.5))
+}
+
+// sellPrice is what buyers pay for a model: the spec's price, else the
+// gateway's defaults.
+func (g *Gateway) sellPrice(model string) Price {
+	if g.spec != nil {
+		if m := g.spec.Models[model]; m != nil && (m.Sell.In > 0 || m.Sell.Out > 0) {
+			return m.Sell
+		}
+	}
+	if g.billing == nil {
+		return Price{}
+	}
+	return Price{In: g.billing.PriceIn, Cached: g.billing.PriceCached, Out: g.billing.PriceOut}
 }
 
 func (g *Gateway) limits(k *Key) (int, int64) {
@@ -449,6 +463,11 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 				resp.Header.Del(h)
 			}
 		}
+		if g.spec != nil {
+			if ms := g.spec.Models[meta.Model]; ms != nil && ms.Brand != "" {
+				resp.Header.Set("X-Pool-Provider", ms.Brand)
+			}
+		}
 		if resp.StatusCode/100 != 2 {
 			// errors carry no usage and are not charged
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -490,7 +509,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		g.usage.Add(k.ID, in, out)
 		g.ipUsage.Add(ip, free, 0)
 		g.free.add(time.Now(), free)
-		g.chargePaid(k.ID, free, in, m.cached, out)
+		g.chargePaid(k.ID, meta.Model, free, in, m.cached, out)
 		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
 		if total > 0 {
 			wk := Work{TS: start.UTC(), Key: k.ID, Model: meta.Model, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,

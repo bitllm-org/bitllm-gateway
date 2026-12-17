@@ -168,8 +168,13 @@ func (b *Billing) Balance(key string) int64 {
 // Cost is what a request costs in micro-USD. cached is the part of in that
 // came from the prefix cache.
 func (b *Billing) Cost(in, cached, out int64) int64 {
+	return b.CostAt(Price{In: b.PriceIn, Cached: b.PriceCached, Out: b.PriceOut}, in, cached, out)
+}
+
+// CostAt is Cost at a given price (USD per million tokens).
+func (b *Billing) CostAt(p Price, in, cached, out int64) int64 {
 	cached = min(max(cached, 0), in)
-	return int64(float64(in-cached)*b.PriceIn + float64(cached)*b.PriceCached + float64(out)*b.PriceOut + 0.5) // USD/M * tokens = micro-USD
+	return int64(float64(in-cached)*p.In + float64(cached)*p.Cached + float64(out)*p.Out + 0.5) // USD/M * tokens = micro-USD
 }
 
 // Charge takes micro-USD from a key. A balance may go below zero by at most

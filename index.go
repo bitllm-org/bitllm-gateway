@@ -26,7 +26,16 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, "Open-weight models served by independent hardware on the BitLLM network (https://bitllm.org).\n")
 	fmt.Fprintf(&b, "OpenAI- and Anthropic-compatible. No account, no email: get a key, pay in USDC if you need more.\n\n")
 	if len(models) > 0 {
-		fmt.Fprintf(&b, "Models: %s\n\n", strings.Join(models, ", "))
+		fmt.Fprintf(&b, "Models (USD per million tokens past the free allowance: input / cached input / output):\n")
+		for _, name := range models {
+			p := g.sellPrice(name)
+			line := fmt.Sprintf("  %s  $%g / $%g / $%g", name, p.In, p.Cached, p.Out)
+			if br := g.spec.Models[name].Brand; br != "" {
+				line += "  (served by " + br + ")"
+			}
+			fmt.Fprintln(&b, line)
+		}
+		fmt.Fprintln(&b)
 	}
 	fmt.Fprintf(&b, "1. Get a key (one per address per day, shown once):\n\n    curl -X POST %s/keys\n\n", base)
 	_, daily := g.limits(&Key{})
@@ -42,8 +51,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "3. Prepay for more (USDC on %s):\n\n", strings.Join(chains, ", "))
 		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"base\"}' %s/billing/invoice\n\n", base)
 		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one transfer, from any wallet or exchange. It is credited\n")
-		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n", base)
-		fmt.Fprintf(&b, "   Price per million tokens past the free allowance: input $%g, cached input $%g, output $%g.\n\n", bl.PriceIn, bl.PriceCached, bl.PriceOut)
+		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n\n", base)
 	}
 	fmt.Fprintf(&b, "Privacy: this gateway and the host that answers can read your requests. The gateway logs only\n")
 	fmt.Fprintf(&b, "metadata (key id, model, token counts, timing), never prompts or answers. For privacy or volume,\n")

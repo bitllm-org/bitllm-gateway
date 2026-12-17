@@ -40,6 +40,34 @@ type ModelSpec struct {
 	// Pay is USD per million tokens paid to the provider, per lane.
 	Pay  map[string]Price `json:"pay_usd_per_m"`
 	Fast FastBar          `json:"fast"`
+	// Sell: what buyers pay per million tokens for this model; zero = the
+	// gateway's -price-* defaults. A partner's model is sold at its price
+	// plus the pool's margin, not at the pool's own hardware price.
+	Sell Price `json:"price_usd_per_m"`
+	// Verify: how the pool trusts this model's providers.
+	//   "spot_check" (default): paid after the pool node's spot checks pass,
+	//                           with the holdback;
+	//   "trusted":  the pool's own hardware or a partner under agreement,
+	//               paid without checks;
+	//   "tee":      served sealed in a TEE whose attestation the node checks
+	//               on every request; paid without spot checks.
+	Verify string `json:"verify,omitempty"`
+	// HoldbackDays overrides the pool's holdback for this model (e.g. a
+	// shorter one for a known partner). Nil = the pool's.
+	HoldbackDays *int `json:"holdback_days,omitempty"`
+	// Brand: who serves it, shown to buyers (X-Pool-Provider, the usage
+	// page). Empty = not shown.
+	Brand string `json:"brand,omitempty"`
+}
+
+// trustedModel: paid without spot checks or holdback.
+func (s *ModelSpec) trustedModel() bool { return s.Verify == "trusted" || s.Verify == "tee" }
+
+func (s *ModelSpec) holdback(pool int) int {
+	if s.HoldbackDays != nil {
+		return *s.HoldbackDays
+	}
+	return pool
 }
 
 type Price struct {
@@ -165,7 +193,6 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 			failed[p] = true
 		}
 	}
-	cutoff := to.AddDate(0, 0, -spec.HoldbackDays)
 	trusted := map[string]bool{}
 	for _, p := range spec.Trusted {
 		trusted[p] = true
@@ -179,13 +206,19 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 		}
 		ms, ok := spec.Models[w.Model]
 		k := key{provider: w.Provider, model: w.Model}
+		hold := spec.HoldbackDays
+		if ok {
+			hold = ms.holdback(hold)
+		}
+		cutoff := to.AddDate(0, 0, -hold)
+		ownHW := trusted[w.Provider] || (ok && ms.trustedModel())
 		switch {
 		case !ok:
 			k.lane, k.status, k.reason = "-", statusForfeited, "not a standard model of this pool"
 		case w.Provider == "":
 			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, "node did not name the provider"
-		case trusted[w.Provider]:
-			k.lane, k.status, k.reason = ms.lane(w), statusPaid, "pool's own hardware"
+		case ownHW:
+			k.lane, k.status, k.reason = ms.lane(w), statusPaid, "trusted: "+map[bool]string{true: "pool's own hardware", false: ms.Verify}[trusted[w.Provider]]
 		case failed[w.Provider]:
 			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, "failed spot checks"
 		default:
@@ -193,8 +226,8 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 			switch st := audits[pm]; st {
 			case "pass":
 				k.status = statusPaid
-				if spec.HoldbackDays > 0 && !w.TS.Before(cutoff) {
-					k.status, k.reason = statusHeld, fmt.Sprintf("holdback: last %d days", spec.HoldbackDays)
+				if hold > 0 && !w.TS.Before(cutoff) {
+					k.status, k.reason = statusHeld, fmt.Sprintf("holdback: last %d days", hold)
 				}
 			case "":
 				k.status, k.reason = statusHeld, "not spot-checked yet"
@@ -218,9 +251,9 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 			c := min(w.Cached, w.In)
 			l.USD += (float64(w.In-c)*p.In + float64(c)*p.Cached + float64(w.Out)*p.Out) / 1e6
 		}
-		if k.status != statusHeld || trusted[w.Provider] {
+		if k.status != statusHeld || ownHW {
 			through := cutoff
-			if trusted[w.Provider] || k.status == statusForfeited {
+			if ownHW || k.status == statusForfeited {
 				through = to
 			}
 			if through.After(settle[pm]) {

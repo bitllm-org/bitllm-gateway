@@ -212,3 +212,19 @@ address and keeps a prepaid USD balance per key in `billing.json`:
   key with a positive balance keeps going, gets `-paid-concurrent` slots and pays `-price-in`,
   `-price-cached`, `-price-out` per million tokens. A key owing more than a cent is refused until
   it prepays. A stream the client cuts is still charged for what it received.
+
+### Partner models
+
+A pool can sell a partner's model next to its own hardware. Each entry in the spec's `models`
+may set:
+
+- `price_usd_per_m` (`in`, `cached_in`, `out`): what buyers pay for that model, e.g. the
+  partner's ask plus the pool's margin. Empty = the gateway's `-price-*` defaults.
+- `verify`: `spot_check` (default: paid after the pool node's checks pass, with the holdback),
+  `trusted` (a partner under agreement, paid without checks), `tee` (served sealed in a TEE whose
+  attestation the node checks on every request).
+- `holdback_days`: overrides the pool's holdback for that model.
+- `brand`: shown to buyers (usage page, `X-Pool-Provider` response header).
+
+Partner models keep their own names on the network (`lyber/...`, `phala/...`), so only that
+partner serves them. List one only with the partner's agreement.
