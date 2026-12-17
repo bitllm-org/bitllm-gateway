@@ -190,6 +190,9 @@ func serve(args []string) error {
 		if err != nil {
 			return err
 		}
+		if *topupFee < 0 || *topupFee >= 0.5 {
+			return fmt.Errorf("-topup-fee %g: want a share between 0 and 0.5", *topupFee)
+		}
 		b.TopupFee = *topupFee
 		g.billing = b
 		every := 30 * time.Second

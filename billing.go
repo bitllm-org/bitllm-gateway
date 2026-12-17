@@ -40,6 +40,7 @@ type Billing struct {
 
 	mu     sync.Mutex
 	st     billingState
+	holds  map[string]int64  // micro-USD held by paid requests in flight, per key
 	dirty  bool              // balances changed by Charge, saved by Flush
 	window map[string]uint64 // blocks per eth_getLogs call, halved on errors
 }
@@ -77,7 +78,8 @@ type Invoice struct {
 	Created time.Time `json:"created"`
 	Expires time.Time `json:"expires"`
 	PaidTx  string    `json:"paid_tx,omitempty"`
-	Fee     int64     `json:"fee,omitempty"` // micro-USD kept by the pool when paid
+	Fee     int64     `json:"fee,omitempty"`      // micro-USD kept by the pool when paid
+	FeeRate float64   `json:"fee_rate,omitempty"` // the fee when the invoice was made, which is what applies
 	PaidAt  time.Time `json:"paid_at,omitzero"`
 }
 
@@ -96,6 +98,9 @@ type billingState struct {
 	Seen      map[string]bool   `json:"seen"`       // chain:tx:logIndex
 	SeenBlock map[string]uint64 `json:"seen_block"` // same ids -> block, to prune Seen below the rescan overlap
 	Unmatched []Unmatched       `json:"unmatched"`
+	// AssignedFees: the pool's fee on payments assigned by hand (paid
+	// invoices carry theirs in Invoice.Fee).
+	AssignedFees int64 `json:"assigned_fees,omitempty"`
 	// Pending: transfers the second RPC has not confirmed yet, retried every
 	// round (they may fall out of the rescan overlap meanwhile).
 	Pending []pendingLog `json:"pending"`
@@ -131,6 +136,7 @@ func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, 
 	}
 	b.st = billingState{Balances: map[string]int64{}, Cursor: map[string]uint64{}, Seen: map[string]bool{}, SeenBlock: map[string]uint64{}}
 	b.window = map[string]uint64{}
+	b.holds = map[string]int64{}
 	if raw, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(raw, &b.st); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
@@ -167,6 +173,44 @@ func (b *Billing) Balance(key string) int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.st.Balances[key]
+}
+
+// Hold sets aside up to want micro-USD of a key's balance for a request in
+// flight, so parallel paid requests cannot spend the same money. It returns
+// what it held: at most the balance not yet held, never below zero.
+func (b *Billing) Hold(key string, want int64) int64 {
+	if b == nil || want <= 0 {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := min(want, max(0, b.st.Balances[key]-b.holds[key]))
+	if h > 0 {
+		b.holds[key] += h
+	}
+	return h
+}
+
+// Available is the balance not held by requests in flight.
+func (b *Billing) Available(key string) int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.st.Balances[key] - b.holds[key]
+}
+
+// Release gives back a hold once the request's real cost is charged.
+func (b *Billing) Release(key string, h int64) {
+	if b == nil || h <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.holds[key] -= h; b.holds[key] <= 0 {
+		delete(b.holds, key)
+	}
 }
 
 // Cost is what a request costs in micro-USD. cached is the part of in that
@@ -247,7 +291,7 @@ func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
 		if taken[units] {
 			continue
 		}
-		inv := &Invoice{ID: randomHex(8), Key: key, Chain: chain, Units: units, Created: now, Expires: now.Add(invoiceTTL)}
+		inv := &Invoice{ID: randomHex(8), Key: key, Chain: chain, Units: units, Created: now, Expires: now.Add(invoiceTTL), FeeRate: b.TopupFee}
 		b.st.Invoices = append(b.st.Invoices, inv)
 		b.saveLocked()
 		return inv, nil
@@ -280,7 +324,7 @@ func (b *Billing) creditLocked(chain, tx, from string, units int64, at time.Time
 		if inv.Chain == chain && inv.PaidTx == "" && inv.Units == units && at.Before(inv.Expires.Add(invoiceGrace)) &&
 			!at.Before(inv.Created.Add(-5*time.Minute)) { // a transfer older than the invoice is not its payment
 			inv.PaidTx, inv.PaidAt = tx, at
-			inv.Fee = b.fee(units)
+			inv.Fee = int64(float64(units)*inv.FeeRate + 0.5)
 			b.st.Balances[inv.Key] += units - inv.Fee
 			logger.Info("payment credited", "key", inv.Key, "chain", chain, "usd", float64(units)/1e6, "fee", float64(inv.Fee)/1e6, "tx", tx)
 			return
@@ -676,11 +720,13 @@ func (b *Billing) Assign(tx, key string) (int64, error) {
 	}
 	for i, u := range b.st.Unmatched {
 		if strings.EqualFold(u.Tx, tx) {
-			b.st.Balances[key] += u.Units - b.fee(u.Units)
+			fee := b.fee(u.Units)
+			b.st.Balances[key] += u.Units - fee
+			b.st.AssignedFees += fee
 			b.st.Unmatched = append(b.st.Unmatched[:i], b.st.Unmatched[i+1:]...)
 			b.saveLocked()
-			logger.Info("unmatched payment assigned", "key", key, "usd", float64(u.Units)/1e6, "tx", tx)
-			return u.Units, nil
+			logger.Info("unmatched payment assigned", "key", key, "usd", float64(u.Units)/1e6, "fee", float64(fee)/1e6, "tx", tx)
+			return u.Units - fee, nil
 		}
 	}
 	return 0, fmt.Errorf("no unmatched transfer %s", tx)

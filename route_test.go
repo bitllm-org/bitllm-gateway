@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -98,5 +100,54 @@ func TestRouteListedInModels(t *testing.T) {
 	_, page := f.do("GET", "/", "", nil)
 	if !strings.Contains(page, "deepseek-any") || !strings.Contains(page, "own hardware only") {
 		t.Fatalf("usage page: %s", page)
+	}
+}
+
+// The reviewer's case: a key with 1 micro-USD cannot run a partner request
+// and leave the pool paying the gap; a real balance holds its worst case
+// and lowers max_tokens to what it covers.
+func TestPaidRequestsCannotOverdraw(t *testing.T) {
+	f := routeFixture(t)
+	setBalance(f, 1)
+	resp, body := f.do("POST", chatURL, `{"model":"ds","provider":{"only":["Phala"]}}`, f.bearer())
+	if resp.StatusCode != 402 || !strings.Contains(body, "does not cover") {
+		t.Fatalf("1 micro-USD on Phala: %d %s", resp.StatusCode, body)
+	}
+	// $0.01 at Phala's 20/50 per million: about 200 output tokens fit
+	setBalance(f, 10_000)
+	resp, _ = f.do("POST", chatURL, `{"model":"ds","provider":{"only":["Phala"]},"max_tokens":100000,"messages":[{"role":"user","content":"hi"}]}`, f.bearer())
+	if resp.StatusCode != 200 {
+		t.Fatalf("paid request: %d", resp.StatusCode)
+	}
+	var sent struct {
+		MaxTokens int64 `json:"max_tokens"`
+	}
+	json.Unmarshal([]byte(f.up.lastBody), &sent)
+	if sent.MaxTokens <= 0 || sent.MaxTokens > 200 {
+		t.Fatalf("max_tokens sent %d, want lowered to what $0.01 covers", sent.MaxTokens)
+	}
+	if bal := f.gw.billing.Balance(f.keyID); bal < 0 {
+		t.Fatalf("overdrawn: %d", bal)
+	}
+	if h := f.gw.billing.Available(f.keyID); h != f.gw.billing.Balance(f.keyID) {
+		t.Fatalf("hold not released: available %d balance %d", h, f.gw.billing.Balance(f.keyID))
+	}
+}
+
+func TestSpecChecks(t *testing.T) {
+	dir := t.TempDir()
+	write := func(js string) string {
+		p := dir + "/s.json"
+		os.WriteFile(p, []byte(js), 0o600)
+		return p
+	}
+	if _, err := LoadSpec(write(`{"models":{"p":{"pass_through":true}}}`)); err == nil {
+		t.Fatal("pass_through without a price accepted")
+	}
+	if _, err := LoadSpec(write(`{"models":{"p":{"pass_through":true,"free":true,"price_usd_per_m":{"out":1}}}}`)); err == nil {
+		t.Fatal("free partner model accepted")
+	}
+	if _, err := LoadSpec(write(`{"models":{"p":{"pass_through":true,"price_usd_per_m":{"out":1}}},"routes":{"r":["p","nope"]}}`)); err == nil {
+		t.Fatal("route to an unknown model accepted")
 	}
 }

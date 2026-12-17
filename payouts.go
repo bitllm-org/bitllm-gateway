@@ -119,11 +119,24 @@ func LoadSpec(path string) (*PoolSpec, error) {
 	}
 	for name, m := range s.Models {
 		if m.PassThrough {
+			if m.Sell.In <= 0 && m.Sell.Out <= 0 {
+				return nil, fmt.Errorf("%s: model %s passes its price through but sets no price_usd_per_m", path, name)
+			}
+			if m.Free {
+				return nil, fmt.Errorf("%s: model %s is a partner's (pass_through) and cannot be free: the pool would pay for free tokens", path, name)
+			}
 			continue // paid at its sell price
 		}
 		for _, l := range []string{laneFast, laneEconomy} {
 			if _, ok := m.Pay[l]; !ok {
 				return nil, fmt.Errorf("%s: model %s has no %q price", path, name, l)
+			}
+		}
+	}
+	for route, names := range s.Routes {
+		for _, n := range names {
+			if s.Models[n] == nil {
+				return nil, fmt.Errorf("%s: route %s lists %s, which is not in models", path, route, n)
 			}
 		}
 	}

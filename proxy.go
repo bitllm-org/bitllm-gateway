@@ -478,6 +478,34 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if !paid {
 		body = setMaxTokens(body, meta.MaxCompl > 0, allowedOut)
 	}
+	// A paid request holds its worst case against the balance before it
+	// starts (input plus output limit, at the dearest candidate's price),
+	// and its output limit is lowered to what the balance covers, so a key
+	// cannot overdraw and leave the pool paying a partner for it.
+	var held int64
+	if paid && g.billing != nil {
+		var worst Price
+		for _, c := range cands {
+			p := g.sellPrice(c)
+			worst.In, worst.Out = max(worst.In, p.In), max(worst.Out, p.Out)
+		}
+		avail := g.billing.Available(k.ID)
+		inCost := int64(float64(max(0, est-reserved)) * worst.In)
+		outAfford := g.cfg.MinFreeOutput * 1000 // unlimited when output is free
+		if worst.Out > 0 {
+			outAfford = int64(float64(avail-inCost) / worst.Out)
+		}
+		if outAfford < g.cfg.MinFreeOutput {
+			apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
+				"the balance ($%.4f) does not cover this request (about %d input tokens) at this model's price; prepay: POST /billing/invoice", float64(avail)/1e6, est))
+			return
+		}
+		if outCap <= 0 || outCap > outAfford {
+			outCap = outAfford
+			body = setMaxTokens(body, meta.MaxCompl > 0, outCap)
+		}
+		held = g.billing.Hold(k.ID, inCost+int64(float64(outCap)*worst.Out)+1)
+	}
 
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
@@ -490,6 +518,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// generated until then must still be counted, charged and logged.
 	defer func() {
 		g.unreserve(k.ID, ip, reserved)
+		defer g.billing.Release(k.ID, held) // after the charge below
 		if r.Context().Err() != nil {
 			rec.Canceled = true
 		}
@@ -520,6 +549,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}()
 	for i, cand := range cands {
 		served = cand
+		provider = ""
 		last := i == len(cands)-1
 		fwd := rewriteForProvider(body, cand)
 		r.Body = io.NopCloser(bytes.NewReader(fwd))
@@ -536,7 +566,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		proxy.ModifyResponse = func(resp *http.Response) error {
 			for h := range resp.Header { // which node answered is the pool's business, not the buyer's
 				if strings.HasPrefix(strings.ToLower(h), "x-bitllm-") {
-					if strings.EqualFold(h, "X-Bitllm-Peer") {
+					if strings.EqualFold(h, "X-Bitllm-Peer") && resp.StatusCode/100 == 2 {
 						provider = resp.Header.Get(h)
 					}
 					resp.Header.Del(h)
