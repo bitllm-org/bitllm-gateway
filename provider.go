@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -113,14 +114,17 @@ type Offer struct {
 	Model    string `json:"model"` // the model's name on the network
 	Price    Price  `json:"price_usd_per_m"`
 	Brand    string `json:"brand,omitempty"`
+	Weights  string `json:"weights"` // public Hugging Face repo of the exact weights served, org/name@revision
 	Withdraw bool   `json:"withdraw,omitempty"`
 	TS       int64  `json:"ts"`
 	Sig      string `json:"sig"` // base64 Ed25519 signature by the node key over Message()
+	// Checked: the weights as the gateway resolved them (commit, hash).
+	Checked *HFWeights `json:"checked,omitempty"`
 }
 
 func (o *Offer) Message() []byte {
-	return fmt.Appendf(nil, "bitllm-pool-offer v1\nnode=%s\nmodel=%s\nin=%g\ncached=%g\nout=%g\nbrand=%s\nwithdraw=%t\nts=%d\n",
-		o.Node, o.Model, o.Price.In, o.Price.Cached, o.Price.Out, o.Brand, o.Withdraw, o.TS)
+	return fmt.Appendf(nil, "bitllm-pool-offer v2\nnode=%s\nmodel=%s\nin=%g\ncached=%g\nout=%g\nbrand=%s\nweights=%s\nwithdraw=%t\nts=%d\n",
+		o.Node, o.Model, o.Price.In, o.Price.Cached, o.Price.Out, o.Brand, o.Weights, o.Withdraw, o.TS)
 }
 
 func verifyNodeSig(node string, msg []byte, sig string) error {
@@ -180,7 +184,7 @@ func (ob *OfferBook) List() []*Offer {
 
 // Accept checks and stores an offer. serves says whether the network shows
 // node serving model.
-func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node string) bool) error {
+func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node string) bool, weights func(string) (HFWeights, error)) error {
 	if err := verifyNodeSig(o.Node, o.Message(), o.Sig); err != nil {
 		return err
 	}
@@ -197,6 +201,16 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 		if !serves(o.Model, o.Node) {
 			return fmt.Errorf("the network does not show node %s serving %s; start serving it (and --announce your address), then offer again", o.Node, o.Model)
 		}
+		// Open weights only: the exact weights must be a public Hugging
+		// Face repo, so anyone can fetch them and check the answers.
+		if o.Weights == "" {
+			return errors.New("name the public Hugging Face repo of the exact weights you serve (-weights org/name@revision); weights nobody can fetch are not listed")
+		}
+		w, err := weights(o.Weights)
+		if err != nil {
+			return fmt.Errorf("weights %s: %w", o.Weights, err)
+		}
+		o.Checked = &w
 	}
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
@@ -237,10 +251,16 @@ func withOffers(base *PoolSpec, offers []*Offer) *PoolSpec {
 	for _, o := range offers {
 		name := offerName(o.Model, o.Node)
 		ms := &ModelSpec{NetModel: o.Model, Peer: o.Node, Sell: o.Price, PassThrough: true, Brand: o.Brand}
-		switch std := base.Models[o.Model]; {
+		if o.Checked != nil {
+			ms.HF, ms.WeightsSHA256 = o.Checked.String(), o.Checked.Hash
+		}
+		std := base.Models[o.Model]
+		sameWeights := std != nil && !std.PassThrough &&
+			(std.WeightsSHA256 == "" || (o.Checked != nil && o.Checked.Hash == std.WeightsSHA256))
+		switch {
 		case teeModel(o.Model):
 			ms.Verify = "tee"
-		case std != nil && !std.PassThrough:
+		case sameWeights:
 			// the pool's standard weights: spot-checked, the pool's holdback
 			ms.Verify, ms.Fast = "spot_check", std.Fast
 		default:
@@ -272,7 +292,11 @@ func (g *Gateway) serveProviders(w http.ResponseWriter, r *http.Request) {
 			apiError(w, r, http.StatusBadRequest, "invalid", "send a signed offer (see GET /providers)")
 			return
 		}
-		if err := g.offers.Accept(&o, time.Now(), g.serves); err != nil {
+		if err := g.offers.Accept(&o, time.Now(), g.serves, func(spec string) (HFWeights, error) {
+			ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+			defer cancel()
+			return g.hf.Check(ctx, spec)
+		}); err != nil {
 			apiError(w, r, http.StatusBadRequest, "invalid", err.Error())
 			return
 		}
@@ -447,6 +471,7 @@ func providerCmd(args []string) error {
 	cached := fs.Float64("cached", 0, "offer: USD per million cached input tokens")
 	out := fs.Float64("out", 0, "offer: USD per million output tokens")
 	brand := fs.String("brand", "", "offer: name shown to buyers")
+	weights := fs.String("weights", "", "offer: the public Hugging Face repo of the exact weights you serve, org/name@revision")
 	withdraw := fs.Bool("withdraw", false, "offer: take the model off this pool")
 	report := fs.Bool("report", false, "report abuse instead of making an offer")
 	at := fs.String("at", "", "report: when the request started (RFC 3339)")
@@ -455,7 +480,8 @@ func providerCmd(args []string) error {
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, `bitllm-gateway provider: join a pool or report abuse, signed with your node key.
 
-  offer:   bitllm-gateway provider -model lyber/deepseek-v4.1-flash-1214-abliterated -in 0.3 -cached 0.02 -out 1.2 -brand lyber
+  offer:   bitllm-gateway provider -model lyber/deepseek-v4.1-flash-1214-abliterated -in 0.3 -cached 0.02 -out 1.2 -brand lyber \
+             -weights <org>/<repo>@<commit>   (the public Hugging Face repo of exactly what you serve)
   remove:  bitllm-gateway provider -model ... -withdraw
   report:  bitllm-gateway provider -report -at 2026-12-18T10:04:00Z -category fraud_malware -reason "phishing kit"
 
@@ -486,7 +512,7 @@ network shows your node serving the model. Flags:
 			fs.Usage()
 			return errors.New("-model is required")
 		}
-		o := &Offer{Node: node, Model: *model, Price: Price{In: *in, Cached: *cached, Out: *out}, Brand: *brand, Withdraw: *withdraw, TS: now}
+		o := &Offer{Node: node, Model: *model, Price: Price{In: *in, Cached: *cached, Out: *out}, Brand: *brand, Weights: *weights, Withdraw: *withdraw, TS: now}
 		o.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, o.Message()))
 		path, body = "/providers/offer", o
 	}

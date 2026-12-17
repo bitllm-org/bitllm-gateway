@@ -20,11 +20,18 @@ they are listed by node id.
     go install github.com/bitllm-org/bitllm-gateway@latest
     bitllm-gateway provider -identity ~/.bitllm/identity.key \
       -model <model name as your node announces it> \
+      -weights <org>/<repo>@<commit> \
       -in 0.30 -cached 0.02 -out 1.20 -brand <your name>
+
+**Open weights only.** `-weights` names the public Hugging Face repo of exactly what you serve,
+fine-tunes and uncensored edits included. The pool reads the repo's metadata (no download),
+computes the BitLLM weights hash over the files in `model.safetensors.index.json` (the same hash
+`bitllm hash-model` prints for a copy of them) and shows the repo to buyers. Weights nobody can
+fetch are not listed.
 
 The offer is signed with your node's own key (the node id is the public key), so nothing has to
 be registered. The pool lists it when the signature verifies, the offer is fresh (signed in the
-last 10 minutes), and the network shows your node serving the model. Re-run to change the price;
+last 10 minutes), the network shows your node serving the model, and the weights repo is public. Re-run to change the price;
 add `-withdraw` to leave. `GET https://api.bitllm.org/providers` lists current offers.
 
 Buyers pay exactly your price per million tokens. The pool keeps 1% of their top-ups, never a
@@ -36,12 +43,12 @@ Nothing is decided by hand. It follows from what can be checked:
 
 | Your model | Check | Paid |
 |---|---|---|
-| The pool's standard weights (e.g. deepseek-v4.1-flash-1214-uncensored) | spot checks: another node with the same weights scores your answers | after 14 days, if checks pass |
+| The same weights (same hash) as a model the pool already runs | spot checks: another node with the same weights scores your answers | after 14 days, if checks pass |
 | Sealed in an attested TEE (`tee/...`) | attestation on every request | at the next weekly payout |
-| Your own weights, which nobody else runs | none possible | after 30 days without a failed check |
+| Public weights that no other node runs yet | none possible until someone does | after 30 days without a failed check |
 
-A failed spot check forfeits everything not yet paid. Publishing your weights with a hash lets
-anyone run a reference node, which moves you to the first row.
+A failed spot check forfeits everything not yet paid. Once anyone else serves the same weights,
+the two of you can score each other and you move to the first row.
 
 Payouts: weekly, in USDC, to your linked address, with a statement of the tokens you served
 (measured per request by the pool). Each job also has a receipt your node signed: compare.

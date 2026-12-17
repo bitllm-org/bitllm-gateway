@@ -41,6 +41,7 @@ type ModelSpec struct {
 	// MLX 4-bit, GGUF Q4_K_M and NVFP4 of the same weights are different
 	// models to a spot check, so a pool lists them as separate entries.
 	WeightsSHA256 string `json:"weights_sha256,omitempty"` // as printed by `bitllm hash-model`
+	HF            string `json:"hf,omitempty"`             // public Hugging Face repo of these weights, org/name@commit
 	Quant         string `json:"quant,omitempty"`
 	Engine        string `json:"engine,omitempty"` // engine family, e.g. "vllm", "mlx", "llama.cpp"
 	// Pay is USD per million tokens paid to the provider, per lane.

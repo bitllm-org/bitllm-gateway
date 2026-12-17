@@ -33,6 +33,9 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			if br := g.sp().Models[name].Brand; br != "" {
 				line += "  (served by " + br + ")"
 			}
+			if hf := g.sp().Models[name].HF; hf != "" {
+				line += "\n      weights: https://huggingface.co/" + strings.Replace(hf, "@", "/tree/", 1)
+			}
 			if g.listedTEE(name) {
 				line += "  [TEE at the host; this gateway still sees the text]"
 			}

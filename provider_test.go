@@ -30,7 +30,7 @@ func TestNodeIDRoundTrip(t *testing.T) {
 }
 
 func signedOffer(key ed25519.PrivateKey, model string, p Price, brand string, ts time.Time) *Offer {
-	o := &Offer{Node: nodeID(key.Public().(ed25519.PublicKey)), Model: model, Price: p, Brand: brand, TS: ts.Unix()}
+	o := &Offer{Node: nodeID(key.Public().(ed25519.PublicKey)), Model: model, Price: p, Brand: brand, Weights: "org/model@main", TS: ts.Unix()}
 	o.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, o.Message()))
 	return o
 }
@@ -44,6 +44,7 @@ func TestSelfServiceProvider(t *testing.T) {
 	ob, _ := OpenOfferBook(filepath.Join(f.dir, "offers.json"))
 	f.gw.offers = ob
 	f.gw.workPath, f.gw.keysPath = filepath.Join(f.dir, "work.jsonl"), filepath.Join(f.dir, "keys.json")
+	f.gw.hf.Base = fakeHF(t).URL
 	wl, _ := OpenWorkLog(f.gw.workPath)
 	f.gw.work = wl
 	f.gw.setSpec(&PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true, Brand: "ring", Sell: Price{In: 1, Out: 2}}}})
@@ -69,8 +70,17 @@ func TestSelfServiceProvider(t *testing.T) {
 	if c, _ := post(forged); c != 400 {
 		t.Fatalf("forged offer: %d", c)
 	}
+	noWeights := signedOffer(key, "good", Price{In: 3, Out: 9}, "acme", time.Now())
+	noWeights.Weights = ""
+	noWeights.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, noWeights.Message()))
+	if c, body := post(noWeights); c != 400 || !strings.Contains(body, "Hugging Face") {
+		t.Fatalf("no weights: %d %s", c, body)
+	}
 	if c, body := post(signedOffer(key, "good", Price{In: 3, Out: 9}, "acme", time.Now())); c != 200 || !strings.Contains(body, "good@"+node) {
 		t.Fatalf("offer: %d %s", c, body)
+	}
+	if o := ob.List()[0]; o.Checked == nil || o.Checked.Revision != "abc123" {
+		t.Fatalf("weights not resolved: %+v", o.Checked)
 	}
 	// a paying buyer who asks for acme reaches acme's node at acme's price
 	setBalance(f, 1_000_000)

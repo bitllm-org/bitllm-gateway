@@ -47,6 +47,7 @@ type Gateway struct {
 	baseSpec    *PoolSpec
 	specPtr     atomic.Pointer[PoolSpec]
 	offers      *OfferBook // nil: no self-service offers
+	hf          *HFChecker
 	workPath    string
 	keysPath    string
 	reportLimit dayLimit
@@ -88,6 +89,7 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 		g.cfg.MaxInflight = 64
 	}
 	g.slots = make(chan struct{}, cfg.MaxInflight)
+	g.hf = NewHFChecker()
 	g.readSlots = make(chan struct{}, 16)
 	if g.cfg.MinFreeOutput == 0 {
 		g.cfg.MinFreeOutput = 64
