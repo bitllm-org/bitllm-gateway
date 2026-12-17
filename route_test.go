@@ -9,14 +9,14 @@ import (
 
 func routeFixture(t *testing.T) *fixture {
 	f := newFixture(t, Config{}, nil)
-	f.gw.spec = &PoolSpec{
+	f.gw.setSpec(&PoolSpec{
 		Models: map[string]*ModelSpec{
 			"ring":  {Free: true, Brand: "BitLLM ring", Sell: Price{In: 1, Out: 2}},
 			"lyber": {Brand: "lyber", Sell: Price{In: 10, Out: 40}, PassThrough: true},
 			"phala": {Brand: "Phala", Sell: Price{In: 20, Out: 50}, PassThrough: true},
 		},
 		Routes: map[string][]string{"ds": {"phala", "lyber", "ring"}},
-	}
+	})
 	b, _ := newTestBilling(t, f.dir)
 	f.gw.billing = b
 	return f
@@ -91,8 +91,8 @@ func TestTopupFee(t *testing.T) {
 
 func TestRouteListedInModels(t *testing.T) {
 	f := newFixture(t, Config{}, nil)
-	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true, Brand: "ring"}},
-		Routes: map[string][]string{"deepseek-any": {"good"}}}
+	f.gw.setSpec(&PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true, Brand: "ring"}},
+		Routes: map[string][]string{"deepseek-any": {"good"}}})
 	_, body := f.do("GET", "/v1/models", "", f.bearer())
 	if !strings.Contains(body, `"deepseek-any"`) || !strings.Contains(body, `"good"`) {
 		t.Fatalf("models: %s", body)

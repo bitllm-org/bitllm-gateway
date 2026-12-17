@@ -15,8 +15,8 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		base = "http://" + r.Host
 	}
 	var models []string
-	if g.spec != nil {
-		for name := range g.spec.Models {
+	if g.sp() != nil {
+		for name := range g.sp().Models {
 			models = append(models, name)
 		}
 		sort.Strings(models)
@@ -30,7 +30,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		for _, name := range models {
 			p := g.sellPrice(name)
 			line := fmt.Sprintf("  %s  $%g / $%g / $%g", name, p.In, p.Cached, p.Out)
-			if br := g.spec.Models[name].Brand; br != "" {
+			if br := g.sp().Models[name].Brand; br != "" {
 				line += "  (served by " + br + ")"
 			}
 			if g.listedTEE(name) {
@@ -38,18 +38,18 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			}
 			fmt.Fprintln(&b, line)
 		}
-		if len(g.spec.Routes) > 0 {
+		if len(g.sp().Routes) > 0 {
 			fmt.Fprintf(&b, "\nModels with several providers (one name; the gateway picks the cheapest that answers,\nor follow OpenRouter-style \"provider\": {\"order\", \"only\", \"ignore\", \"sort\", \"max_price\", \"allow_fallbacks\"}):\n")
-			rn := make([]string, 0, len(g.spec.Routes))
-			for n := range g.spec.Routes {
+			rn := make([]string, 0, len(g.sp().Routes))
+			for n := range g.sp().Routes {
 				rn = append(rn, n)
 			}
 			sort.Strings(rn)
 			for _, n := range rn {
 				var parts []string
-				for _, c := range g.spec.Routes[n] {
+				for _, c := range g.sp().Routes[n] {
 					br := c
-					if ms := g.spec.Models[c]; ms != nil && ms.Brand != "" {
+					if ms := g.sp().Models[c]; ms != nil && ms.Brand != "" {
 						br = ms.Brand
 					}
 					p := g.sellPrice(c)

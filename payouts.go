@@ -56,7 +56,9 @@ type ModelSpec struct {
 	//   "trusted":  the pool's own hardware or a partner under agreement,
 	//               paid without checks;
 	//   "tee":      served sealed in a TEE whose attestation the node checks
-	//               on every request; paid without spot checks.
+	//               on every request; paid without spot checks;
+	//   "time":     weights nobody else runs, so nobody can score them: paid
+	//               after the (longer) holdback unless a check failed.
 	Verify string `json:"verify,omitempty"`
 	// HoldbackDays overrides the pool's holdback for this model (e.g. a
 	// shorter one for a known partner). Nil = the pool's.
@@ -68,6 +70,10 @@ type ModelSpec struct {
 	// own hardware: on a partner's model the pool would be paying the
 	// partner for what buyers got free.
 	Free bool `json:"free,omitempty"`
+	// NetModel and Peer: set for a provider's self-service offer, listed as
+	// "<network model>@<node>": the request goes to that node for that model.
+	NetModel string `json:"net_model,omitempty"`
+	Peer     string `json:"peer,omitempty"`
 	// Brand: who serves it, shown to buyers (X-Pool-Provider, the usage
 	// page). Empty = not shown.
 	Brand string `json:"brand,omitempty"`
@@ -252,7 +258,11 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, "failed spot checks"
 		default:
 			k.lane = ms.lane(w)
-			switch st := audits[pm]; st {
+			st := audits[pm]
+			if ok && ms.Verify == "time" && st != "fail" {
+				st = "pass" // paid on time alone; the holdback below still applies
+			}
+			switch st {
 			case "pass":
 				k.status = statusPaid
 				if hold > 0 && !w.TS.Before(cutoff) {
@@ -387,6 +397,9 @@ func payoutsCmd(args []string) error {
 	spec, err := LoadSpec(*specPath)
 	if err != nil {
 		return err
+	}
+	if ob, err := OpenOfferBook(filepath.Join(*data, "offers.json")); err == nil {
+		spec = withOffers(spec, ob.List())
 	}
 	ledgerPath := filepath.Join(*data, "payouts-ledger.json")
 	ledger, err := loadLedger(ledgerPath)

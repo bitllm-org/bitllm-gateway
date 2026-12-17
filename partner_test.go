@@ -10,9 +10,9 @@ func TestPartnerModelPricingAndBrand(t *testing.T) {
 	f := newFixture(t, Config{DailyTokens: 1}, nil)
 	b, _ := newTestBilling(t, f.dir) // gateway default: 1 / 0.25 / 4
 	f.gw.billing = b
-	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{
+	f.gw.setSpec(&PoolSpec{Models: map[string]*ModelSpec{
 		"good": {Sell: Price{In: 10, Cached: 1, Out: 40}, Brand: "lyber"},
-	}}
+	}})
 	b.mu.Lock()
 	b.st.Balances[f.keyID] = 1_000_000
 	b.mu.Unlock()
@@ -50,7 +50,7 @@ func TestListedTEEModel(t *testing.T) {
 	if resp, _ := f.do("POST", chatURL, `{"model":"tee/secret"}`, f.bearer()); resp.StatusCode != 400 {
 		t.Fatalf("unlisted tee/: %d", resp.StatusCode)
 	}
-	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{"tee/secret": {Verify: "tee", Brand: "Phala"}, "good": {Free: true}}}
+	f.gw.setSpec(&PoolSpec{Models: map[string]*ModelSpec{"tee/secret": {Verify: "tee", Brand: "Phala"}, "good": {Free: true}}})
 	if resp, _ := f.do("POST", chatURL, `{"model":"tee/secret"}`, f.bearer()); resp.StatusCode != 402 {
 		t.Fatalf("partner tee/ on free tokens: %d", resp.StatusCode)
 	}

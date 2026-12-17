@@ -83,12 +83,12 @@ func matches(list []string, name string, ms *ModelSpec) bool {
 // free tokens may be spent (the pool's own hardware). The error says why
 // nothing is left.
 func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]string, error) {
-	if g.spec == nil {
+	if g.sp() == nil {
 		return []string{model}, nil
 	}
-	names := g.spec.Routes[model]
+	names := g.sp().Routes[model]
 	if names == nil {
-		if g.spec.Models[model] == nil {
+		if g.sp().Models[model] == nil {
 			return nil, fmt.Errorf("model %q is not offered by this pool; GET /v1/models lists what is. Every model on the network is reachable from your own node: https://bitllm.org", model)
 		}
 		names = []string{model}
@@ -96,7 +96,7 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 	var out []string
 	needPay := false
 	for _, n := range names {
-		ms := g.spec.Models[n]
+		ms := g.sp().Models[n]
 		if ms == nil {
 			continue
 		}
@@ -143,7 +143,7 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 		var first, rest []string
 		for _, o := range p.Order {
 			for _, n := range out {
-				if matches([]string{o}, n, g.spec.Models[n]) && !contains(first, n) {
+				if matches([]string{o}, n, g.sp().Models[n]) && !contains(first, n) {
 					first = append(first, n)
 				}
 			}

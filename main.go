@@ -55,7 +55,8 @@ const usageText = `usage:
   bitllm-gateway key revoke ID
   bitllm-gateway key list
   bitllm-gateway usage   [-days N]        tokens per key per day
-  bitllm-gateway payouts -spec pool.json [-from D -to D] [-json]
+  bitllm-gateway provider -model M -in X -out Y [-brand B]   (a provider's agent: offer a model, signed by the node key)
+  bitllm-gateway payouts -spec pool.json [-to D] [-json] [-commit]
                                            what each provider is owed, from work.jsonl
 
 Every command takes -data DIR (env BITLLM_GW_DATA, default ./data), where
@@ -77,6 +78,8 @@ func main() {
 		err = usageCmd(os.Args[2:])
 	case "payouts":
 		err = payoutsCmd(os.Args[2:])
+	case "provider":
+		err = providerCmd(os.Args[2:])
 	case "-h", "--help", "help":
 		fmt.Print(usageText)
 	default:
@@ -144,12 +147,20 @@ func serve(args []string) error {
 	g.ipUsage = ipUsage
 	g.free = &freePool{limit: *freePoolF, store: ipUsage}
 	g.cfg.ClientIPHeader = *ipHeader
+	g.workPath, g.keysPath = filepath.Join(*data, "work.jsonl"), filepath.Join(*data, "keys.json")
+	ob, err := OpenOfferBook(filepath.Join(*data, "offers.json"))
+	if err != nil {
+		return err
+	}
+	g.offers = ob
 	if *specF != "" {
 		spec, err := LoadSpec(*specF)
 		if err != nil {
 			return err
 		}
-		g.spec = spec
+		g.setSpec(spec)
+	} else {
+		g.setSpec(nil)
 	}
 	work, err := OpenWorkLog(filepath.Join(*data, "work.jsonl"))
 	if err != nil {

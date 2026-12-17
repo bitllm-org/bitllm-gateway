@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,14 +39,21 @@ type Gateway struct {
 	cfg     Config
 	auth    Authenticator
 	usage   *Usage
-	work    *WorkLog  // nil: no work log
-	billing *Billing  // nil: free only
-	signup  *Signup   // nil: keys only by hand
-	spec    *PoolSpec // nil: every model the node offers; set: only the pool's standard models
-	free    *freePool
-	probes  *Probes
-	proxy   *httputil.ReverseProxy
-	client  *http.Client
+	work    *WorkLog // nil: no work log
+	billing *Billing // nil: free only
+	signup  *Signup  // nil: keys only by hand
+	// The spec the gateway serves: the operator's spec (baseSpec) plus the
+	// providers' signed offers, swapped atomically when an offer arrives.
+	baseSpec    *PoolSpec
+	specPtr     atomic.Pointer[PoolSpec]
+	offers      *OfferBook // nil: no self-service offers
+	workPath    string
+	keysPath    string
+	reportLimit dayLimit
+	free        *freePool
+	probes      *Probes
+	proxy       *httputil.ReverseProxy
+	client      *http.Client
 
 	mu        sync.Mutex
 	inflight  map[string]int
@@ -74,7 +82,7 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 		cfg.MaxBody = 16 << 20 // the node's own request limit
 	}
 	g := &Gateway{cfg: cfg, auth: auth, usage: usage, probes: probes,
-		inflight: map[string]int{}, resv: map[string]int64{}, client: &http.Client{Timeout: 3 * time.Second}}
+		inflight: map[string]int{}, resv: map[string]int64{}, reportLimit: dayLimit{max: 20}, client: &http.Client{Timeout: 3 * time.Second}}
 	if cfg.MaxInflight == 0 {
 		cfg.MaxInflight = 64
 		g.cfg.MaxInflight = 64
@@ -90,6 +98,15 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(cfg.Upstream) // also sets Host to the upstream's, which the node insists be local
 			h := pr.Out.Header
+			for k := range h { // only this gateway may steer the node (X-Bitllm-Ask-Peer)
+				if strings.HasPrefix(strings.ToLower(k), "x-bitllm-") && k != "X-Bitllm-Ask-Peer-Gw" {
+					h.Del(k)
+				}
+			}
+			if p := pr.In.Header.Get("X-Bitllm-Ask-Peer-Gw"); p != "" {
+				h.Del("X-Bitllm-Ask-Peer-Gw")
+				h.Set("X-Bitllm-Ask-Peer", p)
+			}
 			for _, k := range []string{"Authorization", "X-Api-Key", "Origin", "Referer", "Cookie",
 				"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-Ip"} {
 				h.Del(k)
@@ -116,6 +133,8 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", g.health)
 	mux.HandleFunc("GET /{$}", g.serveIndex)
 	mux.HandleFunc("/keys", g.serveSignup)
+	mux.HandleFunc("/providers", g.serveProviders)
+	mux.HandleFunc("/providers/", g.serveProviders)
 	mux.HandleFunc("/billing", g.serveBilling)
 	mux.HandleFunc("/billing/", g.serveBilling)
 	mux.HandleFunc("/", g.serveAPI)
@@ -222,22 +241,35 @@ func (g *Gateway) chargePaid(key, model string, freeLeft, in, cached, out int64)
 	g.billing.Charge(key, int64(float64(g.billing.CostAt(g.sellPrice(model), in, cached, out))*frac+0.5))
 }
 
+// sp is the spec in force (nil: every model the node offers).
+func (g *Gateway) sp() *PoolSpec { return g.specPtr.Load() }
+
+// setSpec installs the operator's spec, merged with any offers.
+func (g *Gateway) setSpec(s *PoolSpec) {
+	g.baseSpec = s
+	if g.offers != nil {
+		g.specPtr.Store(withOffers(s, g.offers.List()))
+		return
+	}
+	g.specPtr.Store(s)
+}
+
 // listedTEE: a tee/ model the pool lists on purpose (verify "tee"). The
 // host serves it sealed in its TEE, but this gateway sees the request text
 // first; the usage page says so.
 func (g *Gateway) listedTEE(model string) bool {
-	if g.spec == nil {
+	if g.sp() == nil {
 		return false
 	}
-	m := g.spec.Models[model]
+	m := g.sp().Models[model]
 	return m != nil && m.Verify == "tee"
 }
 
 // sellPrice is what buyers pay for a model: the spec's price, else the
 // gateway's defaults.
 func (g *Gateway) sellPrice(model string) Price {
-	if g.spec != nil {
-		if m := g.spec.Models[model]; m != nil && (m.Sell.In > 0 || m.Sell.Out > 0) {
+	if g.sp() != nil {
+		if m := g.sp().Models[model]; m != nil && (m.Sell.In > 0 || m.Sell.Out > 0) {
 			return m.Sell
 		}
 	}
@@ -427,7 +459,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			"tee/ models are not offered through the public gateway: the gateway would see the plaintext. Use your own node for end-to-end sealed requests")
 		return
 	}
-	freeOK := g.spec == nil || g.spec.Models[cands[0]].Free
+	freeOK := g.sp() == nil || g.sp().Models[cands[0]].Free
 
 	if !g.acquire(k.ID, maxConc) {
 		w.Header().Set("Retry-After", "2")
@@ -530,7 +562,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		in, out, estimated := m.tokens()
 		total := in + out
 		free := min(total, reserved)
-		if g.spec != nil && !g.spec.Models[served].Free {
+		if g.sp() != nil && !g.sp().Models[served].Free {
 			free = 0 // a fallback to a partner's model is never free
 		}
 		g.usage.Add(k.ID, in, out)
@@ -551,7 +583,17 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		served = cand
 		provider = ""
 		last := i == len(cands)-1
-		fwd := rewriteForProvider(body, cand)
+		net, peerID := cand, ""
+		if sp := g.sp(); sp != nil {
+			if ms := sp.Models[cand]; ms != nil && ms.NetModel != "" {
+				net, peerID = ms.NetModel, ms.Peer
+			}
+		}
+		fwd := rewriteForProvider(body, net)
+		r.Header.Del("X-Bitllm-Ask-Peer-Gw")
+		if peerID != "" {
+			r.Header.Set("X-Bitllm-Ask-Peer-Gw", peerID) // set by us, after the buyer's headers were read
+		}
 		r.Body = io.NopCloser(bytes.NewReader(fwd))
 		r.ContentLength = int64(len(fwd))
 		retry := false
@@ -572,8 +614,8 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 					resp.Header.Del(h)
 				}
 			}
-			if g.spec != nil {
-				if ms := g.spec.Models[cand]; ms != nil && ms.Brand != "" {
+			if g.sp() != nil {
+				if ms := g.sp().Models[cand]; ms != nil && ms.Brand != "" {
 					resp.Header.Set("X-Pool-Provider", ms.Brand)
 				}
 			}
@@ -697,9 +739,9 @@ func (g *Gateway) unreserve(key, ip string, n int64) {
 // models serves /v1/models from the upstream, filtered by the public probe.
 func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
 	usable := g.probes.Usable(r.Context())
-	if g.spec != nil {
+	if g.sp() != nil {
 		std := map[string]bool{}
-		for name := range g.spec.Models {
+		for name := range g.sp().Models {
 			if usable == nil || usable[name] {
 				std[name] = true
 			}
@@ -726,8 +768,8 @@ func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := filterModels(b, usable, g.listedTEE)
-	if err == nil && g.spec != nil && len(g.spec.Routes) > 0 {
-		out, err = addRoutes(out, g.spec.Routes)
+	if err == nil && g.sp() != nil && len(g.sp().Routes) > 0 {
+		out, err = addRoutes(out, g.sp().Routes)
 	}
 	if err != nil {
 		apiError(w, r, http.StatusBadGateway, "upstream", "the BitLLM node sent a model list this gateway cannot read")

@@ -42,6 +42,8 @@ type fakeUpstream struct {
 	failModel string // only for this model ("" = all)
 	lastBody  string // the last completion request body received
 	lastModel string
+	lastPeer  string              // X-Bitllm-Ask-Peer of the last completion
+	peers     map[string][]string // /v1/models?peers=1: model -> serving nodes
 }
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {
@@ -63,6 +65,14 @@ func (f *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":{"message":"non-local host"}}`, 403)
 		return
 	}
+	if r.URL.Path == "/v1/models" && r.URL.Query().Get("peers") == "1" {
+		var data []map[string]any
+		for m, ps := range f.peers {
+			data = append(data, map[string]any{"id": m, "peers": ps})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": data})
+		return
+	}
 	if r.URL.Path == "/v1/models" {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"object":"list","data":[{"id":"good","object":"model"},{"id":"busy-one","object":"model"},{"id":"broken","object":"model"},{"id":"tee/secret","object":"model"}]}`)
@@ -76,7 +86,7 @@ func (f *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	json.Unmarshal(raw, &peek)
 	f.mu.Lock()
-	f.lastBody, f.lastModel = string(raw), peek.Model
+	f.lastBody, f.lastModel, f.lastPeer = string(raw), peek.Model, r.Header.Get("X-Bitllm-Ask-Peer")
 	f.mu.Unlock()
 	if f.failWith != 0 && (f.failModel == "" || f.failModel == peek.Model) {
 		w.Header().Set("Content-Type", "application/json")
@@ -696,7 +706,7 @@ func TestWorkLogRecordsProviderAndTiming(t *testing.T) {
 
 func TestSpecLimitsModels(t *testing.T) {
 	f := newFixture(t, Config{}, nil)
-	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true}}}
+	f.gw.setSpec(&PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true}}})
 	resp, body := f.do("GET", "/v1/models", "", f.bearer())
 	if resp.StatusCode != 200 || !strings.Contains(body, `"good"`) || strings.Contains(body, "busy-one") {
 		t.Fatalf("models %d %s", resp.StatusCode, body)

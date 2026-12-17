@@ -1,0 +1,157 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNodeIDRoundTrip(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(nil)
+	id := nodeID(pub)
+	if !strings.HasPrefix(id, "12D3KooW") {
+		t.Fatalf("id %s", id)
+	}
+	back, err := peerPubKey(id)
+	if err != nil || !back.Equal(pub) {
+		t.Fatalf("round trip: %v", err)
+	}
+	// a real BitLLM identity file, if this machine has the pool node's
+	if k, err := loadNodeKey(os.ExpandEnv("$HOME/.bitllm-pool/identity.key")); err == nil {
+		if got := nodeID(k.Public().(ed25519.PublicKey)); got != "12D3KooWBoKcjeyjNauJu3e35g88n5puGYBjnUkn6mRvYktWpy76" {
+			t.Fatalf("pool node id from its key file: %s", got)
+		}
+	}
+}
+
+func signedOffer(key ed25519.PrivateKey, model string, p Price, brand string, ts time.Time) *Offer {
+	o := &Offer{Node: nodeID(key.Public().(ed25519.PublicKey)), Model: model, Price: p, Brand: brand, TS: ts.Unix()}
+	o.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, o.Message()))
+	return o
+}
+
+// A provider's agent lists itself with no person involved; buyers of the
+// model reach its node; its abuse report suspends the right key.
+func TestSelfServiceProvider(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	b, _ := newTestBilling(t, f.dir)
+	f.gw.billing = b
+	ob, _ := OpenOfferBook(filepath.Join(f.dir, "offers.json"))
+	f.gw.offers = ob
+	f.gw.workPath, f.gw.keysPath = filepath.Join(f.dir, "work.jsonl"), filepath.Join(f.dir, "keys.json")
+	wl, _ := OpenWorkLog(f.gw.workPath)
+	f.gw.work = wl
+	f.gw.setSpec(&PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true, Brand: "ring", Sell: Price{In: 1, Out: 2}}}})
+
+	_, key, _ := ed25519.GenerateKey(nil)
+	node := nodeID(key.Public().(ed25519.PublicKey))
+	post := func(o *Offer) (int, string) {
+		js, _ := json.Marshal(o)
+		resp, body := f.do("POST", "/providers/offer", string(js), nil)
+		return resp.StatusCode, body
+	}
+	// not serving it yet: refused
+	if c, body := post(signedOffer(key, "good", Price{In: 3, Out: 9}, "acme", time.Now())); c != 400 || !strings.Contains(body, "does not show") {
+		t.Fatalf("not serving: %d %s", c, body)
+	}
+	f.up.peers = map[string][]string{"good": {node}}
+	stale := signedOffer(key, "good", Price{In: 3, Out: 9}, "acme", time.Now().Add(-time.Hour))
+	if c, _ := post(stale); c != 400 {
+		t.Fatalf("stale offer: %d", c)
+	}
+	forged := signedOffer(key, "good", Price{In: 3, Out: 9}, "acme", time.Now())
+	forged.Price.Out = 0.01 // changed after signing
+	if c, _ := post(forged); c != 400 {
+		t.Fatalf("forged offer: %d", c)
+	}
+	if c, body := post(signedOffer(key, "good", Price{In: 3, Out: 9}, "acme", time.Now())); c != 200 || !strings.Contains(body, "good@"+node) {
+		t.Fatalf("offer: %d %s", c, body)
+	}
+	// a paying buyer who asks for acme reaches acme's node at acme's price
+	setBalance(f, 1_000_000)
+	resp, _ := f.do("POST", chatURL, `{"model":"good","provider":{"only":["acme"]}}`, f.bearer())
+	if resp.StatusCode != 200 || f.up.lastPeer != node || f.up.lastModel != "good" || resp.Header.Get("X-Pool-Provider") != "acme" {
+		t.Fatalf("routed: %d peer %q model %q", resp.StatusCode, f.up.lastPeer, f.up.lastModel)
+	}
+	if got := b.Balance(f.keyID); got != 1_000_000-(10*3+5*9) {
+		t.Fatalf("charged at acme's price: balance %d", got)
+	}
+	// a buyer cannot steer the node itself
+	req := `{"model":"good"}`
+	resp, _ = f.do("POST", chatURL, req, hdr{"Authorization": "Bearer " + f.key, "X-Bitllm-Ask-Peer": "12D3KooWevil", "X-Bitllm-Ask-Peer-Gw": "12D3KooWevil"})
+	if f.up.lastPeer == "12D3KooWevil" {
+		t.Fatal("buyer header reached the node")
+	}
+	// the work line names the offer, so payouts pay acme's price
+	wl.Close()
+	ws, _ := ReadWork(f.gw.workPath, time.Time{}, time.Now().Add(time.Hour))
+	found := false
+	for _, w := range ws {
+		found = found || w.Model == "good@"+node
+	}
+	if !found {
+		t.Fatalf("no work line for the offer: %+v", ws)
+	}
+	// acme's signed report suspends the key that used its node
+	for i := range ws { // the fake node does not send X-Bitllm-Peer: attribute by hand
+		ws[i].Provider = node
+	}
+	wl2, _ := OpenWorkLog(f.gw.workPath + ".2")
+	for _, w := range ws {
+		wl2.Add(w)
+	}
+	wl2.Close()
+	f.gw.workPath += ".2"
+	rp := &AbuseReport{Node: node, At: ws[0].TS.Unix(), Category: "fraud_malware", Reason: "phishing", TS: time.Now().Unix()}
+	rp.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, rp.Message()))
+	js, _ := json.Marshal(rp)
+	resp, body := f.do("POST", "/providers/report", string(js), nil)
+	if resp.StatusCode != 200 || !strings.Contains(body, "suspended") {
+		t.Fatalf("report: %d %s", resp.StatusCode, body)
+	}
+	// withdraw
+	w := signedOffer(key, "good", Price{}, "acme", time.Now().Add(time.Second))
+	w.Withdraw = true
+	w.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, w.Message()))
+	if c, _ := post(w); c != 200 || len(ob.List()) != 0 {
+		t.Fatalf("withdraw: %d %d", c, len(ob.List()))
+	}
+}
+
+// Trust follows what can be checked: the pool's standard weights are
+// spot-checked, unknown weights are paid on time alone, TEE at once.
+func TestOfferTrustTiers(t *testing.T) {
+	base := &PoolSpec{HoldbackDays: 14, Models: map[string]*ModelSpec{"std": {Free: true, Pay: map[string]Price{laneFast: {}, laneEconomy: {}}}}}
+	sp := withOffers(base, []*Offer{
+		{Node: "A", Model: "std", Price: Price{Out: 1}},
+		{Node: "B", Model: "own-weights", Price: Price{Out: 1}},
+		{Node: "C", Model: "tee/x", Price: Price{Out: 1}},
+	})
+	if v := sp.Models["std@A"].Verify; v != "spot_check" {
+		t.Fatalf("std: %s", v)
+	}
+	if m := sp.Models["own-weights@B"]; m.Verify != "time" || *m.HoldbackDays != 30 {
+		t.Fatalf("own weights: %+v", m)
+	}
+	if v := sp.Models["tee/x@C"].Verify; v != "tee" {
+		t.Fatalf("tee: %s", v)
+	}
+	if r := sp.Routes["std"]; len(r) != 2 || r[0] != "std" {
+		t.Fatalf("route: %v", r)
+	}
+	to := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	work := []Work{
+		{TS: to.AddDate(0, 0, -40), Model: "own-weights@B", Provider: "B", Out: 1_000_000}, // past 30 days: paid
+		{TS: to.AddDate(0, 0, -10), Model: "own-weights@B", Provider: "B", Out: 1_000_000}, // held
+		{TS: to.AddDate(0, 0, -1), Model: "tee/x@C", Provider: "C", Out: 1_000_000},        // paid at once
+	}
+	st := BuildStatement(sp, work, to, nil, nil, nil)
+	if st.PayTo["node:B"] != 1 || st.PayTo["node:C"] != 1 || st.Total[statusHeld] != 1 {
+		t.Fatalf("B %v C %v held %v: %+v", st.PayTo["node:B"], st.PayTo["node:C"], st.Total[statusHeld], st.Lines)
+	}
+}
