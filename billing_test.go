@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testPayTo = "0x1111111111111111111111111111111111111111"
@@ -34,6 +35,7 @@ func (f *fakeChain) serve(w http.ResponseWriter, r *http.Request) {
 		logs := []map[string]any{}
 		for i, u := range f.units {
 			logs = append(logs, map[string]any{
+				"address": "0xtoken", "blockNumber": fmt.Sprintf("0x%x", f.head-10),
 				"transactionHash": fmt.Sprintf("0xtx%d", i), "logIndex": "0x0",
 				"topics": []string{transferSig, "0x000000000000000000000000" + strings.Repeat("ab", 20), "0x000000000000000000000000" + testPayTo[2:]},
 				"data":   fmt.Sprintf("0x%064x", u),
@@ -172,5 +174,73 @@ func TestSignupAndFreePool(t *testing.T) {
 	resp, body = f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
 	if resp.StatusCode != 429 || !strings.Contains(body, "all keys together") {
 		t.Fatalf("want shared-pool 429, got %d %s", resp.StatusCode, body)
+	}
+}
+
+// The reviewer's case: a lagging RPC returns no logs for a window once; the
+// overlap rescan still credits the payment (review #3). Dust, other tokens
+// and removed logs are ignored and leave no record (review #4, #8).
+func TestLaggingRPCAndJunk(t *testing.T) {
+	b, fc := newTestBilling(t, t.TempDir())
+	c := b.chains["base"]
+	c.Overlap = 50
+	b.chains["base"] = c
+	inv, _ := b.NewInvoice("k1", "base", 5)
+	b.scan(context.Background(), c) // starts the cursor
+	fc.head += 20
+	fc.units = nil // the lagging node: nothing
+	b.scan(context.Background(), c)
+	fc.units = []int64{inv.Units, 100} // the payment shows up late, plus dust
+	fc.head += 20
+	if err := b.scan(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Balance("k1"); got != inv.Units {
+		t.Fatalf("late log not credited: %d", got)
+	}
+	if len(b.st.Unmatched) != 0 {
+		t.Fatalf("dust recorded: %+v", b.st.Unmatched)
+	}
+	if len(b.st.Seen) != 1 {
+		t.Fatalf("seen %d, want 1", len(b.st.Seen))
+	}
+}
+
+func TestInvoiceLimitsAndRounding(t *testing.T) {
+	b, _ := newTestBilling(t, t.TempDir())
+	inv, err := b.NewInvoice("k1", "base", 10.01)
+	if err != nil || inv.Units/10000 != 1001 {
+		t.Fatalf("10.01 USD became %d units (%v)", inv.Units, err)
+	}
+	b.NewInvoice("k1", "base", 5)
+	b.NewInvoice("k1", "base", 5)
+	if _, err := b.NewInvoice("k1", "base", 5); err == nil || !strings.Contains(err.Error(), "open invoices") {
+		t.Fatalf("fourth open invoice: %v", err)
+	}
+	if _, err := b.NewInvoice("k2", "base", 5); err != nil {
+		t.Fatalf("other key: %v", err)
+	}
+	// expired past the grace: pruned, its amount free again
+	b.now = func() time.Time { return time.Now().Add(invoiceTTL + invoiceGrace + time.Hour) }
+	if _, err := b.NewInvoice("k1", "base", 5); err != nil {
+		t.Fatalf("after expiry: %v", err)
+	}
+	if n := len(b.st.Invoices); n != 1 {
+		t.Fatalf("%d invoices kept, want 1", n)
+	}
+}
+
+func TestAssignUnmatched(t *testing.T) {
+	b, fc := newTestBilling(t, t.TempDir())
+	fc.units = []int64{7_000_000}
+	b.scan(context.Background(), b.chains["base"])
+	if len(b.st.Unmatched) != 1 {
+		t.Fatal("no unmatched entry")
+	}
+	if _, err := b.Assign(b.st.Unmatched[0].Tx, "k9"); err != nil {
+		t.Fatal(err)
+	}
+	if b.Balance("k9") != 7_000_000 || len(b.st.Unmatched) != 0 {
+		t.Fatalf("assign: %d %d", b.Balance("k9"), len(b.st.Unmatched))
 	}
 }

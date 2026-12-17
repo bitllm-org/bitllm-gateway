@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"os"
@@ -33,8 +34,10 @@ type Billing struct {
 	client                         *http.Client
 	now                            func() time.Time
 
-	mu sync.Mutex
-	st billingState
+	mu     sync.Mutex
+	st     billingState
+	dirty  bool              // balances changed by Charge, saved by Flush
+	window map[string]uint64 // blocks per eth_getLogs call, halved on errors
 }
 
 type ChainCfg struct {
@@ -43,14 +46,19 @@ type ChainCfg struct {
 	Token         string // ERC-20 contract, lowercase
 	Symbol        string
 	Confirmations uint64
+	// Overlap: blocks below the cursor scanned again on every round. A
+	// load-balanced RPC can answer from a node that lags and return no logs
+	// without an error; the next rounds catch what it missed. Seen keeps
+	// a log from counting twice.
+	Overlap uint64
 }
 
 // Defaults: USDC on Ethereum, Arbitrum and Base. The buyer picks; Ethereum
 // costs more gas but depends on no single sequencer.
 var defaultChains = []ChainCfg{
-	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12},
-	{Name: "arbitrum", RPC: "https://arb1.arbitrum.io/rpc", Token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", Symbol: "USDC", Confirmations: 40},
-	{Name: "base", RPC: "https://base-rpc.publicnode.com", Token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", Symbol: "USDC", Confirmations: 20},
+	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75},
+	{Name: "arbitrum", RPC: "https://arb1.arbitrum.io/rpc", Token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", Symbol: "USDC", Confirmations: 40, Overlap: 2400},
+	{Name: "base", RPC: "https://base-rpc.publicnode.com", Token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", Symbol: "USDC", Confirmations: 20, Overlap: 300},
 }
 
 type Invoice struct {
@@ -74,17 +82,22 @@ type Unmatched struct {
 
 type billingState struct {
 	Invoices  []*Invoice        `json:"invoices"`
-	Balances  map[string]int64  `json:"balances"` // key id -> micro-USD
-	Cursor    map[string]uint64 `json:"cursor"`   // chain -> last block scanned
-	Seen      map[string]bool   `json:"seen"`     // chain:tx:logIndex
+	Balances  map[string]int64  `json:"balances"`   // key id -> micro-USD
+	Cursor    map[string]uint64 `json:"cursor"`     // chain -> last block scanned
+	Seen      map[string]bool   `json:"seen"`       // chain:tx:logIndex
+	SeenBlock map[string]uint64 `json:"seen_block"` // same ids -> block, to prune Seen below the rescan overlap
 	Unmatched []Unmatched       `json:"unmatched"`
 }
 
 const (
-	invoiceTTL   = 2 * time.Hour
-	invoiceGrace = 7 * 24 * time.Hour // a payment that arrives late still counts
-	maxTail      = 9999               // unique tail, at most $0.009999
-	transferSig  = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+	invoiceTTL     = 2 * time.Hour
+	invoiceGrace   = 48 * time.Hour // a payment that arrives late still counts
+	maxOpenPerKey  = 3
+	maxOpenInvoice = 5000
+	minUnits       = 500_000 // transfers under $0.50 are ignored and leave no record (dust)
+	maxWindow      = 2000
+	maxTail        = 9999 // unique tail, at most $0.009999
+	transferSig    = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 )
 
 func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, priceOut float64) (*Billing, error) {
@@ -98,7 +111,8 @@ func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, 
 		c.Token = strings.ToLower(c.Token)
 		b.chains[c.Name] = c
 	}
-	b.st = billingState{Balances: map[string]int64{}, Cursor: map[string]uint64{}, Seen: map[string]bool{}}
+	b.st = billingState{Balances: map[string]int64{}, Cursor: map[string]uint64{}, Seen: map[string]bool{}, SeenBlock: map[string]uint64{}}
+	b.window = map[string]uint64{}
 	if raw, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(raw, &b.st); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
@@ -112,6 +126,9 @@ func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, 
 		if b.st.Seen == nil {
 			b.st.Seen = map[string]bool{}
 		}
+		if b.st.SeenBlock == nil {
+			b.st.SeenBlock = map[string]uint64{}
+		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -119,6 +136,7 @@ func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, 
 }
 
 func (b *Billing) saveLocked() {
+	b.dirty = false
 	if err := writeJSONAtomic(b.path, &b.st); err != nil {
 		logger.Error("billing save failed", "err", err)
 	}
@@ -149,7 +167,19 @@ func (b *Billing) Charge(key string, micros int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.st.Balances[key] -= micros
-	b.saveLocked()
+	b.dirty = true // saved by Flush: one write per few seconds, not per request
+}
+
+// Flush saves balances changed since the last save.
+func (b *Billing) Flush() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dirty {
+		b.saveLocked()
+	}
 }
 
 // NewInvoice reserves a unique amount on a chain for a key.
@@ -160,16 +190,30 @@ func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
 	if usd < 1 || usd > 10000 {
 		return nil, fmt.Errorf("amount must be between 1 and 10000 USD")
 	}
-	base := int64(usd * 1e6)
-	base -= base % 10000 // whole cents; the tail is below a cent
+	base := int64(math.Round(usd*100)) * 10000 // whole cents; the tail is below a cent
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
+	b.pruneLocked(now)
 	taken := map[int64]bool{}
+	open, mine := 0, 0
 	for _, inv := range b.st.Invoices {
-		if inv.Chain == chain && inv.PaidTx == "" && now.Before(inv.Expires.Add(invoiceGrace)) {
+		if inv.PaidTx != "" {
+			continue
+		}
+		open++
+		if inv.Key == key && now.Before(inv.Expires) {
+			mine++
+		}
+		if inv.Chain == chain {
 			taken[inv.Units] = true
 		}
+	}
+	if mine >= maxOpenPerKey {
+		return nil, fmt.Errorf("this key has %d open invoices; pay one or wait for them to expire (2 h)", mine)
+	}
+	if open >= maxOpenInvoice {
+		return nil, fmt.Errorf("too many open invoices right now, try again later")
 	}
 	for range 100 {
 		n, err := rand.Int(rand.Reader, big.NewInt(maxTail))
@@ -186,6 +230,22 @@ func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
 		return inv, nil
 	}
 	return nil, fmt.Errorf("too many open invoices for this amount, pick another amount")
+}
+
+// pruneLocked drops unpaid invoices past their grace, which also frees their
+// amounts for reuse, and paid ones older than 90 days.
+func (b *Billing) pruneLocked(now time.Time) {
+	kept := b.st.Invoices[:0]
+	for _, inv := range b.st.Invoices {
+		if inv.PaidTx == "" && now.After(inv.Expires.Add(invoiceGrace)) {
+			continue
+		}
+		if inv.PaidTx != "" && now.Sub(inv.PaidAt) > 90*24*time.Hour {
+			continue
+		}
+		kept = append(kept, inv)
+	}
+	b.st.Invoices = kept
 }
 
 // credit matches one incoming transfer to an open invoice. Called with b.mu held.
@@ -235,13 +295,17 @@ func (b *Billing) rpc(ctx context.Context, url, method string, params any, out a
 func hexU(s string) (uint64, error) { return strconv.ParseUint(strings.TrimPrefix(s, "0x"), 16, 64) }
 
 type logEntry struct {
-	TxHash   string   `json:"transactionHash"`
-	LogIndex string   `json:"logIndex"`
-	Topics   []string `json:"topics"`
-	Data     string   `json:"data"`
+	Address     string   `json:"address"`
+	BlockNumber string   `json:"blockNumber"`
+	TxHash      string   `json:"transactionHash"`
+	LogIndex    string   `json:"logIndex"`
+	Topics      []string `json:"topics"`
+	Data        string   `json:"data"`
+	Removed     bool     `json:"removed"`
 }
 
-// scan reads one window of Transfer logs to the pool address on a chain.
+// scan reads one window of Transfer logs to the pool address on a chain,
+// starting Overlap blocks below the cursor.
 func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	var headHex string
 	if err := b.rpc(ctx, c.RPC, "eth_blockNumber", []any{}, &headHex); err != nil {
@@ -253,43 +317,72 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	}
 	safe := head - c.Confirmations
 	b.mu.Lock()
-	from, started := b.st.Cursor[c.Name]
+	cursor, started := b.st.Cursor[c.Name]
+	win := b.window[c.Name]
 	b.mu.Unlock()
 	if !started {
 		// First run: start shortly before now; earlier payments had no invoice.
-		from = safe - min(safe, 200)
+		cursor = safe - min(safe, 200)
 	}
+	if win == 0 {
+		win = maxWindow
+	}
+	from := cursor - min(cursor, c.Overlap)
 	if from >= safe {
 		return nil
 	}
-	to := min(safe, from+2000)
+	to := min(safe, from+win)
 	topicTo := "0x000000000000000000000000" + strings.TrimPrefix(b.address, "0x")
 	var logs []logEntry
 	err = b.rpc(ctx, c.RPC, "eth_getLogs", []any{map[string]any{
 		"fromBlock": fmt.Sprintf("0x%x", from+1), "toBlock": fmt.Sprintf("0x%x", to),
 		"address": c.Token, "topics": []any{transferSig, nil, topicTo},
 	}}, &logs)
-	if err != nil {
-		return err
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err != nil {
+		// Too many logs in the window (dust spam) or a range limit: ask for
+		// less next time instead of failing on the same window forever.
+		b.window[c.Name] = max(win/2, 10)
+		return err
+	}
+	b.window[c.Name] = min(win*2, maxWindow)
 	now := b.now()
+	changed := !started
 	for _, l := range logs {
-		id := c.Name + ":" + l.TxHash + ":" + l.LogIndex
-		if b.st.Seen[id] || len(l.Topics) < 3 {
+		if !strings.EqualFold(l.Address, c.Token) || l.Removed || len(l.Topics) < 3 ||
+			!strings.EqualFold(l.Topics[2], topicTo) {
 			continue
 		}
-		b.st.Seen[id] = true
 		v, ok := new(big.Int).SetString(strings.TrimPrefix(l.Data, "0x"), 16)
-		if !ok || !v.IsInt64() {
+		if !ok || !v.IsInt64() || v.Int64() < minUnits {
+			continue // dust: no record, so it cannot fill the state
+		}
+		id := c.Name + ":" + l.TxHash + ":" + l.LogIndex
+		if b.st.Seen[id] {
 			continue
 		}
+		blk, _ := hexU(l.BlockNumber)
+		b.st.Seen[id], b.st.SeenBlock[id] = true, blk
 		fromAddr := "0x" + l.Topics[1][len(l.Topics[1])-40:]
 		b.creditLocked(c.Name, l.TxHash, fromAddr, v.Int64(), now)
+		changed = true
 	}
-	b.st.Cursor[c.Name] = to
-	b.saveLocked()
+	if to > cursor {
+		b.st.Cursor[c.Name] = to
+		changed = true
+	}
+	// Forget seen logs well below what any rescan can reach again.
+	floor := b.st.Cursor[c.Name] - min(b.st.Cursor[c.Name], 2*c.Overlap+maxWindow)
+	for id, blk := range b.st.SeenBlock {
+		if strings.HasPrefix(id, c.Name+":") && blk < floor {
+			delete(b.st.SeenBlock, id)
+			delete(b.st.Seen, id)
+		}
+	}
+	if changed {
+		b.saveLocked()
+	}
 	return nil
 }
 
@@ -369,4 +462,48 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 	default:
 		apiError(w, r, http.StatusNotFound, "not_found", "GET /billing or POST /billing/invoice")
 	}
+}
+
+// --- admin, on a separate listener that the public tunnel does not reach ---
+
+// Assign credits an unmatched transfer to a key, e.g. when an exchange
+// rounded the amount and the tail no longer matched an invoice.
+func (b *Billing) Assign(tx, key string) (int64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, u := range b.st.Unmatched {
+		if strings.EqualFold(u.Tx, tx) {
+			b.st.Balances[key] += u.Units
+			b.st.Unmatched = append(b.st.Unmatched[:i], b.st.Unmatched[i+1:]...)
+			b.saveLocked()
+			logger.Info("unmatched payment assigned", "key", key, "usd", float64(u.Units)/1e6, "tx", tx)
+			return u.Units, nil
+		}
+	}
+	return 0, fmt.Errorf("no unmatched transfer %s", tx)
+}
+
+func (b *Billing) AdminHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /admin/unmatched", func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		u := append([]Unmatched(nil), b.st.Unmatched...)
+		b.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(u)
+	})
+	mux.HandleFunc("POST /admin/assign", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Tx, Key string }
+		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || req.Tx == "" || req.Key == "" {
+			http.Error(w, `send {"tx": "0x...", "key": "k_..."}`, 400)
+			return
+		}
+		units, err := b.Assign(req.Tx, req.Key)
+		if err != nil {
+			http.Error(w, err.Error(), 404)
+			return
+		}
+		fmt.Fprintf(w, "credited %.6f USD to %s\n", float64(units)/1e6, req.Key)
+	})
+	return mux
 }

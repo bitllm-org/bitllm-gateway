@@ -27,6 +27,8 @@ type Config struct {
 	// ClientIPHeader: take the client address from this header (e.g.
 	// CF-Connecting-IP behind a Cloudflare tunnel). Empty = the TCP peer.
 	ClientIPHeader string
+	// MaxInflight: requests in flight for all keys together (0 = 64).
+	MaxInflight int
 }
 
 type Gateway struct {
@@ -44,6 +46,7 @@ type Gateway struct {
 
 	mu       sync.Mutex
 	inflight map[string]int
+	slots    chan struct{}    // MaxInflight
 	resv     map[string]int64 // free tokens reserved by requests in flight, per key, per address and for the pool
 	ipUsage  *Usage           // free tokens used per client address per day
 
@@ -67,6 +70,11 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 	}
 	g := &Gateway{cfg: cfg, auth: auth, usage: usage, probes: probes,
 		inflight: map[string]int{}, resv: map[string]int64{}, client: &http.Client{Timeout: 3 * time.Second}}
+	if cfg.MaxInflight == 0 {
+		cfg.MaxInflight = 64
+		g.cfg.MaxInflight = 64
+	}
+	g.slots = make(chan struct{}, cfg.MaxInflight)
 	g.ipUsage, _ = OpenUsage("") // in memory; serve swaps in a persisted one
 	g.free = &freePool{store: g.ipUsage}
 	g.proxy = &httputil.ReverseProxy{
@@ -288,13 +296,26 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer g.release(k.ID)
+	select {
+	case g.slots <- struct{}{}:
+		defer func() { <-g.slots }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		apiError(w, r, http.StatusServiceUnavailable, "concurrency", "the gateway is at capacity; retry in a few seconds")
+		return
+	}
 
 	if r.URL.Path == "/v1/models" {
 		g.models(w, r)
 		return
 	}
 
+	// A deadline on the body only, so a slow upload cannot hold a slot for
+	// ever. A server-wide ReadTimeout would also cut long streamed answers.
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Now().Add(2 * time.Minute))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.cfg.MaxBody))
+	rc.SetReadDeadline(time.Time{})
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
