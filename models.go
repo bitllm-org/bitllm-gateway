@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -193,4 +196,103 @@ func addRoutes(body, full []byte, sp *PoolSpec, probed map[string]bool) ([]byte,
 	}
 	doc["data"], _ = json.Marshal(data)
 	return json.Marshal(doc)
+}
+
+// addPricing gives each listed model what a buyer pays for it, so a new user
+// (or their agent) can compare before buying: price_usd_per_m with the
+// cheapest provider's price, OpenRouter's "pricing" (USD per token, as
+// strings), whether free tokens apply, and each provider by brand, with the
+// speed this gateway measured on recent requests when it has any.
+func (g *Gateway) addPricing(body []byte) ([]byte, error) {
+	sp := g.sp()
+	if sp == nil {
+		return body, nil
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+	var data []map[string]any
+	if err := json.Unmarshal(doc["data"], &data); err != nil {
+		return nil, err
+	}
+	perToken := func(perM float64) string { return strconv.FormatFloat(perM/1e6, 'f', -1, 64) }
+	for _, m := range data {
+		id, _ := m["id"].(string)
+		cands, err := g.candidates(id, ProviderPrefs{}, false)
+		if err != nil || len(cands) == 0 {
+			continue
+		}
+		var providers []map[string]any
+		free := false
+		for _, c := range cands {
+			ms := sp.Models[c]
+			if ms == nil {
+				continue
+			}
+			p := g.sellPrice(c)
+			name := ms.Brand
+			if name == "" {
+				name = c
+			}
+			pr := map[string]any{"name": name, "price_usd_per_m": p}
+			if ms.Free {
+				pr["free_tokens"] = true
+				free = true
+			}
+			if st, ok := g.stats.get(c); ok {
+				if st.tokS > 0 {
+					pr["throughput_tok_s"] = math.Round(st.tokS*10) / 10
+				}
+				if st.ttftMS > 0 {
+					pr["latency_ms"] = math.Round(st.ttftMS)
+				}
+			}
+			providers = append(providers, pr)
+		}
+		if len(providers) == 0 {
+			continue
+		}
+		best := providers[0]["price_usd_per_m"].(Price) // candidates come cheapest first
+		m["price_usd_per_m"] = best
+		m["pricing"] = map[string]string{"prompt": perToken(best.In), "completion": perToken(best.Out),
+			"input_cache_read": perToken(best.Cached)}
+		m["free_tokens"] = free
+		m["providers"] = providers
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	doc["data"] = raw
+	return json.Marshal(doc)
+}
+
+// publicModels serves /v1/models to a caller without a key: the same list,
+// kept for publicTTL, so browsing prices needs no key and costs the node little.
+const publicTTL = 30 * time.Second
+
+func (g *Gateway) publicModels(w http.ResponseWriter, r *http.Request) {
+	g.pubMu.Lock()
+	body, fresh := g.pubBody, time.Since(g.pubAt) < publicTTL
+	g.pubMu.Unlock()
+	if !fresh {
+		rec := httptest.NewRecorder()
+		g.models(rec, r)
+		if rec.Code != http.StatusOK {
+			for k, v := range rec.Header() {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(rec.Code)
+			w.Write(rec.Body.Bytes())
+			return
+		}
+		body = rec.Body.Bytes()
+		g.pubMu.Lock()
+		g.pubBody, g.pubAt = body, time.Now()
+		g.pubMu.Unlock()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=30")
+	w.Write(body)
 }

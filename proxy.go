@@ -68,6 +68,9 @@ type Gateway struct {
 	stats     statsBook        // recent speed per network model, for provider sort=throughput/latency
 
 	healthMu sync.Mutex
+	pubMu    sync.Mutex // the keyless /v1/models answer, see publicModels
+	pubBody  []byte
+	pubAt    time.Time
 	healthAt time.Time
 	healthOK bool
 }
@@ -368,6 +371,12 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	method, ok := apiRoutes[r.URL.Path]
 	if !ok {
 		apiError(w, r, http.StatusNotFound, "not_found", "no such endpoint on this gateway")
+		return
+	}
+	// The model list with prices is public: a new user compares before buying.
+	// A wrong key still gets 401, so a client learns its key is bad.
+	if r.URL.Path == "/v1/models" && r.Method == "GET" && bearer(r) == "" && strings.TrimSpace(r.Header.Get("x-api-key")) == "" {
+		g.publicModels(w, r)
 		return
 	}
 	k, ok := g.authenticate(r)
@@ -855,6 +864,9 @@ func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
 	out, err := filterModels(b, usable, g.listedTEE)
 	if err == nil && sp != nil && len(sp.Routes) > 0 {
 		out, err = addRoutes(out, b, sp, probed)
+	}
+	if err == nil {
+		out, err = g.addPricing(out)
 	}
 	if err != nil {
 		apiError(w, r, http.StatusBadGateway, "upstream", "the BitLLM node sent a model list this gateway cannot read")

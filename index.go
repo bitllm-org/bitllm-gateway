@@ -24,7 +24,8 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "BitLLM pool gateway\n===================\n\n")
 	fmt.Fprintf(&b, "Open-weight models served by independent hardware on the BitLLM network (https://bitllm.org).\n")
-	fmt.Fprintf(&b, "OpenAI- and Anthropic-compatible. No account, no email: get a key, pay in USDC or ETH if you need more.\n\n")
+	fmt.Fprintf(&b, "OpenAI- and Anthropic-compatible. No account, no email: get a key, pay in USDC or ETH if you need more.\n")
+	fmt.Fprintf(&b, "Compare before you buy, no key needed: GET https://api.bitllm.org/v1/models (prices, providers), and speed and uptime per model at https://bitllm.org.\n\n")
 	if len(models) > 0 {
 		fmt.Fprintf(&b, "Models (USD per million tokens past the free allowance: input / cached input / output):\n")
 		for _, name := range models {

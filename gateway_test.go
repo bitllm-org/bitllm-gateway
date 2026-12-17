@@ -599,8 +599,12 @@ func TestModelFiltering(t *testing.T) {
 	if netHits.Load() != 1 {
 		t.Fatalf("network.json not cached: %d fetches", netHits.Load())
 	}
-	if resp, body := f.do("GET", "/v1/models", "", nil); resp.StatusCode != 401 {
-		t.Fatalf("models without key: %d", resp.StatusCode)
+	// Public without a key; a wrong key is still refused.
+	if resp, body := f.do("GET", "/v1/models", "", nil); resp.StatusCode != 200 || fmt.Sprint(modelIDs(t, body)) != "[good busy-one]" {
+		t.Fatalf("models without key: %d %s", resp.StatusCode, body)
+	}
+	if resp, body := f.do("GET", "/v1/models", "", hdr{"Authorization": "Bearer nope"}); resp.StatusCode != 401 {
+		t.Fatalf("models with a wrong key: %d", resp.StatusCode)
 	} else {
 		openAIError(t, body)
 	}

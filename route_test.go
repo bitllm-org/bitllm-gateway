@@ -151,3 +151,45 @@ func TestSpecChecks(t *testing.T) {
 		t.Fatal("route to an unknown model accepted")
 	}
 }
+
+// A new user sees what each model costs, and who sells it, without a key.
+func TestModelsListPricesWithoutKey(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	f.gw.setSpec(&PoolSpec{
+		Models: map[string]*ModelSpec{
+			"good":     {Brand: "BitLLM ring", Sell: Price{In: 0.005, Cached: 0.001, Out: 0.25}},
+			"busy-one": {Brand: "Phala", Sell: Price{In: 0.3, Out: 1.2}, PassThrough: true},
+		},
+		Routes: map[string][]string{"ds": {"busy-one", "good"}},
+	})
+	resp, body := f.do("GET", "/v1/models", "", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, body)
+	}
+	var doc struct {
+		Data []struct {
+			ID        string            `json:"id"`
+			Price     Price             `json:"price_usd_per_m"`
+			Pricing   map[string]string `json:"pricing"`
+			Providers []struct {
+				Name string `json:"name"`
+			} `json:"providers"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for i, m := range doc.Data {
+		got[m.ID] = i
+	}
+	g, ok := got["good"]
+	if !ok || doc.Data[g].Price.Out != 0.25 || doc.Data[g].Pricing["prompt"] != "0.000000005" ||
+		doc.Data[g].Pricing["completion"] != "0.00000025" || doc.Data[g].Providers[0].Name != "BitLLM ring" {
+		t.Fatalf("good: %s", body)
+	}
+	d, ok := got["ds"]
+	if !ok || doc.Data[d].Price.Out != 0.25 || len(doc.Data[d].Providers) != 2 || doc.Data[d].Providers[1].Name != "Phala" {
+		t.Fatalf("route ds: cheapest first, both providers: %s", body)
+	}
+}
