@@ -52,14 +52,18 @@ type ChainCfg struct {
 	// without an error; the next rounds catch what it missed. Seen keeps
 	// a log from counting twice.
 	Overlap uint64
+	// VerifyRPC: a second RPC, run by someone else, that must show the same
+	// transfer (successful, same block and log) before it is credited, so
+	// one lying or broken endpoint cannot mint balance. Empty = no check.
+	VerifyRPC string
 }
 
 // Defaults: USDC on Ethereum, Arbitrum and Base. The buyer picks; Ethereum
 // costs more gas but depends on no single sequencer.
 var defaultChains = []ChainCfg{
-	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75},
-	{Name: "arbitrum", RPC: "https://arb1.arbitrum.io/rpc", Token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", Symbol: "USDC", Confirmations: 40, Overlap: 2400},
-	{Name: "base", RPC: "https://base-rpc.publicnode.com", Token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", Symbol: "USDC", Confirmations: 20, Overlap: 300},
+	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75, VerifyRPC: "https://eth.drpc.org"},
+	{Name: "arbitrum", RPC: "https://arb1.arbitrum.io/rpc", Token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", Symbol: "USDC", Confirmations: 40, Overlap: 2400, VerifyRPC: "https://arbitrum.drpc.org"},
+	{Name: "base", RPC: "https://base-rpc.publicnode.com", Token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", Symbol: "USDC", Confirmations: 20, Overlap: 300, VerifyRPC: "https://mainnet.base.org"},
 }
 
 type Invoice struct {
@@ -88,6 +92,15 @@ type billingState struct {
 	Seen      map[string]bool   `json:"seen"`       // chain:tx:logIndex
 	SeenBlock map[string]uint64 `json:"seen_block"` // same ids -> block, to prune Seen below the rescan overlap
 	Unmatched []Unmatched       `json:"unmatched"`
+	// Pending: transfers the second RPC has not confirmed yet, retried every
+	// round (they may fall out of the rescan overlap meanwhile).
+	Pending []pendingLog `json:"pending"`
+}
+
+type pendingLog struct {
+	Chain string    `json:"chain"`
+	Log   logEntry  `json:"log"`
+	Since time.Time `json:"since"`
 }
 
 const (
@@ -303,7 +316,49 @@ type logEntry struct {
 	LogIndex    string   `json:"logIndex"`
 	Topics      []string `json:"topics"`
 	Data        string   `json:"data"`
-	Removed     bool     `json:"removed"`
+	Removed     bool     `json:"removed,omitempty"`
+}
+
+// confirmed asks the chain's second RPC whether it sees the same transfer:
+// a successful transaction with this exact log in the same block, at least
+// Confirmations deep. Any error or mismatch means "not yet".
+func (b *Billing) confirmed(ctx context.Context, c ChainCfg, l logEntry) bool {
+	if c.VerifyRPC == "" {
+		return true
+	}
+	var rcpt struct {
+		Status      string     `json:"status"`
+		BlockNumber string     `json:"blockNumber"`
+		Logs        []logEntry `json:"logs"`
+	}
+	if b.rpc(ctx, c.VerifyRPC, "eth_getTransactionReceipt", []any{l.TxHash}, &rcpt) != nil || rcpt.Status != "0x1" {
+		return false
+	}
+	blk, err1 := hexU(rcpt.BlockNumber)
+	want, err2 := hexU(l.BlockNumber)
+	if err1 != nil || err2 != nil || blk != want {
+		return false
+	}
+	var headHex string
+	if b.rpc(ctx, c.VerifyRPC, "eth_blockNumber", []any{}, &headHex) != nil {
+		return false
+	}
+	if head, err := hexU(headHex); err != nil || head < blk+c.Confirmations {
+		return false
+	}
+	for _, x := range rcpt.Logs {
+		if x.LogIndex == l.LogIndex && strings.EqualFold(x.Address, l.Address) && strings.EqualFold(x.Data, l.Data) &&
+			len(x.Topics) == len(l.Topics) {
+			same := true
+			for i := range x.Topics {
+				same = same && strings.EqualFold(x.Topics[i], l.Topics[i])
+			}
+			if same {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // scan reads Transfer logs to the pool address on a chain: Overlap blocks
@@ -384,6 +439,37 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	}
 	b.mu.Unlock()
 	logs = kept
+	// Pending transfers from earlier rounds come back for another try.
+	b.mu.Lock()
+	var retry []pendingLog
+	rest := b.st.Pending[:0]
+	for _, p := range b.st.Pending {
+		if p.Chain == c.Name {
+			retry = append(retry, p)
+		} else {
+			rest = append(rest, p)
+		}
+	}
+	b.st.Pending = rest
+	b.mu.Unlock()
+	since := map[string]time.Time{}
+	for _, p := range retry {
+		id := p.Log.TxHash + ":" + p.Log.LogIndex
+		if _, dup := since[id]; !dup {
+			since[id] = p.Since
+			logs = append(logs, p.Log)
+		}
+	}
+	// A second RPC must show the same transfer before it counts.
+	var ok, unconfirmed []logEntry
+	for _, l := range logs {
+		if b.confirmed(ctx, c, l) {
+			ok = append(ok, l)
+		} else {
+			unconfirmed = append(unconfirmed, l)
+		}
+	}
+	logs = ok
 	times := map[uint64]time.Time{}
 	for _, l := range logs {
 		blk, _ := hexU(l.BlockNumber)
@@ -400,7 +486,32 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	} else {
 		b.window[c.Name] = min(win*2, maxWindow)
 	}
-	changed := !started
+	changed := !started || len(retry) > 0
+	now := b.now()
+	seenNow := map[string]bool{}
+	for _, l := range unconfirmed {
+		id := c.Name + ":" + l.TxHash + ":" + l.LogIndex
+		if b.st.Seen[id] || seenNow[id] {
+			continue
+		}
+		seenNow[id] = true
+		first, ok := since[l.TxHash+":"+l.LogIndex]
+		if !ok {
+			first = now
+		}
+		if now.Sub(first) > 24*time.Hour {
+			// Never confirmed: a person decides (admin/unmatched shows it).
+			b.st.Seen[id] = true
+			blk, _ := hexU(l.BlockNumber)
+			b.st.SeenBlock[id] = blk
+			v, _ := new(big.Int).SetString(strings.TrimPrefix(l.Data, "0x"), 16)
+			b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Tx: l.TxHash, From: "unconfirmed by " + c.VerifyRPC, Units: v.Int64(), At: now})
+			logger.Warn("transfer never confirmed by the second RPC", "chain", c.Name, "tx", l.TxHash)
+		} else {
+			b.st.Pending = append(b.st.Pending, pendingLog{Chain: c.Name, Log: l, Since: first})
+		}
+		changed = true
+	}
 	for _, l := range logs {
 		blk, perr := hexU(l.BlockNumber)
 		if perr != nil || blk == 0 || !strings.EqualFold(l.Address, c.Token) || l.Removed || len(l.Topics) < 3 ||

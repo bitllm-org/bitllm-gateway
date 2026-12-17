@@ -20,28 +20,53 @@ const testPayTo = "0x1111111111111111111111111111111111111111"
 type fakeChain struct {
 	head  uint64
 	units []int64
+	// as a verify RPC: which txs it knows (nil = all of units)
+	knows map[string]bool
+	blk   uint64 // block of the transfers; 0 = head-10
+}
+
+func (f *fakeChain) logsFor() []map[string]any {
+	logs := []map[string]any{}
+	blk := f.blk
+	if blk == 0 {
+		blk = f.head - 10
+	}
+	for i, u := range f.units {
+		logs = append(logs, map[string]any{
+			"address": "0xtoken", "blockNumber": fmt.Sprintf("0x%x", blk),
+			"transactionHash": fmt.Sprintf("0xtx%d", i), "logIndex": "0x0",
+			"topics": []string{transferSig, "0x000000000000000000000000" + strings.Repeat("ab", 20), "0x000000000000000000000000" + testPayTo[2:]},
+			"data":   fmt.Sprintf("0x%064x", u),
+		})
+	}
+	return logs
 }
 
 func (f *fakeChain) serve(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Method string `json:"method"`
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
 	}
 	json.NewDecoder(r.Body).Decode(&req)
 	var res any
 	switch req.Method {
+	case "eth_getTransactionReceipt":
+		var tx string
+		json.Unmarshal(req.Params[0], &tx)
+		if f.knows != nil && !f.knows[tx] {
+			break
+		}
+		for _, l := range f.logsFor() {
+			if l["transactionHash"] == tx {
+				res = map[string]any{"status": "0x1", "blockNumber": l["blockNumber"], "logs": []any{l}}
+			}
+		}
+	case "eth_getBlockByNumber":
+		res = map[string]any{"timestamp": fmt.Sprintf("0x%x", time.Now().Unix())}
 	case "eth_blockNumber":
 		res = fmt.Sprintf("0x%x", f.head)
 	case "eth_getLogs":
-		logs := []map[string]any{}
-		for i, u := range f.units {
-			logs = append(logs, map[string]any{
-				"address": "0xtoken", "blockNumber": fmt.Sprintf("0x%x", f.head-10),
-				"transactionHash": fmt.Sprintf("0xtx%d", i), "logIndex": "0x0",
-				"topics": []string{transferSig, "0x000000000000000000000000" + strings.Repeat("ab", 20), "0x000000000000000000000000" + testPayTo[2:]},
-				"data":   fmt.Sprintf("0x%064x", u),
-			})
-		}
-		res = logs
+		res = f.logsFor()
 	}
 	json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
 }
@@ -239,5 +264,37 @@ func TestAssignUnmatched(t *testing.T) {
 	}
 	if b.Balance("k9") != 7_000_000 || len(b.st.Unmatched) != 0 {
 		t.Fatalf("assign: %d %d", b.Balance("k9"), len(b.st.Unmatched))
+	}
+}
+
+// A transfer is credited only once a second RPC shows the same log; until
+// then it waits in Pending and is retried every round.
+func TestSecondRPCMustConfirm(t *testing.T) {
+	b, fc := newTestBilling(t, t.TempDir())
+	ver := &fakeChain{knows: map[string]bool{}}
+	vs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ver.head, ver.units, ver.blk = fc.head, fc.units, fc.blk // same chain, but it may not know the tx yet
+		ver.serve(w, r)
+	}))
+	defer vs.Close()
+	c := b.chains["base"]
+	c.VerifyRPC = vs.URL
+	b.chains["base"] = c
+	inv, _ := b.NewInvoice("k1", "base", 5)
+	fc.units, fc.blk = []int64{inv.Units}, fc.head-10
+	b.scan(context.Background(), c)
+	if b.Balance("k1") != 0 || len(b.st.Pending) != 1 {
+		t.Fatalf("credited without the second RPC: bal %d pending %d", b.Balance("k1"), len(b.st.Pending))
+	}
+	ver.knows["0xtx0"] = true
+	fc.head += 5
+	b.scan(context.Background(), c)
+	if b.Balance("k1") != inv.Units || len(b.st.Pending) != 0 {
+		t.Fatalf("after confirmation: bal %d pending %d", b.Balance("k1"), len(b.st.Pending))
+	}
+	fc.head += 5
+	b.scan(context.Background(), c) // and not twice
+	if b.Balance("k1") != inv.Units {
+		t.Fatalf("credited twice: %d", b.Balance("k1"))
 	}
 }

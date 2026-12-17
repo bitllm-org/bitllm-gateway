@@ -120,3 +120,26 @@ func TestTransferOlderThanInvoiceDoesNotPayIt(t *testing.T) {
 		t.Fatalf("an older transfer paid a newer invoice")
 	}
 }
+
+func TestFriendlyUpstreamErrors(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	f.up.failWith = 404
+	resp, body := f.do("POST", chatURL, oaBody, f.bearer())
+	if resp.StatusCode != 503 || strings.Contains(body, "bitllm models") || !strings.Contains(body, "temporarily unavailable") ||
+		resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("openai: %d %s", resp.StatusCode, body)
+	}
+	resp, body = f.do("POST", msgURL, anBody, f.xkey())
+	if resp.StatusCode != 503 || !strings.Contains(body, `"type":"error"`) || !strings.Contains(body, "nothing was charged") {
+		t.Fatalf("anthropic: %d %s", resp.StatusCode, body)
+	}
+	if u := f.gw.usage.Today(f.keyID); u.Total() != 0 {
+		t.Fatalf("an error was charged: %+v", u)
+	}
+	f.up.failWith = 400 // a context too long: passes through as the model's own answer
+	f.up.failBody = `{"error":{"message":"This model's maximum context length is 1048576 tokens"}}`
+	resp, _ = f.do("POST", chatURL, oaBody, f.bearer())
+	if resp.StatusCode != 400 {
+		t.Fatalf("400 rewritten: %d", resp.StatusCode)
+	}
+}

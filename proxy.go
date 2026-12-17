@@ -135,6 +135,13 @@ func anthropicShape(r *http.Request) bool {
 
 // kind is one of: auth, quota, concurrency, invalid, not_found, upstream.
 func apiError(w http.ResponseWriter, r *http.Request, status int, kind, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(errorBody(r, kind, msg))
+}
+
+// errorBody is an error in the caller's API shape (OpenAI or Anthropic).
+func errorBody(r *http.Request, kind, msg string) []byte {
 	var body any
 	if anthropicShape(r) {
 		t := map[string]string{
@@ -157,9 +164,27 @@ func apiError(w http.ResponseWriter, r *http.Request, status int, kind, msg stri
 		}
 		body = map[string]any{"error": e}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(body)
+	b, _ := json.Marshal(body)
+	return append(b, '\n')
+}
+
+// friendlyUpstreamError rewrites what the node says when no host can answer
+// (it speaks to node operators: "run bitllm models --test") into what a
+// buyer can act on. Other errors, such as a request too long for the
+// model, pass through unchanged. It returns the new status and body, or ok
+// false to keep the original.
+func friendlyUpstreamError(r *http.Request, status int, body []byte, model string) (int, []byte, bool) {
+	text := strings.ToLower(string(body))
+	switch {
+	case strings.Contains(text, "no peer serves") || strings.Contains(text, "unreachable") ||
+		strings.Contains(text, "no server") || status == 502 || status == 504:
+		return 503, errorBody(r, "upstream", fmt.Sprintf(
+			"%s is temporarily unavailable on this pool: its host is offline or restarting. Retry in a few minutes; nothing was charged", model)), true
+	case status == 429 || status == 503:
+		return 503, errorBody(r, "upstream", fmt.Sprintf(
+			"the host of %s is busy right now. Retry in a few seconds; nothing was charged", model)), true
+	}
+	return 0, nil, false
 }
 
 // --- request path ---
@@ -425,7 +450,20 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if resp.StatusCode/100 != 2 {
-			return nil // errors carry no usage and are not charged
+			// errors carry no usage and are not charged
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			if st, nb, ok := friendlyUpstreamError(r, resp.StatusCode, raw, meta.Model); ok {
+				resp.StatusCode, raw = st, nb
+				resp.Header.Set("Content-Type", "application/json")
+				if st == 503 && resp.Header.Get("Retry-After") == "" {
+					resp.Header.Set("Retry-After", "30")
+				}
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			resp.ContentLength = int64(len(raw))
+			resp.Header.Set("Content-Length", strconv.Itoa(len(raw)))
+			return nil
 		}
 		sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 		m = newMeter(resp.Body, sse, nil)

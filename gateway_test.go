@@ -37,6 +37,8 @@ type fakeUpstream struct {
 	canceled chan struct{}
 	release  chan struct{} // streaming: second chunk waits for this
 	noUsage  bool
+	failWith int    // answer completions with this status and the node's "no peer" text
+	failBody string // or this body
 }
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {
@@ -64,6 +66,16 @@ func (f *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.hits.Add(1)
+	if f.failWith != 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(f.failWith)
+		if f.failBody != "" {
+			io.WriteString(w, f.failBody)
+		} else {
+			io.WriteString(w, `{"error":{"message":"no peer serves model good; see GET /v1/models. To see which models answer now, run: bitllm models --test"}}`)
+		}
+		return
+	}
 	var req struct {
 		Stream bool `json:"stream"`
 	}
