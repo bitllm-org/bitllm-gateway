@@ -23,5 +23,9 @@
         "min_tok_s": 20
       }
     }
-  }
+  },
+  "trusted_providers": [
+    "12D3KooWSCjSmNqem7jVEwc3scunEjpTqSZPgPdhMx6VbZ5piETF",
+    "12D3KooWSVGv6KaU38bTheWudF1VVKnZyjrKFa38DdVHgR82d4xN"
+  ]
 }

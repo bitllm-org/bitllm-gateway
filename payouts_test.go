@@ -97,3 +97,13 @@ func TestCarriesText(t *testing.T) {
 		}
 	}
 }
+
+func TestTrustedProviderPaidWithoutChecks(t *testing.T) {
+	spec := testSpec()
+	spec.Trusted = []string{"OWN"}
+	to := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	st := BuildStatement(spec, []Work{{TS: to.AddDate(0, 0, -1), Model: "m", Provider: "OWN", Out: 1_000_000}}, to.AddDate(0, 0, -30), to, nil, nil)
+	if l, ok := find(st, "OWN", statusPaid); !ok || l.USD != 2 {
+		t.Fatalf("own hardware should be paid, no holdback: %+v", st.Lines)
+	}
+}

@@ -24,6 +24,10 @@ type PoolSpec struct {
 	// deters a cheat that saves a little on every request if getting caught
 	// costs far more than the one checked request.
 	HoldbackDays int `json:"holdback_days"`
+	// Trusted: the pool's own hardware. Paid without spot checks: nobody
+	// else can score it when it is the only server of a model, and the pool
+	// would only be checking itself.
+	Trusted []string `json:"trusted_providers,omitempty"`
 }
 
 type ModelSpec struct {
@@ -150,6 +154,10 @@ func BuildStatement(spec *PoolSpec, work []Work, from, to time.Time, audits map[
 		}
 	}
 	holdFrom := to.AddDate(0, 0, -spec.HoldbackDays)
+	trusted := map[string]bool{}
+	for _, p := range spec.Trusted {
+		trusted[p] = true
+	}
 	for _, w := range work {
 		ms, ok := spec.Models[w.Model]
 		k := key{provider: w.Provider, model: w.Model}
@@ -160,6 +168,8 @@ func BuildStatement(spec *PoolSpec, work []Work, from, to time.Time, audits map[
 			k.lane, k.status, k.reason = ms.lane(w), statusHeld, "node did not name the provider"
 		case w.Estimated:
 			k.lane, k.status, k.reason = ms.lane(w), statusHeld, "no usage in the response, tokens estimated"
+		case trusted[w.Provider]:
+			k.lane, k.status, k.reason = ms.lane(w), statusPaid, "pool's own hardware"
 		case failed[w.Provider]:
 			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, "failed spot checks"
 		default:
