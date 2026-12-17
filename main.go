@@ -105,7 +105,7 @@ func serve(args []string) error {
 	priceIn := fs.Float64("price-in", 0.015, "paid usage: USD per million input tokens")
 	priceCached := fs.Float64("price-cached", 0.004, "paid usage: USD per million input tokens served from the prefix cache")
 	priceOut := fs.Float64("price-out", 0.20, "paid usage: USD per million output tokens")
-	topupFee := fs.Float64("topup-fee", 0.05, "share of each USDC top-up kept by the pool as its fee (token prices pass through)")
+	topupFee := fs.Float64("topup-fee", 0.01, "share of each USDC top-up kept by the pool as its fee (token prices pass through)")
 	paidConc := fs.Int("paid-concurrent", 8, "concurrent requests for a key with a positive balance")
 	openSignup := fs.Bool("signup", false, "let anyone get a key with POST /keys (one per IP per day)")
 	ipHeader := fs.String("client-ip-header", "", "take the client IP from this header, e.g. CF-Connecting-IP behind a Cloudflare tunnel")

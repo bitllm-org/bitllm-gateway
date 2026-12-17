@@ -240,6 +240,6 @@ partner serves them. List one only with the partner's agreement.
   (`prompt`, `completion`, USD per million) and `allow_fallbacks` (default true). When a provider
   cannot answer before anything reached the buyer, the next one is tried.
 - Prices pass through: a partner model with `pass_through` is sold at its `price_usd_per_m` and the
-  partner is paid exactly that. The pool's income is `-topup-fee` (default 5%) of each top-up.
+  partner is paid exactly that. The pool's income is `-topup-fee` (default 1%) of each top-up.
 - Free tokens apply only to models marked `free` (the pool's own hardware). A key without a
   balance is routed to those only; partner models need a prepaid balance (402 otherwise).
