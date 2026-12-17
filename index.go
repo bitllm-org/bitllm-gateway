@@ -77,7 +77,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one transfer, from any wallet or exchange. It is credited\n")
 		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n", base)
 		if bl.MaxBalance > 0 {
-			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small.\n", bl.MaxBalance/1e6)
+			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small. For more, ask us for a contract\n   escrow: the money stays in a contract you can withdraw from yourself.\n", bl.MaxBalance/1e6)
 		}
 		fmt.Fprintf(&b, "   Unused balance back: POST %s/billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"base\"}.\n", base)
 		fmt.Fprintf(&b, "   Paid by hand within about a day; a promise of this pool, not a contract guarantee.\n\n")
