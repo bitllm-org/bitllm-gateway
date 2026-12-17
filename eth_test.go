@@ -20,7 +20,7 @@ func ethBilling(t *testing.T, rpc string) *Billing {
 		t.Fatal(err)
 	}
 	b.TopupFee = 0.01
-	b.SetETHPrice(2000, time.Now())
+	testGas(b)
 	return b
 }
 
@@ -76,7 +76,7 @@ func TestETHInvoiceAndRefund(t *testing.T) {
 	b.st.Balances["k"], b.st.ETH["k"] = 3_000_000, 1_000_000
 	b.Hold("k", 4_000_000)
 	rfs, err := b.RequestRefund("k", "ethereum", "0x1234567890abcdef1234567890abcdef12345678")
-	if err != nil || len(rfs) != 1 || rfs[0].Currency != curETH || rfs[0].Units != 500_000 {
+	if err != nil || len(rfs) != 1 || rfs[0].Currency != curETH || rfs[0].Units != 500_000-3_150 || rfs[0].Fee != 3_150 {
 		t.Fatalf("refund %v %+v", err, rfs)
 	}
 	if b.st.Balances["k"] != 3_000_000 || b.st.ETH["k"] != 500_000 {

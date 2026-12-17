@@ -37,6 +37,7 @@ type settleCfg struct {
 	skip                                    map[string]bool                                                                // owner addresses paid to themselves: settled, not sent
 	sendFn                                  func(chain ChainCfg, addr string, units int64, eth bool) (string, bool, error) // tests replace it
 	walletFn                                func(chain ChainCfg) (usdc, gwei int64, err error)                             // tests replace it
+	gasFn                                   func(chain ChainCfg) (gwei float64, err error)                                 // tests replace it
 }
 
 // wallet reads what the pool wallet holds on a chain: micro-USDC and gwei.
@@ -210,14 +211,35 @@ func (c *settleCfg) gasPrice(chain ChainCfg) (gwei float64, err error) {
 
 // refundGasOK: refunds may be small and a buyer can ask for many, so they
 // wait for cheap gas; the hourly run tries again.
-func (c *settleCfg) refundGasOK(chain ChainCfg) (bool, string) {
-	if ok, why := c.gasOn(chain); !ok || c.sendFn != nil || c.maxRefundGwei <= 0 {
+// A refund paid its own gas at rf.MaxGasGwei: while gas costs more it waits
+// too, for a week at most, so the pool does not pay the difference.
+func (c *settleCfg) refundGasOK(chain ChainCfg, rf Refund) (bool, string) {
+	if ok, why := c.gasOn(chain); !ok {
 		return ok, why
 	}
-	if gwei, err := c.gasPrice(chain); err != nil || gwei > c.maxRefundGwei {
-		return false, fmt.Sprintf("gas is %.2f gwei on %s, above -max-refund-gwei %g (%v)", gwei, chain.Name, c.maxRefundGwei, err)
+	limit := c.maxRefundGwei
+	if rf.MaxGasGwei > 0 && time.Since(rf.Asked) < refundGasWait && (limit <= 0 || rf.MaxGasGwei < limit) {
+		limit = rf.MaxGasGwei
+	}
+	if limit <= 0 {
+		return true, ""
+	}
+	gwei, err := c.gasNow(chain)
+	if err != nil || gwei > limit {
+		return false, fmt.Sprintf("gas is %.3f gwei on %s, above the %.3f this refund allows (%v)", gwei, chain.Name, limit, err)
 	}
 	return true, ""
+}
+
+// gasNow: the gas price in gwei (tests set gasFn).
+func (c *settleCfg) gasNow(chain ChainCfg) (float64, error) {
+	if c.gasFn != nil {
+		return c.gasFn(chain)
+	}
+	if c.sendFn != nil {
+		return 0, nil
+	}
+	return c.gasPrice(chain)
 }
 
 func (c *settleCfg) walletAddress() string {
@@ -384,7 +406,7 @@ func settleRefunds(c *settleCfg) error {
 			logger.Error("refund in flight with no confirmed result; not resending", "id", rf.ID, "stage", e.Stage, "tx", e.Tx)
 			continue
 		}
-		if ok, why := c.refundGasOK(chain); !ok && !c.dryRun {
+		if ok, why := c.refundGasOK(chain, rf); !ok && !c.dryRun {
 			logger.Warn("refund waits for gas", "id", rf.ID, "why", why)
 			continue
 		}

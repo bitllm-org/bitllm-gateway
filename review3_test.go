@@ -179,3 +179,60 @@ func TestKeepUnmatchedAsPoolOwn(t *testing.T) {
 		t.Fatalf("kept ETH still held for buyers: %d", g)
 	}
 }
+
+// testGas: gas at 0.1 gwei and ETH at $2000, so a USDC refund's fee is
+// 65,000 x 0.15 gwei = 9,750 gwei = $0.0195 (+1 micro), an ETH one's 3,150 gwei.
+func testGas(b *Billing) {
+	b.GasPriceFn = func(ChainCfg) (float64, error) { return 0.1, nil }
+	b.SetETHPrice(2000, time.Now())
+}
+
+// A refund pays its own transfer's gas, and waits while gas is dearer than
+// what it paid for, so topping up and asking back costs the pool nothing.
+func TestRefundPaysItsOwnGas(t *testing.T) {
+	b, _ := newTestBilling(t, t.TempDir())
+	b.mu.Lock()
+	b.st.Balances["k"] = 1_000_000
+	b.st.ETH["k"] = 1_000_000
+	b.mu.Unlock()
+	b.chains["base"] = ChainCfg{Name: "base", RPC: "x", Token: "0xtoken", Symbol: "USDC", EthUSDFeed: "0xfeed"}
+	rfs, err := b.RequestRefund("k", "base", "0x1234567890abcdef1234567890abcdef12345678")
+	if err != nil || len(rfs) != 2 {
+		t.Fatal(rfs, err)
+	}
+	for _, rf := range rfs {
+		wantFee := map[string]int64{"": 19_501, curETH: 3_150}[rf.Currency]
+		if rf.Fee != wantFee || rf.Units != 1_000_000-wantFee || rf.MaxGasGwei != 0.15 {
+			t.Fatalf("%s refund %+v, want fee %d", rf.Currency, rf, wantFee)
+		}
+	}
+	if b.Balance("k") != 0 {
+		t.Fatalf("balance left %d", b.Balance("k"))
+	}
+	// settle: gas above what the refund paid for -> it waits; a week on, it goes
+	c := &settleCfg{sendFn: func(ChainCfg, string, int64, bool) (string, bool, error) { return "", true, nil }}
+	c.gasFn = func(ChainCfg) (float64, error) { return 0.2, nil }
+	if ok, _ := c.refundGasOK(b.chains["base"], *rfs[0]); ok {
+		t.Fatal("sent while gas costs more than the refund paid for")
+	}
+	old := *rfs[0]
+	old.Asked = time.Now().Add(-refundGasWait - time.Hour)
+	if ok, why := c.refundGasOK(b.chains["base"], old); !ok {
+		t.Fatal("a week-old refund still waits:", why)
+	}
+	c.gasFn = func(ChainCfg) (float64, error) { return 0.12, nil }
+	if ok, why := c.refundGasOK(b.chains["base"], *rfs[0]); !ok {
+		t.Fatal("cheap gas, still waits:", why)
+	}
+	// too small to cover its own fee: refused, balance kept
+	b.mu.Lock()
+	b.st.Balances["s"] = 600_000
+	b.mu.Unlock()
+	b.GasPriceFn = func(ChainCfg) (float64, error) { return 5000, nil }
+	if _, err := b.RequestRefund("s", "base", "0x1234567890abcdef1234567890abcdef12345678"); err == nil || !strings.Contains(err.Error(), "network fee") {
+		t.Fatal("a refund smaller than its fee:", err)
+	}
+	if b.Balance("s") != 600_000 {
+		t.Fatal("refused refund still took the balance")
+	}
+}

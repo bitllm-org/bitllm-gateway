@@ -80,6 +80,7 @@ func newTestBilling(t *testing.T, dir string) (*Billing, *fakeChain) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testGas(b)
 	return b, fc
 }
 
@@ -328,7 +329,7 @@ func TestRefundFlow(t *testing.T) {
 	b.mu.Unlock()
 	held := b.Hold(f.keyID, 1_000_000) // a request in flight keeps its share
 	resp, body := f.do("POST", "/billing/refund", `{"address":"0x1234567890abcdef1234567890abcdef12345678","chain":"base"}`, f.bearer())
-	if resp.StatusCode != 200 || !strings.Contains(body, `"usd":6`) || !strings.Contains(body, "promise") {
+	if resp.StatusCode != 200 || !strings.Contains(body, `"usd":5.980499`) || !strings.Contains(body, `"usd_network_fee":0.019501`) || !strings.Contains(body, "promise") {
 		t.Fatalf("refund: %d %s", resp.StatusCode, body)
 	}
 	if bal := b.Balance(f.keyID); bal != 1_000_000 {
@@ -345,7 +346,7 @@ func TestRefundFlow(t *testing.T) {
 	h.ServeHTTP(rr, req)
 	var open []Refund
 	json.Unmarshal(rr.Body.Bytes(), &open)
-	if len(open) != 1 || open[0].Units != 6_000_000 {
+	if len(open) != 1 || open[0].Units != 6_000_000-19_501 || open[0].Fee != 19_501 {
 		t.Fatalf("admin refunds: %s", rr.Body.String())
 	}
 	if err := b.MarkRefundPaid(open[0].ID, "0xpaid"); err != nil {

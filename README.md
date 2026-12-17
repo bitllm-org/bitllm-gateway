@@ -293,7 +293,12 @@ wallet's 12 words, which are never logged):
   (default $1; less carries over), and the ETH part at least `-min-payout-eth` (0.0005). USDC and ETH
   settle apart, so one failing never pays the other twice. `-skip` lists the pool's own owner
   addresses: settled, not sent.
-- Refunds go back in the currency paid: USDC as USDC, ETH as ETH.
+- Refunds go back in the currency paid: USDC as USDC, ETH as ETH. Each pays its own transfer's
+  network fee: when it is asked for, the gateway reads gas on both RPCs (the dearer, at least 0.1
+  gwei), adds half, and takes 65,000 gas (USDC) or 21,000 gas (ETH) at that price from the refund;
+  the answer shows the fee. settle sends it only while gas is at or under that price (after a week,
+  whatever it is), so topping up and asking back, again and again, costs the pool nothing. A
+  balance smaller than its fee is not refunded until gas is cheaper.
 
 A journal (`settle-journal.jsonl`) records each transfer before and after it is sent. A transfer
 that never left (no gas, RPC down) is retried next time; one that left with an unknown result is

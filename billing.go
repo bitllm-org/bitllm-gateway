@@ -36,6 +36,8 @@ type Billing struct {
 	// TopupFee: the pool's income, a share of each top-up kept as a fee
 	// (0.05 = 5%), as OpenRouter does; token prices pass through unmarked.
 	TopupFee float64
+	// GasPriceFn replaces reading the gas price from the chain (tests).
+	GasPriceFn func(ChainCfg) (float64, error)
 	// MaxBalance: a key's balance plus its unpaid invoices may not pass
 	// this (micro-USD), so what anyone can lose if the pool disappears is
 	// bounded. 0 = no cap.
@@ -136,9 +138,55 @@ type Refund struct {
 	Key      string    `json:"key"`
 	Chain    string    `json:"chain"`
 	Address  string    `json:"address"`
-	Units    int64     `json:"units"`
+	Units    int64     `json:"units"` // what is sent, after Fee
 	Asked    time.Time `json:"asked"`
 	PaidTx   string    `json:"paid_tx,omitempty"`
+	// Fee: the transfer's network fee, taken from the refund (same units),
+	// worked out at MaxGasGwei per gas. settle waits while gas costs more,
+	// so the pool never pays a refund's gas itself.
+	Fee        int64   `json:"fee,omitempty"`
+	MaxGasGwei float64 `json:"max_gas_gwei,omitempty"`
+}
+
+// Gas a refund's transfer may use: a USDC transfer, a plain ETH transfer.
+const (
+	refundGasUSDC = 65_000
+	refundGasETH  = 21_000
+	refundGasPad  = 1.5                // gas price margin between asking and sending
+	refundGasMin  = 0.1                // gwei: never assume gas cheaper than this
+	refundETHUSD  = 5000.0             // the ETH price a USDC-only pool assumes for refunds' gas
+	refundGasWait = 7 * 24 * time.Hour // after this a refund goes out whatever gas costs
+)
+
+// gasPriceGwei reads a chain's gas price from both its RPCs and takes the
+// dearer, so one RPC cannot make refunds' fees too small.
+func (b *Billing) gasPriceGwei(c ChainCfg) (float64, error) {
+	if b.GasPriceFn != nil {
+		return b.GasPriceFn(c)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	best, ok := 0.0, false
+	var last error
+	for _, rpc := range []string{c.RPC, c.VerifyRPC} {
+		if rpc == "" {
+			continue
+		}
+		var h string
+		if last = b.rpc(ctx, rpc, "eth_gasPrice", []any{}, &h); last != nil {
+			continue
+		}
+		wei, err := hexU(h)
+		if err != nil {
+			last = err
+			continue
+		}
+		best, ok = max(best, float64(wei)/1e9), true
+	}
+	if !ok {
+		return 0, fmt.Errorf("cannot read the gas price on %s: %v", c.Name, last)
+	}
+	return best, nil
 }
 
 type pendingLog struct {
@@ -836,12 +884,12 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 		out := map[string]any{"chain": rfs[0].Chain, "to": rfs[0].Address}
 		for _, rf := range rfs {
 			if rf.Currency == curETH {
-				out["refund_eth"], out["eth"] = rf.ID, fmtETH(rf.Units)
+				out["refund_eth"], out["eth"], out["eth_network_fee"] = rf.ID, fmtETH(rf.Units), fmtETH(rf.Fee)
 			} else {
-				out["refund"], out["usd"] = rf.ID, float64(rf.Units)/1e6
+				out["refund"], out["usd"], out["usd_network_fee"] = rf.ID, float64(rf.Units)/1e6, float64(rf.Fee)/1e6
 			}
 		}
-		out["note"] = "Your unused balance is set aside for you and sent from the pool wallet automatically, usually within an hour, in the currency you paid: USDC as USDC, ETH as ETH. This is the pool's promise, not a guarantee enforced by a contract."
+		out["note"] = "Your unused balance is set aside for you and sent from the pool wallet automatically, usually within an hour, in the currency you paid: USDC as USDC, ETH as ETH. The transfer's network fee is taken from it (shown above); if gas gets dearer before it is sent, it waits for gas to come back down, at most a week. This is the pool's promise, not a guarantee enforced by a contract."
 		json.NewEncoder(w).Encode(out)
 	case r.Method == "GET" && r.URL.Path == "/billing":
 		b.mu.Lock()
@@ -894,6 +942,13 @@ func (b *Billing) RequestRefund(key, chain, address string) ([]*Refund, error) {
 	if !ok {
 		return nil, fmt.Errorf("unknown chain %q", chain)
 	}
+	// The refund pays its own transfer's gas: otherwise topping up and
+	// asking it back, again and again, would spend the pool's ETH.
+	gas, err := b.gasPriceGwei(c)
+	if err != nil {
+		return nil, fmt.Errorf("%v; try again later", err)
+	}
+	capGwei := math.Ceil(max(gas, refundGasMin)*refundGasPad*1e4-1e-6) / 1e4 // 0.0001 gwei steps
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	usdc, eth := b.st.Balances[key], b.st.ETH[key]
@@ -910,15 +965,36 @@ func (b *Billing) RequestRefund(key, chain, address string) ([]*Refund, error) {
 		keepE = min(eth, microsToGwei(rest, p))
 	}
 	var out []*Refund
+	var short []string
 	if u := max(0, usdc) - keepU; u >= minUnits {
-		out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Address: address, Units: u, Asked: b.now()})
-		b.st.Balances[key] -= u
+		pf := p
+		if !priced {
+			if _, eth := b.ethChain(); eth {
+				return nil, fmt.Errorf("no current ETH price to work out the network fee of a USDC refund; try again later")
+			}
+			pf = refundETHUSD // a pool that takes USDC only reads no ETH price: assume a dear one
+		}
+		fee := gweiToMicros(int64(math.Ceil(refundGasUSDC*capGwei-1e-6)), pf) + 1
+		if fee >= u {
+			short = append(short, fmt.Sprintf("$%.2f of USDC is less than its transfer's network fee now ($%.2f)", float64(u)/1e6, float64(fee)/1e6))
+		} else {
+			out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Address: address, Units: u - fee, Fee: fee, MaxGasGwei: capGwei, Asked: b.now()})
+			b.st.Balances[key] -= u
+		}
 	}
 	if e := eth - keepE; e >= minGwei && c.EthUSDFeed != "" {
-		out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Currency: curETH, Address: address, Units: e, Asked: b.now()})
-		b.st.ETH[key] -= e
+		fee := int64(math.Ceil(refundGasETH*capGwei - 1e-6))
+		if fee >= e {
+			short = append(short, fmt.Sprintf("%s ETH is less than its transfer's network fee now (%s ETH)", fmtETH(e), fmtETH(fee)))
+		} else {
+			out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Currency: curETH, Address: address, Units: e - fee, Fee: fee, MaxGasGwei: capGwei, Asked: b.now()})
+			b.st.ETH[key] -= e
+		}
 	}
 	if len(out) == 0 {
+		if len(short) > 0 {
+			return nil, fmt.Errorf("nothing refunded: %s; ask again when gas is cheaper", strings.Join(short, "; "))
+		}
 		return nil, fmt.Errorf("nothing to refund (at least $%.2f of USDC or %s ETH not in use)", float64(minUnits)/1e6, fmtETH(minGwei))
 	}
 	b.st.Refunds = append(b.st.Refunds, out...)
