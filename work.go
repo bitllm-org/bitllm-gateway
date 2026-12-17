@@ -33,6 +33,9 @@ type Work struct {
 	// that ETH, and only the rest in USDC.
 	ETHGwei   int64 `json:"eth_gwei,omitempty"`
 	ETHMicros int64 `json:"eth_usd_micros,omitempty"`
+	// Charged: what the buyer was charged in micro-USD, ETH part included.
+	// A provider is never paid more than it (nil on lines from before).
+	Charged *int64 `json:"charged_micros,omitempty"`
 }
 
 // measure fills the timing fields from a finished meter.

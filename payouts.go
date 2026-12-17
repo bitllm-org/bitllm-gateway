@@ -303,7 +303,10 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 				}
 			}
 			c := min(w.Cached, w.In)
-			v := (float64(w.In-c)*p.In + float64(c)*p.Cached + float64(w.Out)*p.Out) / 1e6
+			v := (float64(w.In-c)*p.In + float64(c)*min(p.Cached, p.In) + float64(w.Out)*p.Out) / 1e6
+			if w.Charged != nil {
+				v = min(v, float64(*w.Charged)/1e6) // never more than the buyer paid
+			}
 			if ms.PassThrough && w.ETHGwei > 0 && v > 0 { // the buyer paid part of it in ETH: that part is paid in ETH
 				v *= 1 - min(1, float64(w.ETHMicros)/1e6/v)
 				if inETH {

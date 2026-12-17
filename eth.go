@@ -206,10 +206,27 @@ func (b *Billing) ethConfirmed(ctx context.Context, c ChainCfg, t ethTx) bool {
 			return false
 		}
 		head, err := hexU(headHex)
+		if err != nil || head < n+c.Confirmations {
+			return false
+		}
+		// The second RPC works it out again on its own: the balances, and
+		// what the block's transactions and withdrawals explain. One RPC
+		// inventing a transaction cannot turn into credit.
+		var blk *ethBlock
+		if b.rpc(ctx, c.VerifyRPC, "eth_getBlockByNumber", []any{fmt.Sprintf("0x%x", n), true}, &blk) != nil || blk == nil {
+			return false
+		}
 		b0, e0 := b.balanceAt(ctx, c.VerifyRPC, n-1)
 		b1, e1 := b.balanceAt(ctx, c.VerifyRPC, n)
-		return err == nil && e0 == nil && e1 == nil && head >= n+c.Confirmations &&
-			b0.Cmp(hexBig(t.Bal0)) == 0 && b1.Cmp(hexBig(t.Bal1)) == 0
+		if e0 != nil || e1 != nil || b0.Cmp(hexBig(t.Bal0)) != 0 || b1.Cmp(hexBig(t.Bal1)) != 0 {
+			return false
+		}
+		exp, err := b.explained(ctx, c.VerifyRPC, blk.Transactions, blk.Withdrawals)
+		if err != nil {
+			return false
+		}
+		in := new(big.Int).Sub(new(big.Int).Sub(b1, b0), exp)
+		return in.Cmp(hexBig(t.Value)) == 0
 	}
 	var rcpt struct {
 		Status      string `json:"status"`
@@ -230,6 +247,12 @@ func (b *Billing) ethConfirmed(ctx context.Context, c ChainCfg, t ethTx) bool {
 	return err == nil && head >= blk+c.Confirmations && strings.EqualFold(tx.To, t.To) && strings.EqualFold(tx.Value, t.Value)
 }
 
+type ethBlock struct {
+	Timestamp    string                             `json:"timestamp"`
+	Transactions []ethTx                            `json:"transactions"`
+	Withdrawals  []struct{ Address, Amount string } `json:"withdrawals"`
+}
+
 // scanETH reads whole blocks past the cursor for transfers of ETH to the pool
 // address. A block an RPC cannot give stops the round there, so nothing is
 // skipped. ETH sent from inside a contract (a Safe, a smart account, an
@@ -248,16 +271,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 	safe := head - c.Confirmations
 	b.mu.Lock()
 	cursor, started := b.st.Cursor[name]
-	var retry []pendingLog
-	rest := b.st.Pending[:0]
-	for _, p := range b.st.Pending {
-		if p.Chain == name {
-			retry = append(retry, p)
-		} else {
-			rest = append(rest, p)
-		}
-	}
-	b.st.Pending = rest
+	retry := b.pendingOf(name) // copied, not taken: a save meanwhile must keep them
 	b.mu.Unlock()
 	if !started {
 		cursor = safe - min(safe, 5)
@@ -273,11 +287,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 	var prev *big.Int // pool balance after the block before n
 	var gaps []uint64
 	for n := cursor + 1; n <= safe && n <= cursor+ethScanBlocks; n++ {
-		var blk *struct {
-			Timestamp    string                             `json:"timestamp"`
-			Transactions []ethTx                            `json:"transactions"`
-			Withdrawals  []struct{ Address, Amount string } `json:"withdrawals"`
-		}
+		var blk *ethBlock
 		if scanErr = b.rpc(ctx, c.RPC, "eth_getBlockByNumber", []any{fmt.Sprintf("0x%x", n), true}, &blk); scanErr != nil {
 			break
 		}
@@ -288,7 +298,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		ts, _ := hexU(blk.Timestamp)
 		at := time.Unix(int64(ts), 0)
 		for _, t := range blk.Transactions {
-			if strings.EqualFold(t.To, b.address) {
+			if strings.EqualFold(t.To, b.address) && !strings.EqualFold(t.From, b.address) { // not the pool to itself
 				got = append(got, found{t: t, at: at})
 			}
 		}
@@ -348,6 +358,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
+	b.dropPendingLocked(name, retry)
 	changed := !started || len(retry) > 0
 	if len(gaps) > 0 { // a person checks these blocks by hand
 		b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Currency: curETH, Tx: fmt.Sprintf("blocks %d-%d", gaps[0], gaps[len(gaps)-1]),

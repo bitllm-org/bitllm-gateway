@@ -3,12 +3,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"os"
 	"os/exec"
@@ -34,6 +36,96 @@ type settleCfg struct {
 	maxRefundGwei                           float64
 	skip                                    map[string]bool                                                                // owner addresses paid to themselves: settled, not sent
 	sendFn                                  func(chain ChainCfg, addr string, units int64, eth bool) (string, bool, error) // tests replace it
+	walletFn                                func(chain ChainCfg) (usdc, gwei int64, err error)                             // tests replace it
+}
+
+// wallet reads what the pool wallet holds on a chain: micro-USDC and gwei.
+func (c *settleCfg) wallet(chain ChainCfg) (usdc, gwei int64, err error) {
+	if c.walletFn != nil {
+		return c.walletFn(chain)
+	}
+	if c.sendFn != nil {
+		return math.MaxInt64 / 4, math.MaxInt64 / 4, nil // tests with fake sends
+	}
+	out, err := exec.Command(c.cast, "balance", "--rpc-url", chain.RPC, c.walletAddress()).Output()
+	if err != nil {
+		return 0, 0, fmt.Errorf("cannot read the wallet's ETH: %v", err)
+	}
+	wei, ok := new(big.Int).SetString(strings.TrimSpace(string(out)), 10)
+	if !ok {
+		return 0, 0, fmt.Errorf("cannot read the wallet's ETH: %q", out)
+	}
+	out, err = exec.Command(c.cast, "call", chain.Token, "balanceOf(address)(uint256)", c.walletAddress(), "--rpc-url", chain.RPC).Output()
+	f := strings.Fields(string(out))
+	if err != nil || len(f) == 0 {
+		return 0, 0, fmt.Errorf("cannot read the wallet's USDC: %v", err)
+	}
+	u, err := strconv.ParseInt(f[0], 10, 64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("cannot read the wallet's USDC: %q", out)
+	}
+	return u, new(big.Int).Div(wei, big.NewInt(1e9)).Int64(), nil
+}
+
+// heldForBuyers is what the pool wallet holds that is buyers' money, from
+// the gateway's billing.json: unspent balances, refunds not yet paid,
+// transfers waiting for the second RPC or for a person. Payouts and gas may
+// only come from the rest.
+func (c *settleCfg) heldForBuyers() (usdc, gwei int64, err error) {
+	var st billingState
+	b, err := os.ReadFile(filepath.Join(c.data, "billing.json"))
+	if os.IsNotExist(err) {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return 0, 0, err
+	}
+	for _, v := range st.Balances {
+		usdc += max(v, 0)
+	}
+	for _, v := range st.ETH {
+		gwei += max(v, 0)
+	}
+	add := func(currency string, units int64) {
+		if currency == curETH {
+			gwei += units
+		} else {
+			usdc += units
+		}
+	}
+	for _, r := range st.Refunds {
+		if r.PaidTx == "" {
+			add(r.Currency, r.Units)
+		}
+	}
+	for _, u := range st.Unmatched {
+		add(u.Currency, u.Units)
+	}
+	for _, p := range st.Pending {
+		if v := hexBig(p.Log.Data); p.Log.Address == curETH {
+			gwei += new(big.Int).Div(v, big.NewInt(1e9)).Int64()
+		} else {
+			usdc += v.Int64()
+		}
+	}
+	return usdc, gwei, nil
+}
+
+// poolOwn is what payouts may spend: the wallet less buyers' money, in
+// micro-USDC and gwei. Negative means the pool is short.
+func (c *settleCfg) poolOwn(chain ChainCfg) (usdc, gwei int64, err error) {
+	wu, we, err := c.wallet(chain)
+	if err != nil {
+		return 0, 0, err
+	}
+	bu, be, err := c.heldForBuyers()
+	if err != nil {
+		return 0, 0, err
+	}
+	return wu - bu, we - be, nil
 }
 
 type journalEntry struct {
@@ -90,17 +182,17 @@ func (c *settleCfg) gasOn(chain ChainCfg) (bool, string) {
 	if c.sendFn != nil {
 		return true, "" // tests
 	}
-	out, err := exec.Command(c.cast, "balance", "--ether", "--rpc-url", chain.RPC, c.walletAddress()).Output()
+	_, own, err := c.poolOwn(chain)
 	if err != nil {
-		return false, "cannot read the wallet's gas balance: " + err.Error()
+		return false, err.Error()
 	}
-	v, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
 	gwei, err := c.gasPrice(chain)
 	if err != nil {
 		return false, "cannot read the gas price: " + err.Error()
 	}
-	if need := max(0.00002, 3*transferGas*gwei/1e9); v < need { // a few transfers
-		return false, fmt.Sprintf("the pool wallet has %s ETH on %s and needs %.6f: add a little for gas", strings.TrimSpace(string(out)), chain.Name, need)
+	// Gas is paid from the pool's own ETH, never from buyers' ETH.
+	if need := max(0.00002, 3*transferGas*gwei/1e9); float64(own)/1e9 < need { // a few transfers
+		return false, fmt.Sprintf("the pool wallet has %.6f ETH of its own on %s (beyond buyers' ETH) and needs %.6f: add a little for gas", float64(own)/1e9, chain.Name, need)
 	}
 	return true, ""
 }
@@ -145,12 +237,23 @@ func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx
 		cmd = exec.Command(c.cast, "send", addr, "--value", strconv.FormatInt(units, 10)+"000000000",
 			"--mnemonic", c.mnemonic, "--rpc-url", chain.RPC, "--async")
 	}
+	before, nerr := c.pendingNonce(chain)
+	if nerr != nil {
+		return "", false, nerr // nothing sent
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	tx = strings.TrimSpace(string(out))
 	if err != nil || !strings.HasPrefix(tx, "0x") || len(tx) != 66 {
-		return "", false, fmt.Errorf("cast send: %v: %s", err, strings.TrimSpace(stderr.String()))
+		err = fmt.Errorf("cast send: %v: %s", err, strings.TrimSpace(stderr.String()))
+		// No hash came back, but the node may have taken the transaction
+		// (a timeout after it accepted it). If the wallet's nonce moved, or
+		// cannot be read, something may be out: never send again on our own.
+		if after, nerr := c.pendingNonce(chain); nerr != nil || after != before {
+			return "", true, fmt.Errorf("%v; the wallet's nonce moved (%d to %d, %v): it may have gone out, a person must check", err, before, after, nerr)
+		}
+		return "", false, err
 	}
 	rc := exec.Command(c.cast, "receipt", tx, "status", "--rpc-url", chain.RPC, "--confirmations", "1")
 	st, err := rc.Output()
@@ -161,6 +264,15 @@ func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx
 		return tx, true, fmt.Errorf("transfer %s failed on chain (status %s)", tx, strings.TrimSpace(string(st)))
 	}
 	return tx, true, nil
+}
+
+// pendingNonce: the wallet's next nonce, counting transactions not yet mined.
+func (c *settleCfg) pendingNonce(chain ChainCfg) (uint64, error) {
+	out, err := exec.Command(c.cast, "nonce", "--block", "pending", "--rpc-url", chain.RPC, c.walletAddress()).Output()
+	if err != nil {
+		return 0, fmt.Errorf("cannot read the wallet's nonce: %v", err)
+	}
+	return strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
 }
 
 func (c *settleCfg) transfer(chain ChainCfg, addr string, units int64, eth bool) (string, bool, error) {
@@ -192,6 +304,48 @@ func (c *settleCfg) adminDo(method, path string, body any, v any) error {
 		return json.NewDecoder(resp.Body).Decode(v)
 	}
 	return nil
+}
+
+// gasNeedGwei: ETH to keep for a few transfers at today's gas price.
+func (c *settleCfg) gasNeedGwei(chain ChainCfg) int64 {
+	if c.sendFn != nil && c.walletFn == nil {
+		return 0 // tests with fake sends
+	}
+	gwei := 0.0
+	if c.sendFn == nil {
+		var err error
+		if gwei, err = c.gasPrice(chain); err != nil {
+			gwei = 50 // cannot read it: assume dear
+		}
+	}
+	return int64(max(20_000, 3*transferGas*gwei))
+}
+
+// unrecordedPayouts: payouts of earlier days that may have gone out (the
+// journal has more than "failed" for them) but are in no ledger run, as
+// address (with ":eth" for ETH) -> tx. A crash between sending and writing
+// the ledger leaves one; paying that address again would pay it twice.
+func unrecordedPayouts(j map[string]journalEntry, ledger *Ledger, to time.Time) map[string]string {
+	recorded := map[string]bool{}
+	for _, r := range ledger.Runs {
+		for _, tx := range r.Txs {
+			recorded[strings.ToLower(tx)] = true
+		}
+		for _, tx := range r.TxsETH {
+			recorded[strings.ToLower(tx)] = true
+		}
+	}
+	today := to.Format(time.DateOnly) + ":"
+	out := map[string]string{}
+	for k, e := range j {
+		id, isPayout := strings.CutPrefix(k, "payout:")
+		if !isPayout || e.Stage == "failed" || strings.HasPrefix(id, today) || (e.Tx != "" && recorded[strings.ToLower(e.Tx)]) {
+			continue
+		}
+		_, rest, _ := strings.Cut(id, ":") // date:addr[:eth]
+		out[rest] = cmp.Or(e.Tx, "(no tx recorded: "+e.Stage+")")
+	}
+	return out
 }
 
 // settleRefunds pays every refund the gateway has set aside.
@@ -300,6 +454,14 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 	}
 	run := LedgerRun{At: time.Now().UTC(), To: to, PayTo: map[string]float64{}, Chain: c.chain.Name, Txs: map[string]string{}}
 	paidOwner := map[string]bool{}
+	unsettled := unrecordedPayouts(j, ledger, to)
+	var ownUSDC, ownGwei int64
+	if !c.dryRun {
+		if ownUSDC, ownGwei, err = c.poolOwn(c.chain); err != nil {
+			return err
+		}
+		ownGwei -= c.gasNeedGwei(c.chain) // what payouts leave for gas
+	}
 	for who, usd := range st.PayTo {
 		addr := strings.ToLower(who)
 		switch {
@@ -316,6 +478,10 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 		}
 		units := int64(math.Floor(usd * 1e6))
 		id := to.Format(time.DateOnly) + ":" + addr
+		if tx := unsettled[addr]; tx != "" {
+			logger.Error("an earlier payout to this address is in the journal but not the ledger; not paying again until a person reconciles it", "to", who, "tx", tx)
+			continue
+		}
 		if e, seen := j["payout:"+id]; seen && e.Stage != "failed" {
 			if e.Stage == "sent" || (e.Stage == "broadcast" && c.mined(c.chain, e.Tx)) {
 				paidOwner[addr], run.PayTo[who], run.Txs[who] = true, usd, e.Tx
@@ -328,9 +494,14 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 			logger.Info("dry run: would pay", "to", who, "usd", usd, "chain", c.chain.Name)
 			continue
 		}
+		if units > ownUSDC {
+			logger.Error("payout waits: the pool wallet's USDC beyond buyers' balances does not cover it", "to", who, "usd", usd, "own_usd", float64(ownUSDC)/1e6)
+			continue
+		}
 		if err := appendJournal(c.data, journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Chain: c.chain.Name, Stage: "intent", At: time.Now().UTC()}); err != nil {
 			return err
 		}
+		ownUSDC -= units
 		tx, out, err := c.transfer(c.chain, addr, units, false)
 		if !out {
 			appendJournal(c.data, journalEntry{Kind: "payout", ID: id, Stage: "failed", At: time.Now().UTC()})
@@ -346,7 +517,7 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 		paidOwner[addr], run.PayTo[who], run.Txs[who] = true, usd, tx
 		logger.Info("payout sent", "to", who, "usd", usd, "tx", tx)
 	}
-	paidETH := c.payETH(st, to, j, &run)
+	paidETH := c.payETH(st, to, j, &run, unsettled, ownGwei)
 	if c.dryRun {
 		return nil
 	}
@@ -454,7 +625,7 @@ func (g *Gateway) servePayouts(w http.ResponseWriter, r *http.Request) {
 // payETH pays the ETH part of a statement, as settlePayouts pays the USDC
 // part, with its own journal entries (id ...:eth). It returns the owners
 // whose ETH reached them, or who are the pool itself.
-func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry, run *LedgerRun) map[string]bool {
+func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry, run *LedgerRun, unsettled map[string]string, own int64) map[string]bool {
 	paid := map[string]bool{}
 	for who, eth := range st.PayToETH {
 		addr := strings.ToLower(who)
@@ -471,6 +642,10 @@ func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry
 		}
 		units := int64(math.Floor(eth * 1e9))
 		id := to.Format(time.DateOnly) + ":" + addr + ":eth"
+		if tx := unsettled[addr+":eth"]; tx != "" {
+			logger.Error("an earlier ETH payout to this address is in the journal but not the ledger; not paying again until a person reconciles it", "to", who, "tx", tx)
+			continue
+		}
 		record := func(tx string) {
 			paid[addr] = true
 			if run.PayToETH == nil {
@@ -493,9 +668,14 @@ func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry
 		entry := func(stage, tx string) journalEntry {
 			return journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Currency: curETH, Chain: c.chain.Name, Stage: stage, Tx: tx, At: time.Now().UTC()}
 		}
+		if units > own {
+			logger.Error("ETH payout waits: the pool wallet's ETH beyond buyers' balances and gas does not cover it", "to", who, "eth", eth, "own_eth", float64(own)/1e9)
+			continue
+		}
 		if appendJournal(c.data, entry("intent", "")) != nil {
 			continue
 		}
+		own -= units
 		tx, out, err := c.transfer(c.chain, addr, units, true)
 		switch {
 		case !out:

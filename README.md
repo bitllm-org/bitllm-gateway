@@ -206,6 +206,11 @@ with `-chains`) to that one address, and keeps a prepaid balance per key in `bil
   48 hours after the invoice expires (by block time). At most 3 unpaid invoices per key.
 - **ETH** is never turned into dollars. An ETH invoice is about the USD amount at the Chainlink
   ETH/USD price, in whole 0.0001 ETH plus a unique tail of 10-gwei steps; paid, it is credited as ETH.
+  Before a paid request starts it holds its worst case against the balance, in one locked step: input
+  at the body's size in bytes (a token is at least a byte), output at its `max_tokens`, lowered to what
+  the balance covers. The serving node reports usage, so the gateway holds it to those bounds and
+  never charges past the hold; a provider is paid at most what the buyer was charged. `n` and
+  `best_of` are dropped. Parallel requests that the balance does not cover get 402.
   Prices stay in USD per million tokens: a request is paid from USDC first, then from ETH at the feed's
   price of that moment (read through both RPCs, which must agree within 2%; no price newer than 3 h,
   no ETH payments or invoices). The work log records the ETH part of each charge, and a pass-through
@@ -214,15 +219,16 @@ with `-chains`) to that one address, and keeps a prepaid balance per key in `bil
   every block whole for transfers to the pool address, and also checks the pool's balance after each
   block: what it rose beyond the block's own transactions (and withdrawals) arrived inside a contract
   call, from a Safe, a smart account or an exchange's batch, and is matched by amount like any payment
-  (`paid_tx` is then `internal:<block>`). The second RPC must show the same balances. Blocks too old
-  for the RPC's state (after a long outage) are listed in `/admin/unmatched` for a person.
+  (`paid_tx` is then `internal:<block>`). The second RPC works the same sum out on its own and must
+  get the same amount. Two such payments in one block add up to one amount and go to a person, as do
+  blocks too old for the RPC's state (after a long outage): both are listed in `/admin/unmatched`.
 - A transfer that matches no invoice (e.g. an exchange rounded the amount) is kept as unmatched:
   `curl -H "X-Admin-Token: $BITLLM_GW_ADMIN_TOKEN" 127.0.0.1:8896/admin/unmatched`, then
   `curl -H "X-Admin-Token: $BITLLM_GW_ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"tx":"0x...","key":"k_..."}' 127.0.0.1:8896/admin/assign`.
   The admin listener is local only and needs the token; never route it through the tunnel. Transfers under $0.50 are ignored entirely.
 - The watcher polls public RPCs every 30 s, credits after 12 (Ethereum), 40 (Arbitrum) or
   20 (Base) confirmations, and rescans an overlap below its cursor every round, so an RPC node that
-  lags once cannot lose a payment. It reads logs only; the gateway holds no private key.
+  lags once cannot lose a payment. A second RPC run by someone else must show the same transfer. It reads logs only; the gateway holds no private key.
 - Free tokens come first, counted per key, per client address (IPv6 by /48) and for all keys
   together (`-free-pool`). A request reserves its estimated input and output limit before it
   starts; a free request's `max_tokens` is lowered to what is left. Past them, a
@@ -267,14 +273,19 @@ partner serves them. List one only with the partner's agreement.
   sits in the pool wallet until used, so this bounds what anyone could lose if the pool vanished.
 - `POST /billing/refund {"address": "0x...", "chain": "ethereum"}` moves a key's unused balance (not
   held by requests in flight) into a refund to an address the buyer names: paying back to the
-  address a top-up came from would often reach an exchange hot wallet. A person pays it from the
-  pool wallet: list with `GET /admin/refunds`, then `POST /admin/refunds/paid {"id","tx"}`. This is
-  a promise, not a contract guarantee; the contract escrow (x402 batch-settlement) is the plan once
-  there are paying users.
+  address a top-up came from would often reach an exchange hot wallet. Each currency comes back as
+  itself. The hourly `settle -refunds` run pays it from the pool wallet (below); by hand it is
+  `GET /admin/refunds`, then `POST /admin/refunds/paid {"id","tx"}`. This is a promise, not a
+  contract guarantee; the contract escrow (x402 batch-settlement) is the plan once there are paying users.
 
 ### Settling with no person involved
 
-`bitllm-gateway settle` pays from the pool wallet (USDC and ETH, signed by Foundry's `cast` from the
+`bitllm-gateway settle` pays only from what the pool wallet holds beyond buyers' money (balances,
+unpaid refunds, payments waiting to be confirmed or matched), gas included; a payout that would dip
+into buyers' money waits, and so does a payout to an address with an earlier payout in the journal
+but not in the ledger (a crash between the two) until a person reconciles it. ETH the owner sends for gas
+matches no invoice, so it is unmatched (a buyer's, as far as settle knows) until declared the pool's own:
+`curl -H "X-Admin-Token: $T" -H "Content-Type: application/json" -d '{"tx":"0x..."}' 127.0.0.1:8896/admin/keep`. It pays from the pool wallet (USDC and ETH, signed by Foundry's `cast` from the
 wallet's 12 words, which are never logged):
 
 - `-refunds` (hourly timer): every refund buyers asked for, to the address they named.

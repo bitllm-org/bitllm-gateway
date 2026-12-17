@@ -237,6 +237,9 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 		if o.Price.In < 0 || o.Price.Cached < 0 || o.Price.Out <= 0 || o.Price.In > 1000 || o.Price.Out > 1000 {
 			return errors.New("price must be USD per million tokens, output above 0 and at most 1000")
 		}
+		if o.Price.Cached > o.Price.In {
+			return errors.New("the cached input price may not be above the input price")
+		}
 		if !serves(o.Model, o.Node) {
 			return fmt.Errorf("the network does not show node %s serving %s; start serving it (and --announce your address), then offer again", o.Node, o.Model)
 		}

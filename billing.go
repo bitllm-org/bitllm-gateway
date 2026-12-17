@@ -122,6 +122,9 @@ type billingState struct {
 	// invoices carry theirs in Invoice.Fee).
 	AssignedFees    int64 `json:"assigned_fees,omitempty"`
 	AssignedFeesETH int64 `json:"assigned_fees_eth_gwei,omitempty"`
+	// Kept: unmatched transfers a person declared the pool's own (the
+	// owner topping up gas), so payouts may spend them.
+	Kept []Unmatched `json:"kept,omitempty"`
 	// Pending: transfers the second RPC has not confirmed yet, retried every
 	// round (they may fall out of the rescan overlap meanwhile).
 	Pending []pendingLog `json:"pending"`
@@ -148,8 +151,8 @@ const (
 	invoiceTTL     = 2 * time.Hour
 	invoiceGrace   = 48 * time.Hour // a payment that arrives late still counts
 	maxOpenPerKey  = 3              // unpaid, until 2 h + 48 h after they were made
-	maxOpenInvoice = 5000
-	minUnits       = 500_000 // transfers under $0.50 are ignored and leave no record (dust)
+	maxOpenInvoice = 100_000        // a memory guard only: tails are unique per amount, so a crowd of free keys (3 open each) cannot fill it
+	minUnits       = 500_000        // transfers under $0.50 are ignored and leave no record (dust)
 	maxWindow      = 2000
 	maxTail        = 9999 // unique tail, at most $0.009999
 	transferSig    = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -256,8 +259,11 @@ func (b *Billing) Cost(in, cached, out int64) int64 {
 
 // CostAt is Cost at a given price (USD per million tokens).
 func (b *Billing) CostAt(p Price, in, cached, out int64) int64 {
+	in, out = max(in, 0), max(out, 0)
 	cached = min(max(cached, 0), in)
-	return int64(float64(in-cached)*p.In + float64(cached)*p.Cached + float64(out)*p.Out + 0.5) // USD/M * tokens = micro-USD
+	pc := min(p.Cached, p.In)                                                    // cached input is never dearer than input
+	v := float64(in-cached)*p.In + float64(cached)*pc + float64(out)*p.Out + 0.5 // USD/M * tokens = micro-USD
+	return int64(min(max(v, 0), 1e15))
 }
 
 // Charge takes micro-USD from a key: from its USDC first, the rest from its
@@ -311,7 +317,10 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 	if currency == "" || currency == c.Symbol {
 		currency = ""
 	} else if currency != curETH || c.EthUSDFeed == "" {
-		return nil, fmt.Errorf("%s on %s takes %s or ETH", chain, chain, c.Symbol)
+		if c.EthUSDFeed == "" {
+			return nil, fmt.Errorf("%s takes %s only", chain, c.Symbol)
+		}
+		return nil, fmt.Errorf("%s takes %s or ETH", chain, c.Symbol)
 	}
 	if usd < 1 || usd > 10000 {
 		return nil, fmt.Errorf("amount must be between 1 and 10000 USD")
@@ -323,6 +332,7 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 			return nil, fmt.Errorf("no current ETH price; pay in %s, or try again later", c.Symbol)
 		}
 		base = int64(math.Round(usd/price*1e9/ethStep)) * ethStep // whole 0.0001 ETH
+		base = max(base, minGwei)                                 // never below what the watcher counts
 	}
 	worth := func(inv *Invoice) int64 { // micro-USD
 		if inv.Currency == curETH {
@@ -347,6 +357,9 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 		if inv.Chain == chain && inv.Currency == currency {
 			taken[inv.Units] = true
 		}
+	}
+	if b.MaxBalance > 0 && !priced && b.holdsETHLocked(key) {
+		return nil, fmt.Errorf("no current ETH price to check this key's balance cap; try again later")
 	}
 	if b.MaxBalance > 0 {
 		pending := int64(0)
@@ -383,6 +396,19 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 		return inv, nil
 	}
 	return nil, fmt.Errorf("too many open invoices for this amount, pick another amount")
+}
+
+// holdsETHLocked: the key has ETH, or an unpaid ETH invoice.
+func (b *Billing) holdsETHLocked(key string) bool {
+	if b.st.ETH[key] > 0 {
+		return true
+	}
+	for _, inv := range b.st.Invoices {
+		if inv.Key == key && inv.PaidTx == "" && inv.Currency == curETH {
+			return true
+		}
+	}
+	return false
 }
 
 // pruneLocked drops unpaid invoices past their grace, which also frees their
@@ -589,16 +615,7 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	logs = kept
 	// Pending transfers from earlier rounds come back for another try.
 	b.mu.Lock()
-	var retry []pendingLog
-	rest := b.st.Pending[:0]
-	for _, p := range b.st.Pending {
-		if p.Chain == c.Name {
-			retry = append(retry, p)
-		} else {
-			rest = append(rest, p)
-		}
-	}
-	b.st.Pending = rest
+	retry := b.pendingOf(c.Name) // copied, not taken: a save meanwhile must keep them
 	b.mu.Unlock()
 	since := map[string]time.Time{}
 	for _, p := range retry {
@@ -634,6 +651,7 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	} else {
 		b.window[c.Name] = min(win*2, maxWindow)
 	}
+	b.dropPendingLocked(c.Name, retry)
 	changed := !started || len(retry) > 0
 	now := b.now()
 	seenNow := map[string]bool{}
@@ -699,6 +717,35 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 		b.saveLocked()
 	}
 	return err
+}
+
+// pendingOf copies the pending transfers of a chain (b.mu held). They stay
+// in the state until the round that retried them is done with them, so a
+// save in between (the flusher) cannot drop them.
+func (b *Billing) pendingOf(chain string) []pendingLog {
+	var out []pendingLog
+	for _, p := range b.st.Pending {
+		if p.Chain == chain {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// dropPendingLocked removes what a round retried; the round adds back what
+// is still unconfirmed.
+func (b *Billing) dropPendingLocked(chain string, retried []pendingLog) {
+	gone := map[string]bool{}
+	for _, p := range retried {
+		gone[p.Log.TxHash+":"+p.Log.LogIndex] = true
+	}
+	kept := b.st.Pending[:0]
+	for _, p := range b.st.Pending {
+		if p.Chain != chain || !gone[p.Log.TxHash+":"+p.Log.LogIndex] {
+			kept = append(kept, p)
+		}
+	}
+	b.st.Pending = kept
 }
 
 // blockTime is when a block was made, so a payment is matched by when it was
@@ -930,6 +977,23 @@ func (b *Billing) Assign(tx, key string) (int64, error) {
 	return 0, fmt.Errorf("no unmatched transfer %s", tx)
 }
 
+// Keep declares an unmatched transfer the pool's own money: the owner sending
+// ETH for gas, say. Until then settle counts it as a buyer's and never spends it.
+func (b *Billing) Keep(tx string) (Unmatched, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, u := range b.st.Unmatched {
+		if strings.EqualFold(u.Tx, tx) {
+			b.st.Kept = append(b.st.Kept, u)
+			b.st.Unmatched = append(b.st.Unmatched[:i], b.st.Unmatched[i+1:]...)
+			b.saveLocked()
+			logger.Info("unmatched payment kept as the pool's own", "currency", u.Currency, "units", u.Units, "tx", tx)
+			return u, nil
+		}
+	}
+	return Unmatched{}, fmt.Errorf("no unmatched transfer %s", tx)
+}
+
 // AdminHandler serves the admin API. Every call needs the token as
 // X-Admin-Token (a browser page cannot set it without a preflight, which
 // this listener does not answer), and assign needs JSON and a real key.
@@ -990,6 +1054,23 @@ func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.H
 			return
 		}
 		fmt.Fprintf(w, "credited %d units (micro-USDC, or gwei for ETH) to %s\n", units, req.Key)
+	})
+	mux.HandleFunc("POST /admin/keep", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "Content-Type: application/json", 415)
+			return
+		}
+		var req struct{ Tx string }
+		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || req.Tx == "" {
+			http.Error(w, `send {"tx": "0x..."}`, 400)
+			return
+		}
+		u, err := b.Keep(req.Tx)
+		if err != nil {
+			http.Error(w, err.Error(), 404)
+			return
+		}
+		fmt.Fprintf(w, "kept %d units (micro-USDC, or gwei for ETH) as the pool's own\n", u.Units)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Admin-Token")), []byte(token)) != 1 {

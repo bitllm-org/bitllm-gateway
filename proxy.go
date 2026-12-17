@@ -236,16 +236,24 @@ func (g *Gateway) authenticate(r *http.Request) (*Key, bool) {
 
 // chargePaid bills the part of a request that went past the free daily cap.
 // It returns what of it was paid in ETH (gwei, and micro-USD at the time).
-func (g *Gateway) chargePaid(key string, p Price, freeLeft, in, cached, out int64) (ethGwei, ethMicros int64) {
+// chargePaid charges what a request used beyond its free tokens, at most
+// limit (micro-USD) when limit > 0: a paid request never costs more than it
+// held, whatever token counts the serving node reports.
+func (g *Gateway) chargePaid(key string, p Price, freeLeft, in, cached, out, limit int64) (charged, ethGwei, ethMicros int64) {
 	if g.billing == nil || in+out == 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	over := max(0, in+out-freeLeft)
 	if over == 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	frac := float64(over) / float64(in+out)
-	return g.billing.Charge(key, int64(float64(g.billing.CostAt(p, in, cached, out))*frac+0.5))
+	charged = int64(float64(g.billing.CostAt(p, in, cached, out))*frac + 0.5)
+	if limit > 0 {
+		charged = min(charged, limit)
+	}
+	ethGwei, ethMicros = g.billing.Charge(key, charged)
+	return charged, ethGwei, ethMicros
 }
 
 // sp is the spec in force (nil: every model the node offers).
@@ -529,10 +537,19 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if !paid {
 		body = setMaxTokens(body, meta.MaxCompl > 0, allowedOut)
 	}
+	// One answer per request: n or best_of would multiply the output past
+	// what the request held and what its limits allow.
+	body = dropFields(body, "n", "best_of")
 	// A paid request holds its worst case against the balance before it
 	// starts (input plus output limit, at the dearest candidate's price),
 	// and its output limit is lowered to what the balance covers, so a key
 	// cannot overdraw and leave the pool paying a partner for it.
+	// Input tokens can be no more than the body's bytes, plus room for
+	// images sent by URL, which cost tokens without bytes. A paid request
+	// holds input at this bound, not at the estimate, so what it is charged
+	// can never pass what it held.
+	// The chat template adds a few tokens per message.
+	inBound := int64(len(body)) + 4096*int64(bytes.Count(body, []byte(`"image`))) + 16*int64(bytes.Count(body, []byte(`"role"`))) + 64
 	var held int64
 	if paid && g.billing != nil {
 		var worst Price
@@ -541,12 +558,13 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			worst.In, worst.Out = max(worst.In, p.In), max(worst.Out, p.Out)
 		}
 		avail := g.billing.Available(k.ID)
-		inCost := int64(float64(max(0, est-reserved)) * worst.In)
+		inCost := int64(float64(max(0, inBound-reserved))*worst.In) + 1
 		outAfford := g.cfg.MinFreeOutput * 1000 // unlimited when output is free
 		if worst.Out > 0 {
 			outAfford = int64(float64(avail-inCost) / worst.Out)
 		}
 		if outAfford < g.cfg.MinFreeOutput {
+			g.unreserve(k.ID, ip, reserved)
 			apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
 				"the balance ($%.4f) does not cover this request (about %d input tokens) at this model's price; prepay: POST /billing/invoice", float64(avail)/1e6, est))
 			return
@@ -555,7 +573,15 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			outCap = outAfford
 			body = setMaxTokens(body, meta.MaxCompl > 0, outCap)
 		}
-		held = g.billing.Hold(k.ID, inCost+int64(float64(outCap)*worst.Out)+1)
+		want := max(1, inCost+int64(float64(outCap)*worst.Out)) // at most avail: outCap was cut to fit
+		// Check and hold in one step: parallel requests cannot all pass the
+		// check above and overdraw together.
+		if held = g.billing.Hold(k.ID, want); held < want {
+			g.billing.Release(k.ID, held)
+			g.unreserve(k.ID, ip, reserved)
+			apiError(w, r, http.StatusPaymentRequired, "quota", "the balance not held by this key's other requests in flight does not cover this one; wait for them or prepay: POST /billing/invoice")
+			return
+		}
 	}
 
 	r.Body = io.NopCloser(bytes.NewReader(body))
@@ -579,6 +605,13 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		m.Close() // idempotent; makes sure the tail is parsed
 		in, out, estimated := m.tokens()
+		if paid { // the serving node reports usage: hold it to what it could be
+			if outCap > 0 {
+				out = min(out, outCap) // it was not allowed to write more
+			}
+			in = min(in, inBound) // a token is at least a byte, images aside
+			m.cached = min(m.cached, in)
+		}
 		total := in + out
 		free := min(total, reserved)
 		if sp != nil && !sp.Models[served].Free {
@@ -588,11 +621,14 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		g.ipUsage.Add(ip, free, 0)
 		g.free.add(time.Now(), free)
 		price := g.sellPriceIn(sp, served)
-		ethGwei, ethMicros := g.chargePaid(k.ID, price, free, in, m.cached, out)
+		charged, ethGwei, ethMicros := g.chargePaid(k.ID, price, free, in, m.cached, out, 0)
 		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
 		if total > 0 {
 			wk := Work{TS: start.UTC(), Key: k.ID, Model: served, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
 				Estimated: estimated, Stream: meta.Stream, Canceled: rec.Canceled, ETHGwei: ethGwei, ETHMicros: ethMicros}
+			if paid && g.billing != nil {
+				wk.Charged = &charged
+			}
 			if sp != nil && sp.Models[served].PassThrough {
 				wk.Price = &price
 			}
@@ -695,6 +731,31 @@ func setMaxTokens(body []byte, completion bool, n int64) []byte {
 		name = "max_completion_tokens"
 	}
 	m[name], _ = json.Marshal(n)
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// dropFields removes top-level fields (any case) from a JSON body.
+func dropFields(body []byte, names ...string) []byte {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil {
+		return body
+	}
+	changed := false
+	for k := range m {
+		for _, n := range names {
+			if strings.EqualFold(k, n) {
+				delete(m, k)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return body
+	}
 	out, err := json.Marshal(m)
 	if err != nil {
 		return body
