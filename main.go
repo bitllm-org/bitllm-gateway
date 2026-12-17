@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -97,6 +98,11 @@ func serve(args []string) error {
 	netURL := fs.String("network-json", env("BITLLM_GW_NETWORK_JSON", "https://data.bitllm.org/network.json"), "public probe results; empty = no model filter")
 	ttl := fs.Duration("network-ttl", 2*time.Minute, "how long to cache network.json")
 	data := fs.String("data", defaultDataDir(), "directory for keys.json and usage.json")
+	payTo := fs.String("pay-to", env("BITLLM_GW_PAY_TO", ""), "EVM address that receives USDC prepayments; empty = free only (env BITLLM_GW_PAY_TO)")
+	chainsF := fs.String("chains", env("BITLLM_GW_CHAINS", "ethereum,arbitrum,base"), "chains to accept USDC on")
+	priceIn := fs.Float64("price-in", 0.10, "paid usage: USD per million input tokens")
+	priceOut := fs.Float64("price-out", 0.40, "paid usage: USD per million output tokens")
+	paidConc := fs.Int("paid-concurrent", 8, "concurrent requests for a key with a positive balance")
 	fs.Parse(args)
 
 	u, err := url.Parse(*upstream)
@@ -114,7 +120,7 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	g := NewGateway(Config{Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily},
+	g := NewGateway(Config{Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily, PaidConcurrent: *paidConc},
 		keys, usage, NewProbes(*netURL, *ttl))
 	work, err := OpenWorkLog(filepath.Join(*data, "work.jsonl"))
 	if err != nil {
@@ -132,6 +138,23 @@ func serve(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *payTo != "" {
+		var cs []ChainCfg
+		for _, name := range strings.Split(*chainsF, ",") {
+			for _, c := range defaultChains {
+				if c.Name == strings.TrimSpace(name) {
+					cs = append(cs, c)
+				}
+			}
+		}
+		b, err := OpenBilling(filepath.Join(*data, "billing.json"), *payTo, cs, *priceIn, *priceOut)
+		if err != nil {
+			return err
+		}
+		g.billing = b
+		go b.Watch(ctx, 30*time.Second)
+		logger.Info("taking USDC prepayments", "pay_to", *payTo, "chains", *chainsF, "price_in", *priceIn, "price_out", *priceOut)
+	}
 	go func() {
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()

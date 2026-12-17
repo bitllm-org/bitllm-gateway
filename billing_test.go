@@ -1,0 +1,133 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const testPayTo = "0x1111111111111111111111111111111111111111"
+
+// fakeChain answers eth_blockNumber and eth_getLogs; logs holds transfers
+// (units) to the pool address that the next scan returns once.
+type fakeChain struct {
+	head  uint64
+	units []int64
+}
+
+func (f *fakeChain) serve(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Method string `json:"method"`
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+	var res any
+	switch req.Method {
+	case "eth_blockNumber":
+		res = fmt.Sprintf("0x%x", f.head)
+	case "eth_getLogs":
+		logs := []map[string]any{}
+		for i, u := range f.units {
+			logs = append(logs, map[string]any{
+				"transactionHash": fmt.Sprintf("0xtx%d", i), "logIndex": "0x0",
+				"topics": []string{transferSig, "0x000000000000000000000000" + strings.Repeat("ab", 20), "0x000000000000000000000000" + testPayTo[2:]},
+				"data":   fmt.Sprintf("0x%064x", u),
+			})
+		}
+		res = logs
+	}
+	json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
+}
+
+func newTestBilling(t *testing.T, dir string) (*Billing, *fakeChain) {
+	fc := &fakeChain{head: 1000}
+	srv := httptest.NewServer(http.HandlerFunc(fc.serve))
+	t.Cleanup(srv.Close)
+	b, err := OpenBilling(filepath.Join(dir, "billing.json"), testPayTo,
+		[]ChainCfg{{Name: "base", RPC: srv.URL, Token: "0xtoken", Symbol: "USDC", Confirmations: 5}}, 1, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, fc
+}
+
+func TestInvoicePaid(t *testing.T) {
+	dir := t.TempDir()
+	b, fc := newTestBilling(t, dir)
+	inv, err := b.NewInvoice("k1", "base", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Units <= 10_000_000 || inv.Units > 10_009_999 {
+		t.Fatalf("units %d", inv.Units)
+	}
+	other, _ := b.NewInvoice("k2", "base", 10)
+	if other.Units == inv.Units {
+		t.Fatal("two open invoices share an amount")
+	}
+	fc.units = []int64{inv.Units, 5_000_000} // ours + one with no invoice
+	if err := b.scan(context.Background(), b.chains["base"]); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Balance("k1"); got != inv.Units {
+		t.Fatalf("balance %d, want %d", got, inv.Units)
+	}
+	if b.Balance("k2") != 0 || len(b.st.Unmatched) != 1 {
+		t.Fatalf("k2 %d, unmatched %d", b.Balance("k2"), len(b.st.Unmatched))
+	}
+	// the same logs again are not counted twice; state survives a reopen
+	fc.head = 1100
+	b.scan(context.Background(), b.chains["base"])
+	b2, err := OpenBilling(filepath.Join(dir, "billing.json"), testPayTo, nil, 1, 4)
+	if err != nil || b2.Balance("k1") != inv.Units {
+		t.Fatalf("after rescan and reopen: %d %v", b2.Balance("k1"), err)
+	}
+}
+
+func TestPaidPastFreeCap(t *testing.T) {
+	f := newFixture(t, Config{DailyTokens: 20, PaidConcurrent: 5}, nil)
+	b, _ := newTestBilling(t, f.dir)
+	f.gw.billing = b
+	auth := hdr{"Authorization": "Bearer " + f.key}
+	// 15 tokens: within the free 20
+	if resp, _ := f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth); resp.StatusCode != 200 {
+		t.Fatalf("first %d", resp.StatusCode)
+	}
+	// 30 tokens total: 10 past the cap, but no balance yet, so it is still
+	// served (the cap is checked before the request) ...
+	f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
+	// ... and now the key is refused, with a pointer to /billing
+	resp, body := f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
+	if resp.StatusCode != 429 || !strings.Contains(body, "/billing/invoice") {
+		t.Fatalf("want 429 with billing hint, got %d %s", resp.StatusCode, body)
+	}
+	b.mu.Lock()
+	b.st.Balances[f.keyID] = 1_000_000 // $1
+	b.mu.Unlock()
+	if resp, _ := f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth); resp.StatusCode != 200 {
+		t.Fatalf("paid request %d", resp.StatusCode)
+	}
+	// 10 in + 5 out, all past the cap: 10*1 + 5*4 = 30 micro-USD
+	if got := b.Balance(f.keyID); got != 1_000_000-30 {
+		t.Fatalf("balance %d, want %d", got, 1_000_000-30)
+	}
+	// /billing shows it
+	resp, body = f.do("GET", "/billing", "", auth)
+	if resp.StatusCode != 200 || !strings.Contains(body, `"balance_usd":0.99997`) {
+		t.Fatalf("billing %d %s", resp.StatusCode, body)
+	}
+	resp, body = f.do("POST", "/billing/invoice", `{"usd":5,"chain":"base"}`, auth)
+	if resp.StatusCode != 200 || !strings.Contains(body, testPayTo) || !strings.Contains(body, `"amount":"5.00`) {
+		t.Fatalf("invoice %d %s", resp.StatusCode, body)
+	}
+	resp, _ = f.do("GET", "/billing", "", nil)
+	if resp.StatusCode != 401 {
+		t.Fatalf("billing without key: %d", resp.StatusCode)
+	}
+	_ = io.Discard
+}

@@ -32,9 +32,9 @@ func TestStatement(t *testing.T) {
 	work := []Work{
 		fast, slow,
 		{TS: recent, Model: "m", Provider: "A", In: 1_000_000, Stream: true, TTFTms: 500, TokS: 40}, // holdback
-		{TS: old, Model: "m", Provider: "B", Out: 1_000_000},                                       // B unchecked
-		{TS: old, Model: "m", Provider: "C", Out: 1_000_000},                                       // C failed
-		{TS: old, Model: "other", Provider: "A", Out: 1_000_000},                                   // not standard
+		{TS: old, Model: "m", Provider: "B", Out: 1_000_000},                                        // B unchecked
+		{TS: old, Model: "m", Provider: "C", Out: 1_000_000},                                        // C failed
+		{TS: old, Model: "other", Provider: "A", Out: 1_000_000},                                    // not standard
 		{TS: old, Model: "m", Provider: "A", Out: 10, Estimated: true},
 	}
 	audits := map[string]string{"A\x00m": "pass", "C\x00x": "fail"}

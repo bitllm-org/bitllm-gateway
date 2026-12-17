@@ -181,3 +181,21 @@ tokens per second). Rules:
   the one checked request.
 - Payout address = the node's claimed owner (`GET /credits`); unclaimed nodes are listed by node id.
 - No money moves: the statement is what a person pays out by hand.
+
+## Crypto prepayment (no company, no card)
+
+With `-pay-to 0x...` the gateway takes USDC on Ethereum, Arbitrum and Base (`-chains`) to that one
+address and keeps a prepaid USD balance per key in `billing.json`:
+
+    curl -H "Authorization: Bearer $KEY" -d '{"usd":10,"chain":"base"}' https://GATEWAY/billing/invoice
+    # -> {"pay_to":"0x...","amount":"10.003417","chain":"base","token":"USDC",...}
+    curl -H "Authorization: Bearer $KEY" https://GATEWAY/billing      # balance, invoices, prices
+
+- The amount has a unique tail (below one cent), so any wallet or exchange withdrawal works and
+  nothing needs signing. Send exactly that amount in one transfer; a late payment still counts for
+  7 days. A transfer that matches no invoice is kept under `unmatched` for a person to sort out.
+- The watcher polls public RPCs every 30 s and credits after 12 (Ethereum), 40 (Arbitrum) or
+  20 (Base) confirmations. It reads logs only; the gateway holds no private key.
+- Free tokens come first. Past the daily free cap, a key with a positive balance keeps going, gets
+  `-paid-concurrent` slots, and pays `-price-in` / `-price-out` USD per million tokens for the part
+  past the cap. A balance can go below zero by the one request that crossed it.

@@ -22,16 +22,19 @@ type Config struct {
 	MaxConcurrent int
 	DailyTokens   int64
 	MaxBody       int64
+	// PaidConcurrent: concurrent requests for a key with a positive balance.
+	PaidConcurrent int
 }
 
 type Gateway struct {
-	cfg    Config
-	auth   Authenticator
-	usage  *Usage
-	work   *WorkLog // nil: no work log
-	probes *Probes
-	proxy  *httputil.ReverseProxy
-	client *http.Client
+	cfg     Config
+	auth    Authenticator
+	usage   *Usage
+	work    *WorkLog // nil: no work log
+	billing *Billing // nil: free only
+	probes  *Probes
+	proxy   *httputil.ReverseProxy
+	client  *http.Client
 
 	mu       sync.Mutex
 	inflight map[string]int
@@ -84,6 +87,8 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", g.health)
+	mux.HandleFunc("/billing", g.serveBilling)
+	mux.HandleFunc("/billing/", g.serveBilling)
 	mux.HandleFunc("/", g.serveAPI)
 	return mux
 }
@@ -148,6 +153,19 @@ func (g *Gateway) authenticate(r *http.Request) (*Key, bool) {
 		}
 	}
 	return nil, false
+}
+
+// chargePaid bills the part of a request that went past the free daily cap.
+func (g *Gateway) chargePaid(key string, daily, usedBefore, in, out int64) {
+	if g.billing == nil || in+out == 0 {
+		return
+	}
+	over := min(in+out, max(0, usedBefore+in+out-daily))
+	if over == 0 {
+		return
+	}
+	frac := float64(over) / float64(in+out)
+	g.billing.Charge(key, int64(float64(g.billing.Cost(in, out))*frac+0.5))
 }
 
 func (g *Gateway) limits(k *Key) (int, int64) {
@@ -236,10 +254,20 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	maxConc, daily := g.limits(k)
-	if used := g.usage.Today(k.ID).Total(); used >= daily {
+	// Free tokens first; past the daily cap a key with a positive balance
+	// goes on and pays per token.
+	paid := g.billing.Balance(k.ID) > 0
+	if paid && g.cfg.PaidConcurrent > maxConc {
+		maxConc = g.cfg.PaidConcurrent
+	}
+	usedBefore := g.usage.Today(k.ID).Total()
+	if usedBefore >= daily && !paid {
 		w.Header().Set("Retry-After", strconv.Itoa(secondsToUTCMidnight()))
-		apiError(w, r, http.StatusTooManyRequests, "quota",
-			fmt.Sprintf("daily token cap reached (%d of %d tokens); it resets at 00:00 UTC. Run your own node for more: https://bitllm.org", used, daily))
+		msg := fmt.Sprintf("daily free token cap reached (%d of %d tokens); it resets at 00:00 UTC. Run your own node for more: https://bitllm.org", usedBefore, daily)
+		if g.billing != nil {
+			msg += `. Or prepay in USDC: POST /billing/invoice {"usd": 10, "chain": "base"} with this key`
+		}
+		apiError(w, r, http.StatusTooManyRequests, "quota", msg)
 		return
 	}
 	if !g.acquire(k.ID, maxConc) {
@@ -301,6 +329,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		m.Close() // idempotent; makes sure the tail is parsed
 		in, out, est := m.tokens()
 		g.usage.Add(k.ID, in, out)
+		g.chargePaid(k.ID, daily, usedBefore, in, out)
 		rec.In, rec.Out, rec.Estimated = in, out, est
 		rec.Provider = provider
 		if in+out > 0 {

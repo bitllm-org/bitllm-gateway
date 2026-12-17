@@ -1,0 +1,369 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Billing takes stablecoin payments to one address and turns them into a
+// prepaid USD balance per key. No company, no card, no custody beyond the
+// pool's own wallet: the buyer asks for an invoice, gets an exact amount with
+// a unique tail (e.g. 10.003417 USDC), sends it from any wallet or exchange,
+// and the watcher credits the key when a Transfer of exactly that amount to
+// the pool address is final enough. Balances are in micro-USD; USDC has 6
+// decimals, so one token unit is one micro-USD.
+type Billing struct {
+	path    string
+	address string // lowercase 0x hex
+	chains  map[string]ChainCfg
+	// PriceIn / PriceOut: what paid usage costs, USD per million tokens.
+	PriceIn, PriceOut float64
+	client            *http.Client
+	now               func() time.Time
+
+	mu sync.Mutex
+	st billingState
+}
+
+type ChainCfg struct {
+	Name          string
+	RPC           string
+	Token         string // ERC-20 contract, lowercase
+	Symbol        string
+	Confirmations uint64
+}
+
+// Defaults: USDC on Ethereum, Arbitrum and Base. The buyer picks; Ethereum
+// costs more gas but depends on no single sequencer.
+var defaultChains = []ChainCfg{
+	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12},
+	{Name: "arbitrum", RPC: "https://arb1.arbitrum.io/rpc", Token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", Symbol: "USDC", Confirmations: 40},
+	{Name: "base", RPC: "https://base-rpc.publicnode.com", Token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", Symbol: "USDC", Confirmations: 20},
+}
+
+type Invoice struct {
+	ID      string    `json:"id"`
+	Key     string    `json:"key"`
+	Chain   string    `json:"chain"`
+	Units   int64     `json:"units"` // token units = micro-USD
+	Created time.Time `json:"created"`
+	Expires time.Time `json:"expires"`
+	PaidTx  string    `json:"paid_tx,omitempty"`
+	PaidAt  time.Time `json:"paid_at,omitzero"`
+}
+
+type Unmatched struct {
+	Chain string    `json:"chain"`
+	Tx    string    `json:"tx"`
+	From  string    `json:"from"`
+	Units int64     `json:"units"`
+	At    time.Time `json:"at"`
+}
+
+type billingState struct {
+	Invoices  []*Invoice        `json:"invoices"`
+	Balances  map[string]int64  `json:"balances"` // key id -> micro-USD
+	Cursor    map[string]uint64 `json:"cursor"`   // chain -> last block scanned
+	Seen      map[string]bool   `json:"seen"`     // chain:tx:logIndex
+	Unmatched []Unmatched       `json:"unmatched"`
+}
+
+const (
+	invoiceTTL   = 2 * time.Hour
+	invoiceGrace = 7 * 24 * time.Hour // a payment that arrives late still counts
+	maxTail      = 9999               // unique tail, at most $0.009999
+	transferSig  = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+)
+
+func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceOut float64) (*Billing, error) {
+	address = strings.ToLower(strings.TrimSpace(address))
+	if len(address) != 42 || !strings.HasPrefix(address, "0x") {
+		return nil, fmt.Errorf("bad pay-to address %q", address)
+	}
+	b := &Billing{path: path, address: address, chains: map[string]ChainCfg{}, PriceIn: priceIn, PriceOut: priceOut,
+		client: &http.Client{Timeout: 20 * time.Second}, now: time.Now}
+	for _, c := range chains {
+		c.Token = strings.ToLower(c.Token)
+		b.chains[c.Name] = c
+	}
+	b.st = billingState{Balances: map[string]int64{}, Cursor: map[string]uint64{}, Seen: map[string]bool{}}
+	if raw, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(raw, &b.st); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if b.st.Balances == nil {
+			b.st.Balances = map[string]int64{}
+		}
+		if b.st.Cursor == nil {
+			b.st.Cursor = map[string]uint64{}
+		}
+		if b.st.Seen == nil {
+			b.st.Seen = map[string]bool{}
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (b *Billing) saveLocked() {
+	if err := writeJSONAtomic(b.path, &b.st); err != nil {
+		logger.Error("billing save failed", "err", err)
+	}
+}
+
+func (b *Billing) Balance(key string) int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.st.Balances[key]
+}
+
+// Cost is what a request costs in micro-USD.
+func (b *Billing) Cost(in, out int64) int64 {
+	return int64((float64(in)*b.PriceIn + float64(out)*b.PriceOut) + 0.5) // USD/M * tokens = micro-USD
+}
+
+// Charge takes micro-USD from a key. A balance may go below zero by at most
+// the request that crossed it: the next request is then refused.
+func (b *Billing) Charge(key string, micros int64) {
+	if b == nil || micros <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.st.Balances[key] -= micros
+	b.saveLocked()
+}
+
+// NewInvoice reserves a unique amount on a chain for a key.
+func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
+	if _, ok := b.chains[chain]; !ok {
+		return nil, fmt.Errorf("unknown chain %q", chain)
+	}
+	if usd < 1 || usd > 10000 {
+		return nil, fmt.Errorf("amount must be between 1 and 10000 USD")
+	}
+	base := int64(usd * 1e6)
+	base -= base % 10000 // whole cents; the tail is below a cent
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	taken := map[int64]bool{}
+	for _, inv := range b.st.Invoices {
+		if inv.Chain == chain && inv.PaidTx == "" && now.Before(inv.Expires.Add(invoiceGrace)) {
+			taken[inv.Units] = true
+		}
+	}
+	for range 100 {
+		n, err := rand.Int(rand.Reader, big.NewInt(maxTail))
+		if err != nil {
+			return nil, err
+		}
+		units := base + n.Int64() + 1
+		if taken[units] {
+			continue
+		}
+		inv := &Invoice{ID: randomHex(8), Key: key, Chain: chain, Units: units, Created: now, Expires: now.Add(invoiceTTL)}
+		b.st.Invoices = append(b.st.Invoices, inv)
+		b.saveLocked()
+		return inv, nil
+	}
+	return nil, fmt.Errorf("too many open invoices for this amount, pick another amount")
+}
+
+// credit matches one incoming transfer to an open invoice. Called with b.mu held.
+func (b *Billing) creditLocked(chain, tx, from string, units int64, at time.Time) {
+	for _, inv := range b.st.Invoices {
+		if inv.Chain == chain && inv.PaidTx == "" && inv.Units == units && at.Before(inv.Expires.Add(invoiceGrace)) {
+			inv.PaidTx, inv.PaidAt = tx, at
+			b.st.Balances[inv.Key] += units
+			logger.Info("payment credited", "key", inv.Key, "chain", chain, "usd", float64(units)/1e6, "tx", tx)
+			return
+		}
+	}
+	b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: chain, Tx: tx, From: from, Units: units, At: at})
+	logger.Warn("payment without invoice", "chain", chain, "usd", float64(units)/1e6, "tx", tx, "from", from)
+}
+
+// --- chain watcher ---
+
+func (b *Billing) rpc(ctx context.Context, url, method string, params any, out any) error {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	req, _ := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return err
+	}
+	var r struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return fmt.Errorf("%s: %w", method, err)
+	}
+	if r.Error != nil {
+		return fmt.Errorf("%s: %s", method, r.Error.Message)
+	}
+	return json.Unmarshal(r.Result, out)
+}
+
+func hexU(s string) (uint64, error) { return strconv.ParseUint(strings.TrimPrefix(s, "0x"), 16, 64) }
+
+type logEntry struct {
+	TxHash   string   `json:"transactionHash"`
+	LogIndex string   `json:"logIndex"`
+	Topics   []string `json:"topics"`
+	Data     string   `json:"data"`
+}
+
+// scan reads one window of Transfer logs to the pool address on a chain.
+func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
+	var headHex string
+	if err := b.rpc(ctx, c.RPC, "eth_blockNumber", []any{}, &headHex); err != nil {
+		return err
+	}
+	head, err := hexU(headHex)
+	if err != nil || head < c.Confirmations {
+		return fmt.Errorf("bad block number %q", headHex)
+	}
+	safe := head - c.Confirmations
+	b.mu.Lock()
+	from, started := b.st.Cursor[c.Name]
+	b.mu.Unlock()
+	if !started {
+		// First run: start shortly before now; earlier payments had no invoice.
+		from = safe - min(safe, 200)
+	}
+	if from >= safe {
+		return nil
+	}
+	to := min(safe, from+2000)
+	topicTo := "0x000000000000000000000000" + strings.TrimPrefix(b.address, "0x")
+	var logs []logEntry
+	err = b.rpc(ctx, c.RPC, "eth_getLogs", []any{map[string]any{
+		"fromBlock": fmt.Sprintf("0x%x", from+1), "toBlock": fmt.Sprintf("0x%x", to),
+		"address": c.Token, "topics": []any{transferSig, nil, topicTo},
+	}}, &logs)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	for _, l := range logs {
+		id := c.Name + ":" + l.TxHash + ":" + l.LogIndex
+		if b.st.Seen[id] || len(l.Topics) < 3 {
+			continue
+		}
+		b.st.Seen[id] = true
+		v, ok := new(big.Int).SetString(strings.TrimPrefix(l.Data, "0x"), 16)
+		if !ok || !v.IsInt64() {
+			continue
+		}
+		fromAddr := "0x" + l.Topics[1][len(l.Topics[1])-40:]
+		b.creditLocked(c.Name, l.TxHash, fromAddr, v.Int64(), now)
+	}
+	b.st.Cursor[c.Name] = to
+	b.saveLocked()
+	return nil
+}
+
+// Watch scans every chain until ctx ends.
+func (b *Billing) Watch(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		for _, c := range b.chains {
+			if err := b.scan(ctx, c); err != nil && ctx.Err() == nil {
+				logger.Warn("chain scan failed", "chain", c.Name, "err", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// --- HTTP: /billing for the key holder ---
+
+func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
+	k, ok := g.authenticate(r)
+	if !ok {
+		apiError(w, r, http.StatusUnauthorized, "auth", "missing or invalid API key")
+		return
+	}
+	if g.billing == nil {
+		apiError(w, r, http.StatusNotFound, "not_found", "this gateway takes no payments")
+		return
+	}
+	b := g.billing
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case r.Method == "POST" && r.URL.Path == "/billing/invoice":
+		var req struct {
+			USD   float64 `json:"usd"`
+			Chain string  `json:"chain"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil {
+			apiError(w, r, http.StatusBadRequest, "invalid", `send {"usd": 10, "chain": "base"}`)
+			return
+		}
+		inv, err := b.NewInvoice(k.ID, req.Chain, req.USD)
+		if err != nil {
+			apiError(w, r, http.StatusBadRequest, "invalid", err.Error())
+			return
+		}
+		c := b.chains[inv.Chain]
+		json.NewEncoder(w).Encode(map[string]any{
+			"invoice": inv.ID, "chain": c.Name, "token": c.Symbol, "token_contract": c.Token,
+			"pay_to": b.address, "amount": fmt.Sprintf("%d.%06d", inv.Units/1e6, inv.Units%1e6),
+			"expires_at": inv.Expires,
+			"note": "Send exactly this amount, in one transfer, on this chain. The last digits identify your payment. " +
+				"It is credited after the chain confirms it, usually within a few minutes.",
+		})
+	case r.Method == "GET" && r.URL.Path == "/billing":
+		b.mu.Lock()
+		bal := b.st.Balances[k.ID]
+		open := []map[string]any{}
+		now := b.now()
+		for _, inv := range b.st.Invoices {
+			if inv.Key == k.ID && (inv.PaidTx != "" || now.Before(inv.Expires.Add(invoiceGrace))) {
+				open = append(open, map[string]any{"invoice": inv.ID, "chain": inv.Chain,
+					"amount": fmt.Sprintf("%d.%06d", inv.Units/1e6, inv.Units%1e6), "paid_tx": inv.PaidTx, "expires_at": inv.Expires})
+			}
+		}
+		b.mu.Unlock()
+		chains := []string{}
+		for n := range b.chains {
+			chains = append(chains, n)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"balance_usd": float64(bal) / 1e6, "invoices": open,
+			"price_usd_per_m": map[string]float64{"in": b.PriceIn, "out": b.PriceOut}, "chains": chains})
+	default:
+		apiError(w, r, http.StatusNotFound, "not_found", "GET /billing or POST /billing/invoice")
+	}
+}
