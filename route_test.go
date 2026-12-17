@@ -80,7 +80,7 @@ func TestRouteFreeTokensOnlyOnOwnHardware(t *testing.T) {
 func TestTopupFee(t *testing.T) {
 	b, fc := newTestBilling(t, t.TempDir())
 	b.TopupFee = 0.05
-	inv, _ := b.NewInvoice("k1", "base", 10)
+	inv, _ := b.NewInvoice("k1", "base", 10, "")
 	fc.units = []int64{inv.Units}
 	b.scan(t.Context(), b.chains["base"])
 	want := inv.Units - int64(float64(inv.Units)*0.05+0.5)

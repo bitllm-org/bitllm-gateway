@@ -24,7 +24,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "BitLLM pool gateway\n===================\n\n")
 	fmt.Fprintf(&b, "Open-weight models served by independent hardware on the BitLLM network (https://bitllm.org).\n")
-	fmt.Fprintf(&b, "OpenAI- and Anthropic-compatible. No account, no email: get a key, pay in USDC if you need more.\n\n")
+	fmt.Fprintf(&b, "OpenAI- and Anthropic-compatible. No account, no email: get a key, pay in USDC or ETH if you need more.\n\n")
 	if len(models) > 0 {
 		fmt.Fprintf(&b, "Models (USD per million tokens past the free allowance: input / cached input / output):\n")
 		for _, name := range models {
@@ -79,15 +79,24 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			chains = append(chains, n)
 		}
 		sort.Strings(chains)
-		fmt.Fprintf(&b, "3. Prepay for more (USDC on %s; the pool keeps %g%% of each top-up as its fee,\n   token prices are the providers' own):\n\n", strings.Join(chains, ", "), bl.TopupFee*100)
-		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"ethereum\"}' %s/billing/invoice\n\n", base)
-		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one transfer, from any wallet or exchange. It is credited\n")
+		cur := "USDC"
+		if _, ok := bl.ethChain(); ok {
+			cur = "USDC or ETH"
+		}
+		fmt.Fprintf(&b, "3. Prepay for more (%s on %s; the pool keeps %g%% of each top-up as its fee,\n   token prices are the providers' own):\n\n", cur, strings.Join(chains, ", "), bl.TopupFee*100)
+		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"ethereum\",\"currency\":\"USDC\"}' %s/billing/invoice\n\n", base)
+		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one plain transfer, from any wallet or exchange. It is credited\n")
 		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n", base)
+		if cur != "USDC" {
+			fmt.Fprintf(&b, "   With \"currency\":\"ETH\" you send ETH instead and hold ETH. Prices stay in USD; each request is paid\n")
+			fmt.Fprintf(&b, "   from USDC first, then from ETH at the Chainlink ETH/USD price of that moment. Any wallet works,\n")
+			fmt.Fprintf(&b, "   smart wallets (Safe, smart accounts) and exchanges included.\n")
+		}
 		if bl.MaxBalance > 0 {
 			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small.\n", bl.MaxBalance/1e6)
 		}
 		fmt.Fprintf(&b, "   Unused balance back: POST %s/billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"ethereum\"}.\n", base)
-		fmt.Fprintf(&b, "   Sent automatically, usually within an hour; a promise of this pool, not a contract guarantee.\n\n")
+		fmt.Fprintf(&b, "   Sent automatically, usually within an hour, USDC as USDC and ETH as ETH; a promise of this pool,\n   not a contract guarantee.\n\n")
 	}
 	fmt.Fprintf(&b, "Selling tokens: any BitLLM host can join by itself, no contract: https://github.com/bitllm-org/bitllm-gateway/blob/main/PROVIDERS.md\n\n")
 	fmt.Fprintf(&b, "Privacy: this gateway and the host that answers can read your requests. The gateway logs only\n")

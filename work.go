@@ -28,6 +28,11 @@ type Work struct {
 	// Price: what the buyer was charged per million tokens, on a pass-through
 	// model. The provider is paid this, whatever it has changed its price to since.
 	Price *Price `json:"price,omitempty"`
+	// The part of the charge paid from the buyer's ETH: gwei, and what it was
+	// worth in micro-USD then. On a pass-through model the provider is paid
+	// that ETH, and only the rest in USDC.
+	ETHGwei   int64 `json:"eth_gwei,omitempty"`
+	ETHMicros int64 `json:"eth_usd_micros,omitempty"`
 }
 
 // measure fills the timing fields from a finished meter.

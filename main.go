@@ -105,14 +105,14 @@ func serve(args []string) error {
 	netURL := fs.String("network-json", env("BITLLM_GW_NETWORK_JSON", "https://data.bitllm.org/network.json"), "public probe results; empty = no model filter")
 	ttl := fs.Duration("network-ttl", 2*time.Minute, "how long to cache network.json")
 	data := fs.String("data", defaultDataDir(), "directory for keys.json and usage.json")
-	payTo := fs.String("pay-to", env("BITLLM_GW_PAY_TO", ""), "EVM address that receives USDC prepayments; empty = free only (env BITLLM_GW_PAY_TO)")
-	chainsF := fs.String("chains", env("BITLLM_GW_CHAINS", "ethereum"), "chains to accept USDC on, of ethereum, arbitrum, base")
+	payTo := fs.String("pay-to", env("BITLLM_GW_PAY_TO", ""), "EVM address that receives USDC and ETH prepayments; empty = free only (env BITLLM_GW_PAY_TO)")
+	chainsF := fs.String("chains", env("BITLLM_GW_CHAINS", "ethereum"), "chains to accept USDC on, of ethereum, arbitrum, base (ETH is taken on ethereum)")
 	chainsFile := fs.String("chains-file", "", "JSON list of chains [{Name,RPC,Token,Symbol,Confirmations}] replacing the built-in ones (testnets, a local fork)")
 	priceIn := fs.Float64("price-in", 0.015, "paid usage: USD per million input tokens")
 	priceCached := fs.Float64("price-cached", 0.004, "paid usage: USD per million input tokens served from the prefix cache")
 	priceOut := fs.Float64("price-out", 0.20, "paid usage: USD per million output tokens")
 	maxBal := fs.Float64("max-balance", 100, "most USD a key may hold (balance plus unpaid invoices); bounds what anyone can lose if the pool disappears")
-	topupFee := fs.Float64("topup-fee", 0.01, "share of each USDC top-up kept by the pool as its fee (token prices pass through)")
+	topupFee := fs.Float64("topup-fee", 0.01, "share of each top-up (USDC or ETH) kept by the pool as its fee (token prices pass through)")
 	paidConc := fs.Int("paid-concurrent", 8, "concurrent requests for a key with a positive balance")
 	openSignup := fs.Bool("signup", false, "let anyone get a key with POST /keys (one per IP per day)")
 	ipHeader := fs.String("client-ip-header", "", "take the client IP from this header, e.g. CF-Connecting-IP behind a Cloudflare tunnel")
@@ -240,7 +240,7 @@ func serve(args []string) error {
 				}
 			}()
 		}
-		logger.Info("taking USDC prepayments", "pay_to", *payTo, "chains", *chainsF, "price_in", *priceIn, "price_cached", *priceCached, "price_out", *priceOut)
+		logger.Info("taking USDC and ETH prepayments", "pay_to", *payTo, "chains", *chainsF, "price_in", *priceIn, "price_cached", *priceCached, "price_out", *priceOut)
 	}
 	go func() {
 		t := time.NewTicker(5 * time.Second)

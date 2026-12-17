@@ -112,7 +112,7 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 		"key": tok, "id": k.ID,
 		"free_tokens_per_day": daily,
 		"note": "Shown once: keep it. Use it as an OpenAI or Anthropic API key with this gateway as the base URL. " +
-			"Past the free allowance, prepay in USDC: POST /billing/invoice with this key.",
+			"Past the free allowance, prepay in USDC or ETH: POST /billing/invoice with this key.",
 	}
 	if g.billing != nil {
 		resp["billing"] = "/billing"

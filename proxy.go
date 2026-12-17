@@ -235,16 +235,17 @@ func (g *Gateway) authenticate(r *http.Request) (*Key, bool) {
 }
 
 // chargePaid bills the part of a request that went past the free daily cap.
-func (g *Gateway) chargePaid(key string, p Price, freeLeft, in, cached, out int64) {
+// It returns what of it was paid in ETH (gwei, and micro-USD at the time).
+func (g *Gateway) chargePaid(key string, p Price, freeLeft, in, cached, out int64) (ethGwei, ethMicros int64) {
 	if g.billing == nil || in+out == 0 {
-		return
+		return 0, 0
 	}
 	over := max(0, in+out-freeLeft)
 	if over == 0 {
-		return
+		return 0, 0
 	}
 	frac := float64(over) / float64(in+out)
-	g.billing.Charge(key, int64(float64(g.billing.CostAt(p, in, cached, out))*frac+0.5))
+	return g.billing.Charge(key, int64(float64(g.billing.CostAt(p, in, cached, out))*frac+0.5))
 }
 
 // sp is the spec in force (nil: every model the node offers).
@@ -381,7 +382,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	bal := g.billing.Balance(k.ID)
 	if bal < -maxDebt {
 		apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
-			"this key owes $%.4f from requests that ran past its free tokens; prepay to go on: POST /billing/invoice {\"usd\": 5, \"chain\": \"ethereum\"}", float64(-bal)/1e6))
+			"this key owes $%.4f from requests that ran past its free tokens; prepay in USDC or ETH to go on: POST /billing/invoice {\"usd\": 5, \"chain\": \"ethereum\", \"currency\": \"USDC\"}", float64(-bal)/1e6))
 		return
 	}
 	paid := bal > 0
@@ -520,7 +521,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		msg += ". Free tokens reset at 00:00 UTC. Run your own node for more: https://bitllm.org"
 		if g.billing != nil {
-			msg += `. Or prepay in USDC: POST /billing/invoice {"usd": 5, "chain": "ethereum"} with this key`
+			msg += `. Or prepay in USDC or ETH: POST /billing/invoice {"usd": 5, "chain": "ethereum", "currency": "USDC"} with this key`
 		}
 		apiError(w, r, http.StatusTooManyRequests, "quota", msg)
 		return
@@ -587,11 +588,11 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		g.ipUsage.Add(ip, free, 0)
 		g.free.add(time.Now(), free)
 		price := g.sellPriceIn(sp, served)
-		g.chargePaid(k.ID, price, free, in, m.cached, out)
+		ethGwei, ethMicros := g.chargePaid(k.ID, price, free, in, m.cached, out)
 		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
 		if total > 0 {
 			wk := Work{TS: start.UTC(), Key: k.ID, Model: served, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
-				Estimated: estimated, Stream: meta.Stream, Canceled: rec.Canceled}
+				Estimated: estimated, Stream: meta.Stream, Canceled: rec.Canceled, ETHGwei: ethGwei, ETHMicros: ethMicros}
 			if sp != nil && sp.Models[served].PassThrough {
 				wk.Price = &price
 			}

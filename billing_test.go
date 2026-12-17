@@ -86,14 +86,14 @@ func newTestBilling(t *testing.T, dir string) (*Billing, *fakeChain) {
 func TestInvoicePaid(t *testing.T) {
 	dir := t.TempDir()
 	b, fc := newTestBilling(t, dir)
-	inv, err := b.NewInvoice("k1", "base", 10)
+	inv, err := b.NewInvoice("k1", "base", 10, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if inv.Units <= 10_000_000 || inv.Units > 10_009_999 {
 		t.Fatalf("units %d", inv.Units)
 	}
-	other, _ := b.NewInvoice("k2", "base", 10)
+	other, _ := b.NewInvoice("k2", "base", 10, "")
 	if other.Units == inv.Units {
 		t.Fatal("two open invoices share an amount")
 	}
@@ -207,7 +207,7 @@ func TestLaggingRPCAndJunk(t *testing.T) {
 	c := b.chains["base"]
 	c.Overlap = 50
 	b.chains["base"] = c
-	inv, _ := b.NewInvoice("k1", "base", 5)
+	inv, _ := b.NewInvoice("k1", "base", 5, "")
 	b.scan(context.Background(), c) // starts the cursor
 	fc.head += 20
 	fc.units = nil // the lagging node: nothing
@@ -230,21 +230,21 @@ func TestLaggingRPCAndJunk(t *testing.T) {
 
 func TestInvoiceLimitsAndRounding(t *testing.T) {
 	b, _ := newTestBilling(t, t.TempDir())
-	inv, err := b.NewInvoice("k1", "base", 10.01)
+	inv, err := b.NewInvoice("k1", "base", 10.01, "")
 	if err != nil || inv.Units/10000 != 1001 {
 		t.Fatalf("10.01 USD became %d units (%v)", inv.Units, err)
 	}
-	b.NewInvoice("k1", "base", 5)
-	b.NewInvoice("k1", "base", 5)
-	if _, err := b.NewInvoice("k1", "base", 5); err == nil || !strings.Contains(err.Error(), "unpaid invoices") {
+	b.NewInvoice("k1", "base", 5, "")
+	b.NewInvoice("k1", "base", 5, "")
+	if _, err := b.NewInvoice("k1", "base", 5, ""); err == nil || !strings.Contains(err.Error(), "unpaid invoices") {
 		t.Fatalf("fourth open invoice: %v", err)
 	}
-	if _, err := b.NewInvoice("k2", "base", 5); err != nil {
+	if _, err := b.NewInvoice("k2", "base", 5, ""); err != nil {
 		t.Fatalf("other key: %v", err)
 	}
 	// expired past the grace: pruned, its amount free again
 	b.now = func() time.Time { return time.Now().Add(invoiceTTL + invoiceGrace + time.Hour) }
-	if _, err := b.NewInvoice("k1", "base", 5); err != nil {
+	if _, err := b.NewInvoice("k1", "base", 5, ""); err != nil {
 		t.Fatalf("after expiry: %v", err)
 	}
 	if n := len(b.st.Invoices); n != 1 {
@@ -280,7 +280,7 @@ func TestSecondRPCMustConfirm(t *testing.T) {
 	c := b.chains["base"]
 	c.VerifyRPC = vs.URL
 	b.chains["base"] = c
-	inv, _ := b.NewInvoice("k1", "base", 5)
+	inv, _ := b.NewInvoice("k1", "base", 5, "")
 	fc.units, fc.blk = []int64{inv.Units}, fc.head-10
 	b.scan(context.Background(), c)
 	if b.Balance("k1") != 0 || len(b.st.Pending) != 1 {
@@ -302,19 +302,19 @@ func TestSecondRPCMustConfirm(t *testing.T) {
 func TestBalanceCap(t *testing.T) {
 	b, _ := newTestBilling(t, t.TempDir())
 	b.MaxBalance = 100_000_000
-	if _, err := b.NewInvoice("k1", "base", 60); err != nil {
+	if _, err := b.NewInvoice("k1", "base", 60, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.NewInvoice("k1", "base", 50); err == nil || !strings.Contains(err.Error(), "at most $100") {
+	if _, err := b.NewInvoice("k1", "base", 50, ""); err == nil || !strings.Contains(err.Error(), "at most $100") {
 		t.Fatalf("60 + 50 over the cap: %v", err)
 	}
 	b.mu.Lock()
 	b.st.Balances["k2"] = 95_000_000
 	b.mu.Unlock()
-	if _, err := b.NewInvoice("k2", "base", 10); err == nil {
+	if _, err := b.NewInvoice("k2", "base", 10, ""); err == nil {
 		t.Fatal("95 + 10 over the cap accepted")
 	}
-	if _, err := b.NewInvoice("k2", "base", 5); err != nil {
+	if _, err := b.NewInvoice("k2", "base", 5, ""); err != nil {
 		t.Fatalf("95 + 5: %v", err)
 	}
 }

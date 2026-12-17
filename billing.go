@@ -48,6 +48,10 @@ type Billing struct {
 	holds  map[string]int64  // micro-USD held by paid requests in flight, per key
 	dirty  bool              // balances changed by Charge, saved by Flush
 	window map[string]uint64 // blocks per eth_getLogs call, halved on errors
+
+	priceMu    sync.Mutex // taken inside mu, never the other way
+	ethPrice   float64
+	ethPriceAt time.Time
 }
 
 type ChainCfg struct {
@@ -65,41 +69,48 @@ type ChainCfg struct {
 	// transfer (successful, same block and log) before it is credited, so
 	// one lying or broken endpoint cannot mint balance. Empty = no check.
 	VerifyRPC string
+	// EthUSDFeed: Chainlink's ETH/USD feed. Set on the one chain that takes
+	// plain ETH as a second currency (eth.go); empty = USDC only.
+	EthUSDFeed string
 }
 
 // Known chains. The pool uses Ethereum mainnet only unless -chains says
 // otherwise: it depends on no single sequencer, and money comes in and goes
 // out on the same chain.
 var defaultChains = []ChainCfg{
-	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75, VerifyRPC: "https://eth.drpc.org"},
+	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75, VerifyRPC: "https://rpc.flashbots.net", EthUSDFeed: "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419"},
 	{Name: "arbitrum", RPC: "https://arb1.arbitrum.io/rpc", Token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", Symbol: "USDC", Confirmations: 40, Overlap: 2400, VerifyRPC: "https://arbitrum.drpc.org"},
 	{Name: "base", RPC: "https://base-rpc.publicnode.com", Token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", Symbol: "USDC", Confirmations: 20, Overlap: 300, VerifyRPC: "https://mainnet.base.org"},
 }
 
 type Invoice struct {
-	ID      string    `json:"id"`
-	Key     string    `json:"key"`
-	Chain   string    `json:"chain"`
-	Units   int64     `json:"units"` // token units = micro-USD
-	Created time.Time `json:"created"`
-	Expires time.Time `json:"expires"`
-	PaidTx  string    `json:"paid_tx,omitempty"`
-	Fee     int64     `json:"fee,omitempty"`      // micro-USD kept by the pool when paid
-	FeeRate float64   `json:"fee_rate,omitempty"` // the fee when the invoice was made, which is what applies
-	PaidAt  time.Time `json:"paid_at,omitzero"`
+	ID    string `json:"id"`
+	Key   string `json:"key"`
+	Chain string `json:"chain"`
+	Units int64  `json:"units"` // token units = micro-USD; gwei for ETH
+	// Currency: "" = the chain's token (USDC), "ETH" = plain ether.
+	Currency string    `json:"currency,omitempty"`
+	Created  time.Time `json:"created"`
+	Expires  time.Time `json:"expires"`
+	PaidTx   string    `json:"paid_tx,omitempty"`
+	Fee      int64     `json:"fee,omitempty"`      // micro-USD kept by the pool when paid
+	FeeRate  float64   `json:"fee_rate,omitempty"` // the fee when the invoice was made, which is what applies
+	PaidAt   time.Time `json:"paid_at,omitzero"`
 }
 
 type Unmatched struct {
-	Chain string    `json:"chain"`
-	Tx    string    `json:"tx"`
-	From  string    `json:"from"`
-	Units int64     `json:"units"`
-	At    time.Time `json:"at"`
+	Chain    string    `json:"chain"`
+	Currency string    `json:"currency,omitempty"`
+	Tx       string    `json:"tx"`
+	From     string    `json:"from"`
+	Units    int64     `json:"units"`
+	At       time.Time `json:"at"`
 }
 
 type billingState struct {
 	Invoices  []*Invoice        `json:"invoices"`
 	Balances  map[string]int64  `json:"balances"`   // key id -> micro-USD
+	ETH       map[string]int64  `json:"eth_gwei"`   // key id -> gwei of ETH
 	Cursor    map[string]uint64 `json:"cursor"`     // chain -> last block scanned
 	Seen      map[string]bool   `json:"seen"`       // chain:tx:logIndex
 	SeenBlock map[string]uint64 `json:"seen_block"` // same ids -> block, to prune Seen below the rescan overlap
@@ -109,20 +120,22 @@ type billingState struct {
 	Refunds []*Refund `json:"refunds,omitempty"`
 	// AssignedFees: the pool's fee on payments assigned by hand (paid
 	// invoices carry theirs in Invoice.Fee).
-	AssignedFees int64 `json:"assigned_fees,omitempty"`
+	AssignedFees    int64 `json:"assigned_fees,omitempty"`
+	AssignedFeesETH int64 `json:"assigned_fees_eth_gwei,omitempty"`
 	// Pending: transfers the second RPC has not confirmed yet, retried every
 	// round (they may fall out of the rescan overlap meanwhile).
 	Pending []pendingLog `json:"pending"`
 }
 
 type Refund struct {
-	ID      string    `json:"id"`
-	Key     string    `json:"key"`
-	Chain   string    `json:"chain"`
-	Address string    `json:"address"`
-	Units   int64     `json:"units"`
-	Asked   time.Time `json:"asked"`
-	PaidTx  string    `json:"paid_tx,omitempty"`
+	ID       string    `json:"id"`
+	Currency string    `json:"currency,omitempty"` // "" = USDC (micro), "ETH" (gwei)
+	Key      string    `json:"key"`
+	Chain    string    `json:"chain"`
+	Address  string    `json:"address"`
+	Units    int64     `json:"units"`
+	Asked    time.Time `json:"asked"`
+	PaidTx   string    `json:"paid_tx,omitempty"`
 }
 
 type pendingLog struct {
@@ -153,7 +166,7 @@ func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, 
 		c.Token = strings.ToLower(c.Token)
 		b.chains[c.Name] = c
 	}
-	b.st = billingState{Balances: map[string]int64{}, Cursor: map[string]uint64{}, Seen: map[string]bool{}, SeenBlock: map[string]uint64{}}
+	b.st = billingState{Balances: map[string]int64{}, ETH: map[string]int64{}, Cursor: map[string]uint64{}, Seen: map[string]bool{}, SeenBlock: map[string]uint64{}}
 	b.window = map[string]uint64{}
 	b.holds = map[string]int64{}
 	if raw, err := os.ReadFile(path); err == nil {
@@ -162,6 +175,9 @@ func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, 
 		}
 		if b.st.Balances == nil {
 			b.st.Balances = map[string]int64{}
+		}
+		if b.st.ETH == nil {
+			b.st.ETH = map[string]int64{}
 		}
 		if b.st.Cursor == nil {
 			b.st.Cursor = map[string]uint64{}
@@ -191,7 +207,7 @@ func (b *Billing) Balance(key string) int64 {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.st.Balances[key]
+	return b.valueLocked(key)
 }
 
 // Hold sets aside up to want micro-USD of a key's balance for a request in
@@ -203,7 +219,7 @@ func (b *Billing) Hold(key string, want int64) int64 {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	h := min(want, max(0, b.st.Balances[key]-b.holds[key]))
+	h := min(want, max(0, b.valueLocked(key)-b.holds[key]))
 	if h > 0 {
 		b.holds[key] += h
 	}
@@ -217,7 +233,7 @@ func (b *Billing) Available(key string) int64 {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.st.Balances[key] - b.holds[key]
+	return b.valueLocked(key) - b.holds[key]
 }
 
 // Release gives back a hold once the request's real cost is charged.
@@ -244,16 +260,33 @@ func (b *Billing) CostAt(p Price, in, cached, out int64) int64 {
 	return int64(float64(in-cached)*p.In + float64(cached)*p.Cached + float64(out)*p.Out + 0.5) // USD/M * tokens = micro-USD
 }
 
-// Charge takes micro-USD from a key. A balance may go below zero by at most
-// the request that crossed it: the next request is then refused.
-func (b *Billing) Charge(key string, micros int64) {
+// Charge takes micro-USD from a key: from its USDC first, the rest from its
+// ETH at the current price. It returns what came from ETH, in gwei and in
+// micro-USD, for the work log (the provider is paid that ETH). A balance may
+// go below zero by at most the request that crossed it: the next request is
+// then refused.
+func (b *Billing) Charge(key string, micros int64) (ethGwei, ethMicros int64) {
 	if b == nil || micros <= 0 {
-		return
+		return 0, 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.st.Balances[key] -= micros
+	take := min(micros, max(0, b.st.Balances[key]))
+	rest := micros - take
+	if have := b.st.ETH[key]; rest > 0 && have > 0 {
+		if p, ok := b.ethUSD(); ok {
+			ethGwei = min(microsToGwei(rest, p), have)
+			ethMicros = rest
+			if ethGwei == have {
+				ethMicros = min(rest, gweiToMicros(have, p))
+			}
+			b.st.ETH[key] -= ethGwei
+			rest -= ethMicros
+		}
+	}
+	b.st.Balances[key] -= take + rest
 	b.dirty = true // saved by Flush: one write per few seconds, not per request
+	return ethGwei, ethMicros
 }
 
 // Flush saves balances changed since the last save.
@@ -269,14 +302,34 @@ func (b *Billing) Flush() {
 }
 
 // NewInvoice reserves a unique amount on a chain for a key.
-func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
-	if _, ok := b.chains[chain]; !ok {
+func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*Invoice, error) {
+	c, ok := b.chains[chain]
+	if !ok {
 		return nil, fmt.Errorf("unknown chain %q", chain)
+	}
+	currency = strings.ToUpper(strings.TrimSpace(currency))
+	if currency == "" || currency == c.Symbol {
+		currency = ""
+	} else if currency != curETH || c.EthUSDFeed == "" {
+		return nil, fmt.Errorf("%s on %s takes %s or ETH", chain, chain, c.Symbol)
 	}
 	if usd < 1 || usd > 10000 {
 		return nil, fmt.Errorf("amount must be between 1 and 10000 USD")
 	}
 	base := int64(math.Round(usd*100)) * 10000 // whole cents; the tail is below a cent
+	price, priced := b.ethUSD()
+	if currency == curETH {
+		if !priced {
+			return nil, fmt.Errorf("no current ETH price; pay in %s, or try again later", c.Symbol)
+		}
+		base = int64(math.Round(usd/price*1e9/ethStep)) * ethStep // whole 0.0001 ETH
+	}
+	worth := func(inv *Invoice) int64 { // micro-USD
+		if inv.Currency == curETH {
+			return gweiToMicros(inv.Units, price)
+		}
+		return inv.Units
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
@@ -291,7 +344,7 @@ func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
 		if inv.Key == key { // through the grace too: an expired invoice still holds its amount
 			mine++
 		}
-		if inv.Chain == chain {
+		if inv.Chain == chain && inv.Currency == currency {
 			taken[inv.Units] = true
 		}
 	}
@@ -299,11 +352,11 @@ func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
 		pending := int64(0)
 		for _, inv := range b.st.Invoices {
 			if inv.Key == key && inv.PaidTx == "" {
-				pending += inv.Units
+				pending += worth(inv)
 			}
 		}
-		if b.st.Balances[key]+pending+base > b.MaxBalance {
-			return nil, fmt.Errorf("a key may hold at most $%d (balance plus unpaid invoices), so that what you could lose if this pool disappears stays small; you have $%.2f", b.MaxBalance/1e6, float64(b.st.Balances[key]+pending)/1e6)
+		if have := b.valueLocked(key) + pending; have+worth(&Invoice{Units: base, Currency: currency}) > b.MaxBalance {
+			return nil, fmt.Errorf("a key may hold at most $%d (balance plus unpaid invoices), so that what you could lose if this pool disappears stays small; you have $%.2f", b.MaxBalance/1e6, float64(have)/1e6)
 		}
 	}
 	if mine >= maxOpenPerKey {
@@ -318,10 +371,13 @@ func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
 			return nil, err
 		}
 		units := base + n.Int64() + 1
+		if currency == curETH {
+			units = base + (n.Int64()+1)*ethTailUnit
+		}
 		if taken[units] {
 			continue
 		}
-		inv := &Invoice{ID: randomHex(8), Key: key, Chain: chain, Units: units, Created: now, Expires: now.Add(invoiceTTL), FeeRate: b.TopupFee}
+		inv := &Invoice{ID: randomHex(8), Key: key, Chain: chain, Currency: currency, Units: units, Created: now, Expires: now.Add(invoiceTTL), FeeRate: b.TopupFee}
 		b.st.Invoices = append(b.st.Invoices, inv)
 		b.saveLocked()
 		return inv, nil
@@ -349,19 +405,24 @@ func (b *Billing) pruneLocked(now time.Time) {
 func (b *Billing) fee(units int64) int64 { return int64(float64(units)*b.TopupFee + 0.5) }
 
 // credit matches one incoming transfer to an open invoice. Called with b.mu held.
-func (b *Billing) creditLocked(chain, tx, from string, units int64, at time.Time) {
+func (b *Billing) creditLocked(chain, currency, tx, from string, units int64, at time.Time) {
 	for _, inv := range b.st.Invoices {
-		if inv.Chain == chain && inv.PaidTx == "" && inv.Units == units && at.Before(inv.Expires.Add(invoiceGrace)) &&
+		if inv.Chain == chain && inv.Currency == currency && inv.PaidTx == "" && inv.Units == units && at.Before(inv.Expires.Add(invoiceGrace)) &&
 			!at.Before(inv.Created.Add(-5*time.Minute)) { // a transfer older than the invoice is not its payment
 			inv.PaidTx, inv.PaidAt = tx, at
 			inv.Fee = int64(float64(units)*inv.FeeRate + 0.5)
+			if currency == curETH {
+				b.st.ETH[inv.Key] += units - inv.Fee
+				logger.Info("ETH payment credited", "key", inv.Key, "eth", fmtETH(units), "fee_gwei", inv.Fee, "tx", tx)
+				return
+			}
 			b.st.Balances[inv.Key] += units - inv.Fee
 			logger.Info("payment credited", "key", inv.Key, "chain", chain, "usd", float64(units)/1e6, "fee", float64(inv.Fee)/1e6, "tx", tx)
 			return
 		}
 	}
-	b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: chain, Tx: tx, From: from, Units: units, At: at})
-	logger.Warn("payment without invoice", "chain", chain, "usd", float64(units)/1e6, "tx", tx, "from", from)
+	b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: chain, Currency: currency, Tx: tx, From: from, Units: units, At: at})
+	logger.Warn("payment without invoice", "chain", chain, "currency", currency, "units", units, "tx", tx, "from", from)
 }
 
 // --- chain watcher ---
@@ -619,7 +680,7 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 			at = b.now()
 		}
 		fromAddr := "0x" + l.Topics[1][len(l.Topics[1])-40:]
-		b.creditLocked(c.Name, l.TxHash, fromAddr, v.Int64(), at)
+		b.creditLocked(c.Name, "", l.TxHash, fromAddr, v.Int64(), at)
 		changed = true
 	}
 	if done > cursor {
@@ -665,6 +726,12 @@ func (b *Billing) Watch(ctx context.Context, every time.Duration) {
 			if err := b.scan(ctx, c); err != nil && ctx.Err() == nil {
 				logger.Warn("chain scan failed", "chain", c.Name, "err", err)
 			}
+			if c.EthUSDFeed != "" {
+				b.refreshPrice(ctx, c)
+				if err := b.scanETH(ctx, c); err != nil && ctx.Err() == nil {
+					logger.Warn("ETH scan failed", "chain", c.Name, "err", err)
+				}
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -691,28 +758,20 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == "POST" && r.URL.Path == "/billing/invoice":
 		var req struct {
-			USD   float64 `json:"usd"`
-			Chain string  `json:"chain"`
+			USD      float64 `json:"usd"`
+			Chain    string  `json:"chain"`
+			Currency string  `json:"currency"`
 		}
 		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil {
-			apiError(w, r, http.StatusBadRequest, "invalid", `send {"usd": 10, "chain": "ethereum"}`)
+			apiError(w, r, http.StatusBadRequest, "invalid", `send {"usd": 10, "chain": "ethereum", "currency": "USDC"} (or "ETH")`)
 			return
 		}
-		inv, err := b.NewInvoice(k.ID, req.Chain, req.USD)
+		inv, err := b.NewInvoice(k.ID, req.Chain, req.USD, req.Currency)
 		if err != nil {
 			apiError(w, r, http.StatusBadRequest, "invalid", err.Error())
 			return
 		}
-		c := b.chains[inv.Chain]
-		json.NewEncoder(w).Encode(map[string]any{
-			"invoice": inv.ID, "chain": c.Name, "token": c.Symbol, "token_contract": c.Token,
-			"pay_to": b.address, "amount": fmt.Sprintf("%d.%06d", inv.Units/1e6, inv.Units%1e6),
-			"expires_at":  inv.Expires,
-			"credit_usd":  float64(inv.Units-b.fee(inv.Units)) / 1e6,
-			"fee_percent": b.TopupFee * 100,
-			"note": "Send exactly this amount, in one transfer, on this chain. The last digits identify your payment. " +
-				"It is credited after the chain confirms it, usually within a few minutes.",
-		})
+		json.NewEncoder(w).Encode(b.invoiceView(*inv))
 	case r.Method == "POST" && r.URL.Path == "/billing/refund":
 		var req struct {
 			Address string `json:"address"`
@@ -722,22 +781,31 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 			apiError(w, r, http.StatusBadRequest, "invalid", `send {"address": "0x...", "chain": "ethereum"}`)
 			return
 		}
-		rf, err := b.RequestRefund(k.ID, req.Chain, req.Address)
+		rfs, err := b.RequestRefund(k.ID, req.Chain, req.Address)
 		if err != nil {
 			apiError(w, r, http.StatusBadRequest, "invalid", err.Error())
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"refund": rf.ID, "usd": float64(rf.Units) / 1e6, "chain": rf.Chain, "to": rf.Address,
-			"note": "Your unused balance is set aside for you and sent from the pool wallet automatically, usually within an hour. This is the pool's promise, not a guarantee enforced by a contract."})
+		out := map[string]any{"chain": rfs[0].Chain, "to": rfs[0].Address}
+		for _, rf := range rfs {
+			if rf.Currency == curETH {
+				out["refund_eth"], out["eth"] = rf.ID, fmtETH(rf.Units)
+			} else {
+				out["refund"], out["usd"] = rf.ID, float64(rf.Units)/1e6
+			}
+		}
+		out["note"] = "Your unused balance is set aside for you and sent from the pool wallet automatically, usually within an hour, in the currency you paid: USDC as USDC, ETH as ETH. This is the pool's promise, not a guarantee enforced by a contract."
+		json.NewEncoder(w).Encode(out)
 	case r.Method == "GET" && r.URL.Path == "/billing":
 		b.mu.Lock()
-		bal := b.st.Balances[k.ID]
+		bal, usdc, eth := b.valueLocked(k.ID), b.st.Balances[k.ID], b.st.ETH[k.ID]
 		open := []map[string]any{}
 		now := b.now()
 		for _, inv := range b.st.Invoices {
 			if inv.Key == k.ID && (inv.PaidTx != "" || now.Before(inv.Expires.Add(invoiceGrace))) {
-				open = append(open, map[string]any{"invoice": inv.ID, "chain": inv.Chain,
-					"amount": fmt.Sprintf("%d.%06d", inv.Units/1e6, inv.Units%1e6), "paid_tx": inv.PaidTx, "expires_at": inv.Expires})
+				v := b.invoiceView(*inv)
+				delete(v, "note")
+				open = append(open, v)
 			}
 		}
 		b.mu.Unlock()
@@ -745,40 +813,73 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 		for n := range b.chains {
 			chains = append(chains, n)
 		}
-		json.NewEncoder(w).Encode(map[string]any{"balance_usd": float64(bal) / 1e6, "invoices": open,
-			"price_usd_per_m": map[string]float64{"in": b.PriceIn, "cached_in": b.PriceCached, "out": b.PriceOut}, "chains": chains})
+		out := map[string]any{"balance_usd": float64(bal) / 1e6, "usdc": float64(usdc) / 1e6, "invoices": open, "currencies": []string{"USDC"}}
+		if _, ok := b.ethChain(); ok {
+			out["currencies"], out["eth"] = []string{"USDC", curETH}, fmtETH(eth)
+			if p, ok := b.ethUSD(); ok {
+				out["eth_usd"] = p
+			}
+		}
+		out["price_usd_per_m"] = map[string]float64{"in": b.PriceIn, "cached_in": b.PriceCached, "out": b.PriceOut}
+		out["chains"] = chains
+		out["note"] = "Requests are priced in USD and paid from USDC first, then from ETH at the Chainlink ETH/USD price of that moment."
+		json.NewEncoder(w).Encode(out)
 	default:
 		apiError(w, r, http.StatusNotFound, "not_found", "GET /billing or POST /billing/invoice")
 	}
 }
 
-// RequestRefund moves a key's unused balance (not held by requests in
-// flight) into a refund to address on chain. It is a promise: the
-// hourly settle run pays it from the pool wallet. Paying back to the address a top-up came
-// from would often reach an exchange's hot wallet, not the buyer.
-func (b *Billing) RequestRefund(key, chain, address string) (*Refund, error) {
+// RequestRefund moves a key's whole balance into refunds to address on
+// chain, one per currency it holds: USDC back as USDC, ETH as ETH. It is a
+// promise: the hourly settle run pays them from the pool wallet. Paying back
+// to the address a top-up came from would often reach an exchange's hot
+// wallet, not the buyer. What requests in flight hold, and what the key
+// owes, stays behind.
+func (b *Billing) RequestRefund(key, chain, address string) ([]*Refund, error) {
 	address = strings.ToLower(strings.TrimSpace(address))
 	if len(address) != 42 || !strings.HasPrefix(address, "0x") {
-		return nil, fmt.Errorf("address must be a 0x... EVM address of your own wallet (not an exchange deposit address unless it accepts USDC on that chain)")
+		return nil, fmt.Errorf("address must be a 0x... EVM address of your own wallet (not an exchange deposit address unless it accepts USDC and ETH on that chain)")
 	}
 	if _, err := hex.DecodeString(address[2:]); err != nil {
 		return nil, fmt.Errorf("address is not hex")
 	}
-	if _, ok := b.chains[chain]; !ok {
+	c, ok := b.chains[chain]
+	if !ok {
 		return nil, fmt.Errorf("unknown chain %q", chain)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	avail := b.st.Balances[key] - b.holds[key]
-	if avail < minUnits {
-		return nil, fmt.Errorf("nothing to refund (at least $%.2f not in use)", float64(minUnits)/1e6)
+	usdc, eth := b.st.Balances[key], b.st.ETH[key]
+	p, priced := b.ethUSD()
+	// Keep back what requests in flight hold (they are charged USDC first,
+	// then ETH) and what the key owes (out of its ETH).
+	keep := b.holds[key] + max(0, -usdc)
+	keepU := min(keep, max(0, usdc))
+	keepE := int64(0)
+	if rest := keep - keepU; rest > 0 && eth > 0 {
+		if !priced {
+			return nil, fmt.Errorf("no current ETH price to keep back what this key owes or has in flight; try again later")
+		}
+		keepE = min(eth, microsToGwei(rest, p))
 	}
-	rf := &Refund{ID: randomHex(8), Key: key, Chain: chain, Address: address, Units: avail, Asked: b.now()}
-	b.st.Balances[key] -= avail
-	b.st.Refunds = append(b.st.Refunds, rf)
+	var out []*Refund
+	if u := max(0, usdc) - keepU; u >= minUnits {
+		out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Address: address, Units: u, Asked: b.now()})
+		b.st.Balances[key] -= u
+	}
+	if e := eth - keepE; e >= minGwei && c.EthUSDFeed != "" {
+		out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Currency: curETH, Address: address, Units: e, Asked: b.now()})
+		b.st.ETH[key] -= e
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("nothing to refund (at least $%.2f of USDC or %s ETH not in use)", float64(minUnits)/1e6, fmtETH(minGwei))
+	}
+	b.st.Refunds = append(b.st.Refunds, out...)
 	b.saveLocked()
-	logger.Warn("refund requested", "key", key, "usd", float64(avail)/1e6, "chain", chain, "to", address)
-	return rf, nil
+	for _, rf := range out {
+		logger.Warn("refund requested", "key", key, "currency", rf.Currency, "units", rf.Units, "chain", chain, "to", address)
+	}
+	return out, nil
 }
 
 // MarkRefundPaid records the transaction that paid a refund.
@@ -813,11 +914,16 @@ func (b *Billing) Assign(tx, key string) (int64, error) {
 	for i, u := range b.st.Unmatched {
 		if strings.EqualFold(u.Tx, tx) {
 			fee := b.fee(u.Units)
-			b.st.Balances[key] += u.Units - fee
-			b.st.AssignedFees += fee
+			if u.Currency == curETH {
+				b.st.ETH[key] += u.Units - fee
+				b.st.AssignedFeesETH += fee
+			} else {
+				b.st.Balances[key] += u.Units - fee
+				b.st.AssignedFees += fee
+			}
 			b.st.Unmatched = append(b.st.Unmatched[:i], b.st.Unmatched[i+1:]...)
 			b.saveLocked()
-			logger.Info("unmatched payment assigned", "key", key, "usd", float64(u.Units)/1e6, "fee", float64(fee)/1e6, "tx", tx)
+			logger.Info("unmatched payment assigned", "key", key, "currency", u.Currency, "units", u.Units, "fee", fee, "tx", tx)
 			return u.Units - fee, nil
 		}
 	}
@@ -883,7 +989,7 @@ func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.H
 			http.Error(w, err.Error(), 404)
 			return
 		}
-		fmt.Fprintf(w, "credited %.6f USD to %s\n", float64(units)/1e6, req.Key)
+		fmt.Fprintf(w, "credited %d units (micro-USDC, or gwei for ETH) to %s\n", units, req.Key)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Admin-Token")), []byte(token)) != 1 {

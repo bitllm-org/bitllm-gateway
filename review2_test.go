@@ -92,7 +92,7 @@ func TestAdminAuth(t *testing.T) {
 
 func TestAssignRefusesPaidTx(t *testing.T) {
 	b, fc := newTestBilling(t, t.TempDir())
-	inv, _ := b.NewInvoice("k1", "base", 5)
+	inv, _ := b.NewInvoice("k1", "base", 5, "")
 	fc.units = []int64{inv.Units}
 	b.scan(context.Background(), b.chains["base"])
 	b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: "base", Tx: inv.PaidTx, Units: inv.Units})
@@ -112,9 +112,9 @@ func TestSetMaxTokensCaseVariants(t *testing.T) {
 
 func TestTransferOlderThanInvoiceDoesNotPayIt(t *testing.T) {
 	b, _ := newTestBilling(t, t.TempDir())
-	inv, _ := b.NewInvoice("k1", "base", 5)
+	inv, _ := b.NewInvoice("k1", "base", 5, "")
 	b.mu.Lock()
-	b.creditLocked("base", "0xold", "0xabc", inv.Units, inv.Created.Add(-time.Hour))
+	b.creditLocked("base", "", "0xold", "0xabc", inv.Units, inv.Created.Add(-time.Hour))
 	b.mu.Unlock()
 	if b.Balance("k1") != 0 || len(b.st.Unmatched) != 1 {
 		t.Fatalf("an older transfer paid a newer invoice")

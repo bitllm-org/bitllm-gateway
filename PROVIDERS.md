@@ -47,7 +47,7 @@ newer.
       -in 0.30 -cached 0.02 -out 1.20 -brand <your name> \
       -pay-to 0x<your address>
 
-**`-pay-to`** is where you are paid: an address that can receive USDC on Ethereum mainnet. It is signed with the
+**`-pay-to`** is where you are paid: an address that can receive USDC and ETH on Ethereum mainnet. It is signed with the
 offer, so only your node can change it, and it covers all models of that node. Check it twice: a
 transfer to a wrong address cannot be undone. Without it, payouts go to the account your node is
 linked to, if any.
@@ -84,7 +84,10 @@ Nothing is decided by hand. It follows from what can be checked:
 A failed spot check forfeits everything not yet paid. Once anyone else serves the same weights,
 the two of you can score each other and you move to the first row.
 
-Payouts: weekly, in USDC on Ethereum mainnet, to your `-pay-to` address, from $1, with a statement of the tokens you served
+Payouts: weekly, on Ethereum mainnet, to your `-pay-to` address, with a statement of the tokens you served.
+Your price is in USD. Buyers pay in USDC or ETH: what they paid in USDC reaches you as USDC (from $1),
+what they paid in ETH as ETH (from 0.0005 ETH), converted at the Chainlink ETH/USD price when the request
+was served. Once you are paid in ETH, its price moves are yours; smaller amounts carry over to the next week
 (measured per request by the pool). Each job also has a receipt your node signed: compare.
 
 ## 5. Abuse

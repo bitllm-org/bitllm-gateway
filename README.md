@@ -191,16 +191,31 @@ tokens per second). Rules:
 
 ## Crypto prepayment (no company, no card)
 
-With `-pay-to 0x...` the gateway takes USDC on Ethereum mainnet (more with `-chains`) to that one
-address and keeps a prepaid USD balance per key in `billing.json`:
+With `-pay-to 0x...` the gateway takes USDC and plain ETH on Ethereum mainnet (USDC on more chains
+with `-chains`) to that one address, and keeps a prepaid balance per key in `billing.json`: USDC
+(micro-USD) and ETH (gwei).
 
-    curl -H "Authorization: Bearer $KEY" -d '{"usd":10,"chain":"ethereum"}' https://GATEWAY/billing/invoice
+    curl -H "Authorization: Bearer $KEY" -d '{"usd":10,"chain":"ethereum","currency":"USDC"}' https://GATEWAY/billing/invoice
     # -> {"pay_to":"0x...","amount":"10.003417","chain":"ethereum","token":"USDC",...}
+    curl -H "Authorization: Bearer $KEY" -d '{"usd":10,"chain":"ethereum","currency":"ETH"}' https://GATEWAY/billing/invoice
+    # -> {"pay_to":"0x...","amount":"0.00671230","amount_wei":"6712300000000000","token":"ETH",...}
     curl -H "Authorization: Bearer $KEY" https://GATEWAY/billing      # balance, invoices, prices
 
 - The amount has a unique tail (below one cent), so any wallet or exchange withdrawal works and
   nothing needs signing. Send exactly that amount in one transfer; a late payment still counts for
   48 hours after the invoice expires (by block time). At most 3 unpaid invoices per key.
+- **ETH** is never turned into dollars. An ETH invoice is about the USD amount at the Chainlink
+  ETH/USD price, in whole 0.0001 ETH plus a unique tail of 10-gwei steps; paid, it is credited as ETH.
+  Prices stay in USD per million tokens: a request is paid from USDC first, then from ETH at the feed's
+  price of that moment (read through both RPCs, which must agree within 2%; no price newer than 3 h,
+  no ETH payments or invoices). The work log records the ETH part of each charge, and a pass-through
+  provider is paid that part in ETH. So the pool holds no ETH of its own beyond its 1% fee: the buyer
+  bears the price while ETH sits in the balance, the provider after it was earned. The watcher reads
+  every block whole for transfers to the pool address, and also checks the pool's balance after each
+  block: what it rose beyond the block's own transactions (and withdrawals) arrived inside a contract
+  call, from a Safe, a smart account or an exchange's batch, and is matched by amount like any payment
+  (`paid_tx` is then `internal:<block>`). The second RPC must show the same balances. Blocks too old
+  for the RPC's state (after a long outage) are listed in `/admin/unmatched` for a person.
 - A transfer that matches no invoice (e.g. an exchange rounded the amount) is kept as unmatched:
   `curl -H "X-Admin-Token: $BITLLM_GW_ADMIN_TOKEN" 127.0.0.1:8896/admin/unmatched`, then
   `curl -H "X-Admin-Token: $BITLLM_GW_ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{"tx":"0x...","key":"k_..."}' 127.0.0.1:8896/admin/assign`.
@@ -259,12 +274,15 @@ partner serves them. List one only with the partner's agreement.
 
 ### Settling with no person involved
 
-`bitllm-gateway settle` pays from the pool wallet (USDC, signed by Foundry's `cast` from the
+`bitllm-gateway settle` pays from the pool wallet (USDC and ETH, signed by Foundry's `cast` from the
 wallet's 12 words, which are never logged):
 
 - `-refunds` (hourly timer): every refund buyers asked for, to the address they named.
 - `-payouts` (weekly timer): each provider owner's statement on Ethereum mainnet (`-chain`), at least `-min-payout`
-  (default $1; less carries over). `-skip` lists the pool's own owner addresses: settled, not sent.
+  (default $1; less carries over), and the ETH part at least `-min-payout-eth` (0.0005). USDC and ETH
+  settle apart, so one failing never pays the other twice. `-skip` lists the pool's own owner
+  addresses: settled, not sent.
+- Refunds go back in the currency paid: USDC as USDC, ETH as ETH.
 
 A journal (`settle-journal.jsonl`) records each transfer before and after it is sent. A transfer
 that never left (no gas, RPC down) is retried next time; one that left with an unknown result is

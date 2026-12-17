@@ -190,6 +190,7 @@ type Line struct {
 	In       int64   `json:"in"`
 	Out      int64   `json:"out"`
 	USD      float64 `json:"usd"`
+	ETH      float64 `json:"eth,omitempty"` // the part buyers paid in ETH, paid on in ETH
 }
 
 type Statement struct {
@@ -199,7 +200,12 @@ type Statement struct {
 	Total map[string]float64 `json:"usd_by_status"`
 	// PayTo sums the paid lines per payout address; unclaimed nodes are keyed "node:<id>".
 	PayTo map[string]float64 `json:"pay_to"`
-	// Settle: provider+"\x00"+model -> paid through, once this is paid.
+	// The same in ETH, for work buyers paid in ETH.
+	TotalETH map[string]float64 `json:"eth_by_status,omitempty"`
+	PayToETH map[string]float64 `json:"pay_to_eth,omitempty"`
+	// Settle: provider+"\x00"+model -> paid through, once this is paid; with
+	// ethSuffix, how far its ETH part is (USDC and ETH settle apart, so that
+	// one transfer failing never pays the other twice).
 	Settle map[string]time.Time `json:"-"`
 }
 
@@ -237,10 +243,12 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 	stuck := map[string]bool{} // provider+model whose work is held whatever its age
 	for _, w := range work {
 		pm := w.Provider + "\x00" + w.Model
-		if !w.TS.Before(to) || w.TS.Before(settled[pm]) {
+		ms, ok := spec.Models[w.Model]
+		inUSD := !w.TS.Before(settled[pm])
+		inETH := ok && ms.PassThrough && w.ETHGwei > 0 && !w.TS.Before(settled[pm+ethSuffix])
+		if !w.TS.Before(to) || (!inUSD && !inETH) {
 			continue
 		}
-		ms, ok := spec.Models[w.Model]
 		k := key{provider: w.Provider, model: w.Model}
 		hold := spec.HoldbackDays
 		if ok {
@@ -295,31 +303,50 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 				}
 			}
 			c := min(w.Cached, w.In)
-			l.USD += (float64(w.In-c)*p.In + float64(c)*p.Cached + float64(w.Out)*p.Out) / 1e6
+			v := (float64(w.In-c)*p.In + float64(c)*p.Cached + float64(w.Out)*p.Out) / 1e6
+			if ms.PassThrough && w.ETHGwei > 0 && v > 0 { // the buyer paid part of it in ETH: that part is paid in ETH
+				v *= 1 - min(1, float64(w.ETHMicros)/1e6/v)
+				if inETH {
+					l.ETH += float64(w.ETHGwei) / 1e9
+				}
+			}
+			if inUSD {
+				l.USD += v
+			}
 		}
 		if k.status != statusHeld || ownHW {
 			through := cutoff
 			if ownHW || k.status == statusForfeited {
 				through = to
 			}
-			if through.After(settle[pm]) {
-				settle[pm] = through
+			for _, k := range []string{pm, pm + ethSuffix} {
+				if through.After(settle[k]) {
+					settle[k] = through
+				}
 			}
 		}
 	}
 	for pm := range stuck {
 		delete(settle, pm) // nothing of it is settled until its checks pass
+		delete(settle, pm+ethSuffix)
 	}
-	st := Statement{Pool: spec.Name, To: to, Total: map[string]float64{}, PayTo: map[string]float64{}, Settle: settle}
+	st := Statement{Pool: spec.Name, To: to, Total: map[string]float64{}, PayTo: map[string]float64{},
+		TotalETH: map[string]float64{}, PayToETH: map[string]float64{}, Settle: settle}
 	for _, l := range acc {
 		st.Lines = append(st.Lines, *l)
 		st.Total[l.Status] += l.USD
+		if l.ETH > 0 {
+			st.TotalETH[l.Status] += l.ETH
+		}
 		if l.Status == statusPaid {
 			who := l.Owner
 			if who == "" {
 				who = "node:" + l.Provider
 			}
 			st.PayTo[who] += l.USD
+			if l.ETH > 0 {
+				st.PayToETH[who] += l.ETH
+			}
 		}
 	}
 	sort.Slice(st.Lines, func(i, j int) bool {
@@ -333,6 +360,9 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 }
 
 const settleMargin = time.Hour
+
+// ethSuffix marks the ETH part's entry in Ledger.Settled and Statement.Settle.
+const ethSuffix = "\x00eth"
 
 // Ledger records how far each provider+model has been paid, and every
 // committed statement.
@@ -349,6 +379,9 @@ type LedgerRun struct {
 	PayTo map[string]float64 `json:"pay_to"`
 	Chain string             `json:"chain,omitempty"`
 	Txs   map[string]string  `json:"txs,omitempty"`
+	// ETH paid, and its transactions, for work buyers paid in ETH.
+	PayToETH map[string]float64 `json:"pay_to_eth,omitempty"`
+	TxsETH   map[string]string  `json:"txs_eth,omitempty"`
 }
 
 func loadLedger(path string) (*Ledger, error) {
@@ -423,7 +456,7 @@ func payoutsCmd(args []string) error {
 				ledger.Settled[pm] = t
 			}
 		}
-		ledger.Runs = append(ledger.Runs, LedgerRun{At: time.Now().UTC(), To: to, PayTo: st.PayTo})
+		ledger.Runs = append(ledger.Runs, LedgerRun{At: time.Now().UTC(), To: to, PayTo: st.PayTo, PayToETH: st.PayToETH})
 		if err := writeJSONAtomic(ledgerPath, ledger); err != nil {
 			return err
 		}
@@ -442,13 +475,13 @@ func short(s string) string {
 func printStatement(st Statement, to time.Time) {
 	fmt.Printf("pool %s, unsettled work before %s (UTC)\n\n", st.Pool, to.Format(time.DateOnly))
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "STATUS\tOWNER\tPROVIDER\tMODEL\tLANE\tREQ\tIN\tOUT\tUSD\tREASON")
+	fmt.Fprintln(tw, "STATUS\tOWNER\tPROVIDER\tMODEL\tLANE\tREQ\tIN\tOUT\tUSD\tETH\tREASON")
 	for _, l := range st.Lines {
 		who := l.Name
 		if who == "" {
 			who = short(l.Owner)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%.4f\t%s\n", l.Status, who, short(l.Provider), l.Model, l.Lane, l.Requests, l.In, l.Out, l.USD, l.Reason)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%.4f\t%.6f\t%s\n", l.Status, who, short(l.Provider), l.Model, l.Lane, l.Requests, l.In, l.Out, l.USD, l.ETH, l.Reason)
 	}
 	tw.Flush()
 	fmt.Printf("\npaid %.4f  held %.4f  forfeited %.4f USD\n", st.Total[statusPaid], st.Total[statusHeld], st.Total[statusForfeited])
@@ -456,6 +489,12 @@ func printStatement(st Statement, to time.Time) {
 		fmt.Println("\npay to:")
 		for who, usd := range st.PayTo {
 			fmt.Printf("  %s  %.4f USD\n", who, usd)
+		}
+	}
+	if len(st.PayToETH) > 0 {
+		fmt.Printf("\npaid %.6f  held %.6f  forfeited %.6f ETH\npay to, in ETH:\n", st.TotalETH[statusPaid], st.TotalETH[statusHeld], st.TotalETH[statusForfeited])
+		for who, eth := range st.PayToETH {
+			fmt.Printf("  %s  %.6f ETH\n", who, eth)
 		}
 	}
 }

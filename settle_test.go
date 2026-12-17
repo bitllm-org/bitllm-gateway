@@ -36,7 +36,7 @@ func settleFixture(t *testing.T) (*settleCfg, *[]string) {
 	var sent []string
 	c := &settleCfg{data: dir, specPath: filepath.Join(dir, "pool.json"), node: node.URL, minPayout: 1,
 		chain: defaultChains[2], skip: map[string]bool{"0xbbbb000000000000000000000000000000000002": true}}
-	c.sendFn = func(ch ChainCfg, addr string, units int64) (string, bool, error) {
+	c.sendFn = func(ch ChainCfg, addr string, units int64, _ bool) (string, bool, error) {
 		sent = append(sent, addr)
 		return "0xtx" + addr[2:6], true, nil
 	}
@@ -110,7 +110,7 @@ func TestSettleRetriesOnlyWhatNeverLeft(t *testing.T) {
 	c, _ := settleFixture(t)
 	to := time.Now().UTC().Truncate(24 * time.Hour)
 	tries := 0
-	c.sendFn = func(ChainCfg, string, int64) (string, bool, error) {
+	c.sendFn = func(ChainCfg, string, int64, bool) (string, bool, error) {
 		tries++
 		return "", false, os.ErrDeadlineExceeded // nothing broadcast
 	}
@@ -119,7 +119,7 @@ func TestSettleRetriesOnlyWhatNeverLeft(t *testing.T) {
 	if tries != 2 {
 		t.Fatalf("a transfer that never left was tried %d times, want 2", tries)
 	}
-	c.sendFn = func(ChainCfg, string, int64) (string, bool, error) {
+	c.sendFn = func(ChainCfg, string, int64, bool) (string, bool, error) {
 		tries++
 		return "0x" + strings.Repeat("ab", 32), true, os.ErrDeadlineExceeded // out, result unknown
 	}
