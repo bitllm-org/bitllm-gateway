@@ -78,7 +78,7 @@ type ChainCfg struct {
 // otherwise: it depends on no single sequencer, and money comes in and goes
 // out on the same chain.
 var defaultChains = []ChainCfg{
-	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75, VerifyRPC: "https://rpc.flashbots.net", EthUSDFeed: "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419"},
+	{Name: "ethereum", RPC: "https://ethereum-rpc.publicnode.com", Token: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", Symbol: "USDC", Confirmations: 12, Overlap: 75, VerifyRPC: "https://eth.drpc.org", EthUSDFeed: "0x5f4ec3df9cbd43714fe2740f5e3616155c5b8419"},
 	{Name: "arbitrum", RPC: "https://arb1.arbitrum.io/rpc", Token: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", Symbol: "USDC", Confirmations: 40, Overlap: 2400, VerifyRPC: "https://arbitrum.drpc.org"},
 	{Name: "base", RPC: "https://base-rpc.publicnode.com", Token: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", Symbol: "USDC", Confirmations: 20, Overlap: 300, VerifyRPC: "https://mainnet.base.org"},
 }
