@@ -158,3 +158,26 @@ read their requests. For privacy or volume, they should run their own node.
   it.
 - Metrics and alerting (the logs are JSON lines on stdout, ready for journald
   or Loki).
+
+## Pool A: who did the work, and what they are owed
+
+The gateway is also the first BitLLM pool (design: `bitllm-plan/design-summary-2026-12-17.md`).
+Each answered request adds one line to `work.jsonl` in the data directory: model, the provider node
+(from the node's `X-Bitllm-Peer` header), tokens, and speed measured here, never taken from the
+provider (time to first token and tokens per second, for streams). No key, prompt or text.
+
+    bitllm-gateway payouts -spec pool.json -from 2026-12-01 -to 2026-12-08
+
+prints what each provider is owed. `pool.example.json` shows the spec: the pool's standard models
+(weights hash, quant, engine family: MLX 4-bit and NVFP4 of the same weights are separate entries),
+pay per million tokens in the fast and economy lane, and the fast bar (max time to first token, min
+tokens per second). Rules:
+
+- Only work by a provider that passed the spot checks of the pool's own node (`bitllm --audit`,
+  `GET /audits`) for that model is paid. Unchecked or suspect: held. Non-standard model: forfeited.
+- Holdback: work from the last `holdback_days` is held, not paid. A provider that fails spot checks
+  for any model forfeits everything in the statement. A 1% spot check only deters a cheat that saves
+  a little on every request (a coarser quant, a cut context) if getting caught costs far more than
+  the one checked request.
+- Payout address = the node's claimed owner (`GET /credits`); unclaimed nodes are listed by node id.
+- No money moves: the statement is what a person pays out by hand.

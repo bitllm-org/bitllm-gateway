@@ -1,0 +1,99 @@
+package main
+
+import (
+	"math"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testSpec() *PoolSpec {
+	return &PoolSpec{Name: "t", HoldbackDays: 14, Models: map[string]*ModelSpec{
+		"m": {Pay: map[string]Price{laneFast: {In: 1, Out: 4}, laneEconomy: {In: 0.5, Out: 2}},
+			Fast: FastBar{MaxTTFTms: 2000, MinTokS: 20}},
+	}}
+}
+
+func find(st Statement, provider, status string) (Line, bool) {
+	for _, l := range st.Lines {
+		if l.Provider == provider && l.Status == status {
+			return l, true
+		}
+	}
+	return Line{}, false
+}
+
+func TestStatement(t *testing.T) {
+	to := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	old := to.AddDate(0, 0, -20) // past the holdback
+	recent := to.AddDate(0, 0, -2)
+	fast := Work{TS: old, Model: "m", Provider: "A", In: 1_000_000, Out: 1_000_000, Stream: true, TTFTms: 500, TokS: 40}
+	slow := Work{TS: old, Model: "m", Provider: "A", In: 1_000_000, Out: 0, Stream: true, TTFTms: 9000, TokS: 5}
+	work := []Work{
+		fast, slow,
+		{TS: recent, Model: "m", Provider: "A", In: 1_000_000, Stream: true, TTFTms: 500, TokS: 40}, // holdback
+		{TS: old, Model: "m", Provider: "B", Out: 1_000_000},                                       // B unchecked
+		{TS: old, Model: "m", Provider: "C", Out: 1_000_000},                                       // C failed
+		{TS: old, Model: "other", Provider: "A", Out: 1_000_000},                                   // not standard
+		{TS: old, Model: "m", Provider: "A", Out: 10, Estimated: true},
+	}
+	audits := map[string]string{"A\x00m": "pass", "C\x00x": "fail"}
+	owners := map[string][2]string{"A": {"0xA", "alice"}}
+	st := BuildStatement(testSpec(), work, to.AddDate(0, 0, -30), to, audits, owners)
+
+	// A: 1M in + 1M out fast (1 + 4) and 1M in economy (0.5) = 5.5 paid
+	if got := st.PayTo["0xA"]; math.Abs(got-5.5) > 1e-9 {
+		t.Fatalf("A paid %v, want 5.5; lines %+v", got, st.Lines)
+	}
+	if l, ok := find(st, "A", statusHeld); !ok || l.USD == 0 {
+		t.Fatalf("recent work of A should be held: %+v", st.Lines)
+	}
+	if _, ok := find(st, "B", statusHeld); !ok {
+		t.Fatalf("unchecked B should be held")
+	}
+	// C failed on another model and still forfeits its work on m
+	if l, ok := find(st, "C", statusForfeited); !ok || !strings.Contains(l.Reason, "spot") {
+		t.Fatalf("C should be forfeited: %+v", st.Lines)
+	}
+	if _, ok := st.PayTo["node:C"]; ok {
+		t.Fatalf("C must not be paid")
+	}
+	for _, l := range st.Lines {
+		if l.Model == "other" && l.Status != statusForfeited {
+			t.Fatalf("non-standard model should be forfeited: %+v", l)
+		}
+	}
+}
+
+func TestLane(t *testing.T) {
+	s := testSpec().Models["m"]
+	for _, c := range []struct {
+		w    Work
+		want string
+	}{
+		{Work{Stream: true, TTFTms: 500, TokS: 40}, laneFast},
+		{Work{Stream: true, TTFTms: 5000, TokS: 40}, laneEconomy},
+		{Work{Stream: true, TTFTms: 500, TokS: 5}, laneEconomy},
+		{Work{Stream: false, DurMS: 100}, laneEconomy}, // no timing without a stream
+	} {
+		if got := s.lane(c.w); got != c.want {
+			t.Errorf("%+v: %s, want %s", c.w, got, c.want)
+		}
+	}
+}
+
+func TestCarriesText(t *testing.T) {
+	yes := []string{`{"choices":[{"delta":{"content":"Hi"}}]}`, `{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}`,
+		`{"choices":[{"delta":{"reasoning_content":"hm"}}]}`}
+	no := []string{`{"choices":[{"delta":{"role":"assistant","content":""}}]}`, `{"type":"message_start","message":{"usage":{"input_tokens":3}}}`, `{"type":"ping"}`}
+	for _, s := range yes {
+		if !carriesText([]byte(s)) {
+			t.Errorf("want text: %s", s)
+		}
+	}
+	for _, s := range no {
+		if carriesText([]byte(s)) {
+			t.Errorf("want no text: %s", s)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"time"
 )
 
 // usageFields covers both API shapes: OpenAI (prompt/completion) and
@@ -48,15 +49,20 @@ type meter struct {
 	in, out  int64
 	onClose  func(*meter)
 	closed   bool
+
+	firstToken time.Time // first SSE chunk that carries generated text
+	lastByte   time.Time
+	now        func() time.Time
 }
 
 func newMeter(body io.ReadCloser, sse bool, onClose func(*meter)) *meter {
-	return &meter{body: body, sse: sse, onClose: onClose}
+	return &meter{body: body, sse: sse, onClose: onClose, now: time.Now}
 }
 
 func (m *meter) Read(p []byte) (int, error) {
 	n, err := m.body.Read(p)
 	if n > 0 {
+		m.lastByte = m.now()
 		m.feed(p[:n])
 	}
 	return n, err
@@ -111,6 +117,9 @@ func (m *meter) appendLine(b []byte) {
 func (m *meter) sseLine(l []byte) {
 	l = bytes.TrimSuffix(l, []byte("\r"))
 	data, ok := bytes.CutPrefix(l, []byte("data:"))
+	if ok && m.firstToken.IsZero() && carriesText(data) {
+		m.firstToken = m.now()
+	}
 	if !ok || !bytes.Contains(data, []byte(`"usage"`)) {
 		return // cheap filter: most chunks are content deltas
 	}
@@ -158,4 +167,16 @@ func (m *meter) tokens() (in, out int64, estimated bool) {
 		return m.in, m.out, false
 	}
 	return 0, m.bytes / 4, true
+}
+
+// carriesText reports whether an SSE data payload holds generated text, so the
+// first such chunk marks the time to first token. The role-only opening chunk
+// (OpenAI) and message_start / ping events (Anthropic) do not count.
+func carriesText(data []byte) bool {
+	for _, k := range [][]byte{[]byte(`"content":"`), []byte(`"text":"`), []byte(`"reasoning_content":"`), []byte(`"thinking":"`)} {
+		if i := bytes.Index(data, k); i >= 0 && i+len(k) < len(data) && data[i+len(k)] != '"' {
+			return true
+		}
+	}
+	return false
 }

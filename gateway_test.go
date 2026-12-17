@@ -92,6 +92,7 @@ func (f *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Bitllm-Peer", "12D3KooWprovider")
 	fl := w.(http.Flusher)
 	send := func(s string) { io.WriteString(w, s); fl.Flush() }
 	if anth {
@@ -623,5 +624,37 @@ func TestMeterByteAtATime(t *testing.T) {
 	m.Close()
 	if in, out, est := m.tokens(); in != 7 || out != 4 || est {
 		t.Fatalf("got %d %d %v", in, out, est)
+	}
+}
+
+func TestWorkLogRecordsProviderAndTiming(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	wl, err := OpenWorkLog(filepath.Join(f.dir, "work.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.gw.work = wl
+	f.up.release = make(chan struct{})
+	go func() { time.Sleep(150 * time.Millisecond); close(f.up.release) }()
+	resp, _ := f.do("POST", "/v1/chat/completions", `{"model":"good","stream":true}`, hdr{"Authorization": "Bearer " + f.key})
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	// non-streamed: no provider header from the fake, no timing
+	f.do("POST", "/v1/chat/completions", `{"model":"good"}`, hdr{"Authorization": "Bearer " + f.key})
+	ws, err := ReadWork(filepath.Join(f.dir, "work.jsonl"), time.Time{}, time.Now().Add(time.Hour))
+	if err != nil || len(ws) != 2 {
+		t.Fatalf("work lines %d, err %v", len(ws), err)
+	}
+	w := ws[0]
+	if w.Provider != "12D3KooWprovider" || w.Model != "good" || w.In != 30 || w.Out != 12 || !w.Stream {
+		t.Fatalf("bad work line %+v", w)
+	}
+	// first token came before the 150 ms pause, the rest after it
+	if w.TTFTms > 100 || w.DurMS < 140 || w.TokS <= 0 {
+		t.Fatalf("bad timing %+v", w)
+	}
+	if ws[1].Provider != "" || ws[1].TTFTms != 0 || ws[1].Stream {
+		t.Fatalf("bad non-stream line %+v", ws[1])
 	}
 }

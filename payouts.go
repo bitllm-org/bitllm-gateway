@@ -1,0 +1,318 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"text/tabwriter"
+	"time"
+)
+
+// PoolSpec is what a pool publishes: its standard models, what it pays per
+// million tokens in each lane, and what a request must meet to count as fast.
+type PoolSpec struct {
+	Name   string                `json:"name"`
+	Models map[string]*ModelSpec `json:"models"`
+	// HoldbackDays: work this recent is held, not paid, so that a provider
+	// caught cheating loses everything still held. A 1% spot check only
+	// deters a cheat that saves a little on every request if getting caught
+	// costs far more than the one checked request.
+	HoldbackDays int `json:"holdback_days"`
+}
+
+type ModelSpec struct {
+	// The model is the whole tuple: weights, quant format and engine family.
+	// MLX 4-bit, GGUF Q4_K_M and NVFP4 of the same weights are different
+	// models to a spot check, so a pool lists them as separate entries.
+	WeightsSHA256 string `json:"weights_sha256,omitempty"` // as printed by `bitllm hash-model`
+	Quant         string `json:"quant,omitempty"`
+	Engine        string `json:"engine,omitempty"` // engine family, e.g. "vllm", "mlx", "llama.cpp"
+	// Pay is USD per million tokens paid to the provider, per lane.
+	Pay  map[string]Price `json:"pay_usd_per_m"`
+	Fast FastBar          `json:"fast"`
+}
+
+type Price struct {
+	In  float64 `json:"in"`
+	Out float64 `json:"out"`
+}
+
+// FastBar: a streamed request counts as fast when its first token came within
+// MaxTTFTms and it then ran at MinTokS or more. Anything else is economy.
+type FastBar struct {
+	MaxTTFTms int64   `json:"max_ttft_ms"`
+	MinTokS   float64 `json:"min_tok_s"`
+}
+
+const (
+	laneFast    = "fast"
+	laneEconomy = "economy"
+)
+
+func (s *ModelSpec) lane(w Work) string {
+	if w.Stream && w.TTFTms > 0 && w.TTFTms <= s.Fast.MaxTTFTms && w.TokS >= s.Fast.MinTokS {
+		return laneFast
+	}
+	return laneEconomy
+}
+
+func LoadSpec(path string) (*PoolSpec, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var s PoolSpec
+	if err := json.Unmarshal(b, &s); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for name, m := range s.Models {
+		for _, l := range []string{laneFast, laneEconomy} {
+			if _, ok := m.Pay[l]; !ok {
+				return nil, fmt.Errorf("%s: model %s has no %q price", path, name, l)
+			}
+		}
+	}
+	return &s, nil
+}
+
+// Audit states come from the pool's own node (`bitllm --audit`, GET /audits).
+// Only a provider that passed its spot checks for a model is paid for it.
+// A suspect or unchecked one is held (carried to the next statement); a
+// failed one forfeits the work in this statement.
+const (
+	statusPaid      = "paid"
+	statusHeld      = "held"
+	statusForfeited = "forfeited"
+)
+
+type auditDoc struct {
+	Enabled bool `json:"enabled"`
+	Peers   []struct {
+		Peer  string `json:"peer"`
+		Model string `json:"model"`
+		State string `json:"state"`
+	} `json:"peers"`
+}
+
+type ownerDoc []struct {
+	Owner string `json:"owner"`
+	Name  string `json:"name"`
+	Nodes []struct {
+		Node string `json:"node"`
+	} `json:"nodes"`
+}
+
+// Line is one row of a statement: one provider, one model, one lane, one status.
+type Line struct {
+	Owner    string  `json:"owner,omitempty"` // payout address (the node's claimed owner)
+	Name     string  `json:"name,omitempty"`
+	Provider string  `json:"provider"`
+	Model    string  `json:"model"`
+	Lane     string  `json:"lane"`
+	Status   string  `json:"status"`
+	Reason   string  `json:"reason,omitempty"`
+	Requests int     `json:"requests"`
+	In       int64   `json:"in"`
+	Out      int64   `json:"out"`
+	USD      float64 `json:"usd"`
+}
+
+type Statement struct {
+	Pool  string             `json:"pool"`
+	From  time.Time          `json:"from"`
+	To    time.Time          `json:"to"`
+	Lines []Line             `json:"lines"`
+	Total map[string]float64 `json:"usd_by_status"`
+	// PayTo sums the paid lines per payout address; unclaimed nodes are keyed "node:<id>".
+	PayTo map[string]float64 `json:"pay_to"`
+}
+
+// BuildStatement turns work lines into what each provider is owed.
+// audits maps provider+"\x00"+model to an audit state; owners maps a node to
+// its claimed owner address and name.
+func BuildStatement(spec *PoolSpec, work []Work, from, to time.Time, audits map[string]string, owners map[string][2]string) Statement {
+	type key struct{ provider, model, lane, status, reason string }
+	acc := map[key]*Line{}
+	// A provider that failed spot checks for any model forfeits all its work
+	// in the statement, held or not: that is what makes a 1% check bite.
+	failed := map[string]bool{}
+	for k, st := range audits {
+		if st == "fail" {
+			p, _, _ := strings.Cut(k, "\x00")
+			failed[p] = true
+		}
+	}
+	holdFrom := to.AddDate(0, 0, -spec.HoldbackDays)
+	for _, w := range work {
+		ms, ok := spec.Models[w.Model]
+		k := key{provider: w.Provider, model: w.Model}
+		switch {
+		case !ok:
+			k.lane, k.status, k.reason = "-", statusForfeited, "not a standard model of this pool"
+		case w.Provider == "":
+			k.lane, k.status, k.reason = ms.lane(w), statusHeld, "node did not name the provider"
+		case w.Estimated:
+			k.lane, k.status, k.reason = ms.lane(w), statusHeld, "no usage in the response, tokens estimated"
+		case failed[w.Provider]:
+			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, "failed spot checks"
+		default:
+			k.lane = ms.lane(w)
+			switch st := audits[w.Provider+"\x00"+w.Model]; st {
+			case "pass":
+				k.status = statusPaid
+				if spec.HoldbackDays > 0 && !w.TS.Before(holdFrom) {
+					k.status, k.reason = statusHeld, fmt.Sprintf("holdback: last %d days", spec.HoldbackDays)
+				}
+			case "":
+				k.status, k.reason = statusHeld, "not spot-checked yet"
+			default:
+				k.status, k.reason = statusHeld, "spot checks: "+st
+			}
+		}
+		l := acc[k]
+		if l == nil {
+			o := owners[w.Provider]
+			l = &Line{Owner: o[0], Name: o[1], Provider: w.Provider, Model: w.Model, Lane: k.lane, Status: k.status, Reason: k.reason}
+			acc[k] = l
+		}
+		l.Requests++
+		l.In += w.In
+		l.Out += w.Out
+		if ok {
+			p := ms.Pay[k.lane]
+			l.USD += (float64(w.In)*p.In + float64(w.Out)*p.Out) / 1e6
+		}
+	}
+	st := Statement{Pool: spec.Name, From: from, To: to, Total: map[string]float64{}, PayTo: map[string]float64{}}
+	for _, l := range acc {
+		st.Lines = append(st.Lines, *l)
+		st.Total[l.Status] += l.USD
+		if l.Status == statusPaid {
+			who := l.Owner
+			if who == "" {
+				who = "node:" + l.Provider
+			}
+			st.PayTo[who] += l.USD
+		}
+	}
+	sort.Slice(st.Lines, func(i, j int) bool {
+		a, b := st.Lines[i], st.Lines[j]
+		if a.Status != b.Status {
+			return a.Status > b.Status // paid, held, forfeited
+		}
+		return a.USD > b.USD
+	})
+	return st
+}
+
+func fetchJSON(url string, v any) error {
+	c := &http.Client{Timeout: 15 * time.Second}
+	resp, err := c.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(v)
+}
+
+func payoutsCmd(args []string) error {
+	fs := flag.NewFlagSet("payouts", flag.ExitOnError)
+	data := fs.String("data", defaultDataDir(), "directory with work.jsonl")
+	specPath := fs.String("spec", "pool.json", "pool spec: standard models, pay per lane, fast bar")
+	node := fs.String("node", env("BITLLM_GW_UPSTREAM", "http://127.0.0.1:7778"), "the pool's own node, for /audits and /credits")
+	fromS := fs.String("from", "", "start date YYYY-MM-DD (UTC), default 7 days before -to")
+	toS := fs.String("to", "", "end date YYYY-MM-DD (UTC, exclusive), default today")
+	asJSON := fs.Bool("json", false, "print the statement as JSON")
+	fs.Parse(args)
+
+	to := time.Now().UTC().Truncate(24 * time.Hour)
+	if *toS != "" {
+		t, err := time.Parse(time.DateOnly, *toS)
+		if err != nil {
+			return fmt.Errorf("bad -to: %w", err)
+		}
+		to = t
+	}
+	from := to.AddDate(0, 0, -7)
+	if *fromS != "" {
+		t, err := time.Parse(time.DateOnly, *fromS)
+		if err != nil {
+			return fmt.Errorf("bad -from: %w", err)
+		}
+		from = t
+	}
+	spec, err := LoadSpec(*specPath)
+	if err != nil {
+		return err
+	}
+	work, err := ReadWork(filepath.Join(*data, "work.jsonl"), from, to)
+	if err != nil {
+		return err
+	}
+	base := strings.TrimSuffix(*node, "/")
+	audits := map[string]string{}
+	var ad auditDoc
+	if err := fetchJSON(base+"/audits", &ad); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: no audit states, every line is held:", err)
+	} else {
+		if !ad.Enabled {
+			fmt.Fprintln(os.Stderr, "warning: the pool's node runs without --audit, so nothing is spot-checked and every line is held")
+		}
+		for _, p := range ad.Peers {
+			audits[p.Peer+"\x00"+p.Model] = p.State
+		}
+	}
+	owners := map[string][2]string{}
+	var od ownerDoc
+	if err := fetchJSON(base+"/credits", &od); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: no owner table, paying by node id:", err)
+	}
+	for _, o := range od {
+		for _, n := range o.Nodes {
+			if o.Owner != "" {
+				owners[n.Node] = [2]string{o.Owner, o.Name}
+			}
+		}
+	}
+	st := BuildStatement(spec, work, from, to, audits, owners)
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(st)
+	}
+	fmt.Printf("pool %s, %s to %s (UTC), %d requests\n\n", st.Pool, from.Format(time.DateOnly), to.Format(time.DateOnly), len(work))
+	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "STATUS\tOWNER\tPROVIDER\tMODEL\tLANE\tREQ\tIN\tOUT\tUSD\tREASON")
+	for _, l := range st.Lines {
+		who := l.Name
+		if who == "" {
+			who = short(l.Owner)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%.4f\t%s\n", l.Status, who, short(l.Provider), l.Model, l.Lane, l.Requests, l.In, l.Out, l.USD, l.Reason)
+	}
+	tw.Flush()
+	fmt.Printf("\npaid %.4f  held %.4f  forfeited %.4f USD\n", st.Total[statusPaid], st.Total[statusHeld], st.Total[statusForfeited])
+	if len(st.PayTo) > 0 {
+		fmt.Println("\npay to:")
+		for who, usd := range st.PayTo {
+			fmt.Printf("  %s  %.4f USD\n", who, usd)
+		}
+	}
+	return nil
+}
+
+func short(s string) string {
+	if len(s) > 14 {
+		return s[:8] + "…" + s[len(s)-4:]
+	}
+	return s
+}

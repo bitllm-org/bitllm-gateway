@@ -53,9 +53,11 @@ const usageText = `usage:
   bitllm-gateway key revoke ID
   bitllm-gateway key list
   bitllm-gateway usage   [-days N]        tokens per key per day
+  bitllm-gateway payouts -spec pool.json [-from D -to D] [-json]
+                                           what each provider is owed, from work.jsonl
 
 Every command takes -data DIR (env BITLLM_GW_DATA, default ./data), where
-keys.json and usage.json live. Run "bitllm-gateway serve -h" for server flags.
+keys.json, usage.json and work.jsonl live. Run "bitllm-gateway serve -h" for server flags.
 `
 
 func main() {
@@ -71,6 +73,8 @@ func main() {
 		err = keyCmd(os.Args[2:])
 	case "usage":
 		err = usageCmd(os.Args[2:])
+	case "payouts":
+		err = payoutsCmd(os.Args[2:])
 	case "-h", "--help", "help":
 		fmt.Print(usageText)
 	default:
@@ -112,6 +116,12 @@ func serve(args []string) error {
 	}
 	g := NewGateway(Config{Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily},
 		keys, usage, NewProbes(*netURL, *ttl))
+	work, err := OpenWorkLog(filepath.Join(*data, "work.jsonl"))
+	if err != nil {
+		return err
+	}
+	defer work.Close()
+	g.work = work
 
 	srv := &http.Server{
 		Addr:              *listen,

@@ -28,6 +28,7 @@ type Gateway struct {
 	cfg    Config
 	auth   Authenticator
 	usage  *Usage
+	work   *WorkLog // nil: no work log
 	probes *Probes
 	proxy  *httputil.ReverseProxy
 	client *http.Client
@@ -282,11 +283,13 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	r.ContentLength = int64(len(body))
 
 	var m *meter
+	var provider string
 	proxy := *g.proxy
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		if resp.StatusCode/100 != 2 {
 			return nil // errors carry no usage and are not charged
 		}
+		provider = resp.Header.Get("X-Bitllm-Peer")
 		sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 		m = newMeter(resp.Body, sse, nil)
 		resp.Body = m
@@ -299,6 +302,14 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		in, out, est := m.tokens()
 		g.usage.Add(k.ID, in, out)
 		rec.In, rec.Out, rec.Estimated = in, out, est
+		rec.Provider = provider
+		if in+out > 0 {
+			wk := Work{TS: start.UTC(), Model: meta.Model, Provider: provider, In: in, Out: out,
+				Estimated: est, Stream: meta.Stream, Canceled: r.Context().Err() != nil}
+			wk.measure(start, m)
+			rec.TTFTms, rec.TokS = wk.TTFTms, wk.TokS
+			g.work.Add(wk)
+		}
 	} else {
 		g.usage.Add(k.ID, 0, 0)
 	}
@@ -382,10 +393,14 @@ type logRecord struct {
 	Estimated bool
 	Canceled  bool
 	LatencyMS int64
+	Provider  string
+	TTFTms    int64
+	TokS      float64
 }
 
 func (l logRecord) emit() {
 	logger.Info("request", "key", l.KeyID, "method", l.Method, "path", l.Path, "model", l.Model,
 		"stream", l.Stream, "status", l.Status, "in", l.In, "out", l.Out, "estimated", l.Estimated,
-		"canceled", l.Canceled, "latency_ms", l.LatencyMS)
+		"canceled", l.Canceled, "latency_ms", l.LatencyMS, "provider", l.Provider, "ttft_ms", l.TTFTms,
+		"tok_s", l.TokS)
 }

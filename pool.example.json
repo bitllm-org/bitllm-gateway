@@ -1,0 +1,16 @@
+{
+  "name": "pool-a",
+  "holdback_days": 14,
+  "models": {
+    "deepseek-v4.1-flash-1214-uncensored": {
+      "weights_sha256": "",
+      "quant": "fp8",
+      "engine": "vllm",
+      "pay_usd_per_m": {
+        "fast":    { "in": 0.08, "out": 0.32 },
+        "economy": { "in": 0.04, "out": 0.16 }
+      },
+      "fast": { "max_ttft_ms": 4000, "min_tok_s": 20 }
+    }
+  }
+}
