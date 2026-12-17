@@ -33,6 +33,9 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			if br := g.spec.Models[name].Brand; br != "" {
 				line += "  (served by " + br + ")"
 			}
+			if g.listedTEE(name) {
+				line += "  [TEE at the host; this gateway still sees the text]"
+			}
 			fmt.Fprintln(&b, line)
 		}
 		fmt.Fprintln(&b)

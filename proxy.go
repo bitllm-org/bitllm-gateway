@@ -221,6 +221,17 @@ func (g *Gateway) chargePaid(key, model string, freeLeft, in, cached, out int64)
 	g.billing.Charge(key, int64(float64(g.billing.CostAt(g.sellPrice(model), in, cached, out))*frac+0.5))
 }
 
+// listedTEE: a tee/ model the pool lists on purpose (verify "tee"). The
+// host serves it sealed in its TEE, but this gateway sees the request text
+// first; the usage page says so.
+func (g *Gateway) listedTEE(model string) bool {
+	if g.spec == nil {
+		return false
+	}
+	m := g.spec.Models[model]
+	return m != nil && m.Verify == "tee"
+}
+
 // sellPrice is what buyers pay for a model: the spec's price, else the
 // gateway's defaults.
 func (g *Gateway) sellPrice(model string) Price {
@@ -391,7 +402,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec.Model, rec.Stream = meta.Model, meta.Stream
-	if teeModel(meta.Model) {
+	if teeModel(meta.Model) && !g.listedTEE(meta.Model) {
 		apiError(w, r, http.StatusBadRequest, "invalid",
 			"tee/ models are not offered through the public gateway: the gateway would see the plaintext. Use your own node for end-to-end sealed requests")
 		return
@@ -637,7 +648,7 @@ func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusBadGateway, "upstream", fmt.Sprintf("the BitLLM node answered %d", resp.StatusCode))
 		return
 	}
-	out, err := filterModels(b, usable)
+	out, err := filterModels(b, usable, g.listedTEE)
 	if err != nil {
 		apiError(w, r, http.StatusBadGateway, "upstream", "the BitLLM node sent a model list this gateway cannot read")
 		return

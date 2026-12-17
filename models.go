@@ -101,7 +101,7 @@ func teeModel(id string) bool { return strings.HasPrefix(id, "tee/") }
 // filterModels rewrites an upstream /v1/models body, keeping only entries in
 // usable (all of them when usable is nil) and never tee/ models. Everything
 // else in the document is kept as is.
-func filterModels(body []byte, usable map[string]bool) ([]byte, error) {
+func filterModels(body []byte, usable map[string]bool, allowTEE func(string) bool) ([]byte, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, err
@@ -115,7 +115,7 @@ func filterModels(body []byte, usable map[string]bool) ([]byte, error) {
 		var m struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(raw, &m) != nil || teeModel(m.ID) {
+		if json.Unmarshal(raw, &m) != nil || (teeModel(m.ID) && (allowTEE == nil || !allowTEE(m.ID))) {
 			continue
 		}
 		if usable != nil && !usable[m.ID] {

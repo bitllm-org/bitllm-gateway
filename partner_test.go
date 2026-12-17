@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -41,5 +42,24 @@ func TestVerifyTiersAndHoldbackOverride(t *testing.T) {
 	st := BuildStatement(spec, work, to, map[string]string{"L\x00partner": "pass"}, nil, nil)
 	if st.PayTo["node:P"] != 2 || st.PayTo["node:L"] != 2 || st.Total[statusHeld] != 2 {
 		t.Fatalf("P %v L %v held %v: %+v", st.PayTo["node:P"], st.PayTo["node:L"], st.Total[statusHeld], st.Lines)
+	}
+}
+
+func TestListedTEEModel(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	if resp, _ := f.do("POST", chatURL, `{"model":"tee/secret"}`, f.bearer()); resp.StatusCode != 400 {
+		t.Fatalf("unlisted tee/: %d", resp.StatusCode)
+	}
+	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{"tee/secret": {Verify: "tee", Brand: "Phala"}, "good": {}}}
+	if resp, _ := f.do("POST", chatURL, `{"model":"tee/secret"}`, f.bearer()); resp.StatusCode != 200 {
+		t.Fatalf("listed tee/: %d", resp.StatusCode)
+	}
+	_, body := f.do("GET", "/v1/models", "", f.bearer())
+	if !strings.Contains(body, "tee/secret") {
+		t.Fatalf("listed tee/ missing from models: %s", body)
+	}
+	_, page := f.do("GET", "/", "", nil)
+	if !strings.Contains(page, "gateway still sees the text") {
+		t.Fatalf("usage page does not say the gateway sees the text")
 	}
 }
