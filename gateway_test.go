@@ -293,7 +293,13 @@ func TestAuth(t *testing.T) {
 
 func TestOnlyAPIRoutes(t *testing.T) {
 	f := newFixture(t, Config{}, nil)
-	for _, p := range []string{"/", "/account", "/members", "/credits", "/v1/foo"} {
+	// "/" is the gateway's own usage page, never the node's dashboard.
+	hits := f.up.hits.Load()
+	if resp, body := f.do("GET", "/", "", nil); resp.StatusCode != 200 || !strings.Contains(body, "POST") ||
+		!strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") || f.up.hits.Load() != hits {
+		t.Fatalf("/: %d %q", resp.StatusCode, body)
+	}
+	for _, p := range []string{"/index.html", "/account", "/members", "/credits", "/v1/foo"} {
 		resp, body := f.do("GET", p, "", f.bearer())
 		if resp.StatusCode != 404 {
 			t.Fatalf("%s: %d", p, resp.StatusCode)
@@ -656,5 +662,21 @@ func TestWorkLogRecordsProviderAndTiming(t *testing.T) {
 	}
 	if ws[1].Provider != "" || ws[1].TTFTms != 0 || ws[1].Stream {
 		t.Fatalf("bad non-stream line %+v", ws[1])
+	}
+}
+
+func TestSpecLimitsModels(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	f.gw.spec = &PoolSpec{Models: map[string]*ModelSpec{"good": {}}}
+	resp, body := f.do("GET", "/v1/models", "", f.bearer())
+	if resp.StatusCode != 200 || !strings.Contains(body, `"good"`) || strings.Contains(body, "busy-one") {
+		t.Fatalf("models %d %s", resp.StatusCode, body)
+	}
+	resp, body = f.do("POST", chatURL, `{"model":"broken"}`, f.bearer())
+	if resp.StatusCode != 400 || !strings.Contains(body, "not offered by this pool") {
+		t.Fatalf("non-standard model: %d %s", resp.StatusCode, body)
+	}
+	if resp, _ := f.do("POST", chatURL, `{"model":"good"}`, f.bearer()); resp.StatusCode != 200 {
+		t.Fatalf("standard model: %d", resp.StatusCode)
 	}
 }

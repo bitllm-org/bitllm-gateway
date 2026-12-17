@@ -107,6 +107,7 @@ func serve(args []string) error {
 	openSignup := fs.Bool("signup", false, "let anyone get a key with POST /keys (one per IP per day)")
 	ipHeader := fs.String("client-ip-header", "", "take the client IP from this header, e.g. CF-Connecting-IP behind a Cloudflare tunnel")
 	freePoolF := fs.Int64("free-pool", 0, "free tokens per UTC day for all keys together; 0 = no shared cap")
+	specF := fs.String("spec", env("BITLLM_GW_SPEC", ""), "pool spec (see pool.example.json): offer only its standard models; empty = every model the node offers")
 	fs.Parse(args)
 
 	u, err := url.Parse(*upstream)
@@ -130,6 +131,13 @@ func serve(args []string) error {
 		g.signup = NewSignup(filepath.Join(*data, "keys.json"), *ipHeader)
 	}
 	g.free = &freePool{limit: *freePoolF}
+	if *specF != "" {
+		spec, err := LoadSpec(*specF)
+		if err != nil {
+			return err
+		}
+		g.spec = spec
+	}
 	work, err := OpenWorkLog(filepath.Join(*data, "work.jsonl"))
 	if err != nil {
 		return err

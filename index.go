@@ -1,0 +1,53 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+)
+
+// serveIndex is the plain-text page at /: how to use this gateway, for a
+// person or an agent reading it.
+func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
+	base := "https://" + r.Host
+	if r.TLS == nil && strings.HasPrefix(r.Host, "127.0.0.1") {
+		base = "http://" + r.Host
+	}
+	var models []string
+	if g.spec != nil {
+		for name := range g.spec.Models {
+			models = append(models, name)
+		}
+		sort.Strings(models)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "BitLLM pool gateway\n===================\n\n")
+	fmt.Fprintf(&b, "Open-weight models served by independent hardware on the BitLLM network (https://bitllm.org).\n")
+	fmt.Fprintf(&b, "OpenAI- and Anthropic-compatible. No account, no email: get a key, pay in USDC if you need more.\n\n")
+	if len(models) > 0 {
+		fmt.Fprintf(&b, "Models: %s\n\n", strings.Join(models, ", "))
+	}
+	fmt.Fprintf(&b, "1. Get a key (one per address per day, shown once):\n\n    curl -X POST %s/keys\n\n", base)
+	_, daily := g.limits(&Key{})
+	fmt.Fprintf(&b, "   Each key has %d free tokens per UTC day.\n\n", daily)
+	fmt.Fprintf(&b, "2. Use it.\n\n   Claude Code:\n    ANTHROPIC_BASE_URL=%s ANTHROPIC_AUTH_TOKEN=<key> ANTHROPIC_MODEL=<model> claude\n\n", base)
+	fmt.Fprintf(&b, "   OpenAI clients: base URL %s/v1, API key <key>.\n\n", base)
+	if bl := g.billing; bl != nil {
+		chains := make([]string, 0, len(bl.chains))
+		for n := range bl.chains {
+			chains = append(chains, n)
+		}
+		sort.Strings(chains)
+		fmt.Fprintf(&b, "3. Prepay for more (USDC on %s):\n\n", strings.Join(chains, ", "))
+		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"base\"}' %s/billing/invoice\n\n", base)
+		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one transfer, from any wallet or exchange. It is credited\n")
+		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n", base)
+		fmt.Fprintf(&b, "   Price per million tokens past the free allowance: input $%g, cached input $%g, output $%g.\n\n", bl.PriceIn, bl.PriceCached, bl.PriceOut)
+	}
+	fmt.Fprintf(&b, "Privacy: this gateway and the host that answers can read your requests. The gateway logs only\n")
+	fmt.Fprintf(&b, "metadata (key id, model, token counts, timing), never prompts or answers. For privacy or volume,\n")
+	fmt.Fprintf(&b, "run your own node: https://bitllm.org\n")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	fmt.Fprint(w, b.String())
+}

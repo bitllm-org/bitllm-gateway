@@ -30,9 +30,10 @@ type Gateway struct {
 	cfg     Config
 	auth    Authenticator
 	usage   *Usage
-	work    *WorkLog // nil: no work log
-	billing *Billing // nil: free only
-	signup  *Signup  // nil: keys only by hand
+	work    *WorkLog  // nil: no work log
+	billing *Billing  // nil: free only
+	signup  *Signup   // nil: keys only by hand
+	spec    *PoolSpec // nil: every model the node offers; set: only the pool's standard models
 	free    *freePool
 	probes  *Probes
 	proxy   *httputil.ReverseProxy
@@ -89,6 +90,7 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", g.health)
+	mux.HandleFunc("GET /{$}", g.serveIndex)
 	mux.HandleFunc("/keys", g.serveSignup)
 	mux.HandleFunc("/billing", g.serveBilling)
 	mux.HandleFunc("/billing/", g.serveBilling)
@@ -318,6 +320,11 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			"tee/ models are not offered through the public gateway: the gateway would see the plaintext. Use your own node for end-to-end sealed requests")
 		return
 	}
+	if g.spec != nil && g.spec.Models[meta.Model] == nil {
+		apiError(w, r, http.StatusBadRequest, "invalid",
+			fmt.Sprintf("model %q is not offered by this pool; GET /v1/models lists what is. Every model on the network is reachable from your own node: https://bitllm.org", meta.Model))
+		return
+	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 
@@ -362,6 +369,15 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 // models serves /v1/models from the upstream, filtered by the public probe.
 func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
 	usable := g.probes.Usable(r.Context())
+	if g.spec != nil {
+		std := map[string]bool{}
+		for name := range g.spec.Models {
+			if usable == nil || usable[name] {
+				std[name] = true
+			}
+		}
+		usable = std
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	u := *g.cfg.Upstream
