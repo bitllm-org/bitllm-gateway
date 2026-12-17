@@ -727,7 +727,7 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"refund": rf.ID, "usd": float64(rf.Units) / 1e6, "chain": rf.Chain, "to": rf.Address,
-			"note": "Your unused balance is set aside for you and paid by hand from the pool wallet, usually within a day. This is the pool's promise, not a guarantee enforced by a contract."})
+			"note": "Your unused balance is set aside for you and sent from the pool wallet automatically, usually within an hour. This is the pool's promise, not a guarantee enforced by a contract."})
 	case r.Method == "GET" && r.URL.Path == "/billing":
 		b.mu.Lock()
 		bal := b.st.Balances[k.ID]
@@ -752,8 +752,8 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 }
 
 // RequestRefund moves a key's unused balance (not held by requests in
-// flight) into a refund to address on chain. It is a promise: a person
-// pays it from the pool wallet. Paying back to the address a top-up came
+// flight) into a refund to address on chain. It is a promise: the
+// hourly settle run pays it from the pool wallet. Paying back to the address a top-up came
 // from would often reach an exchange's hot wallet, not the buyer.
 func (b *Billing) RequestRefund(key, chain, address string) (*Refund, error) {
 	address = strings.ToLower(strings.TrimSpace(address))

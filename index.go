@@ -87,7 +87,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small.\n", bl.MaxBalance/1e6)
 		}
 		fmt.Fprintf(&b, "   Unused balance back: POST %s/billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"base\"}.\n", base)
-		fmt.Fprintf(&b, "   Paid by hand within about a day; a promise of this pool, not a contract guarantee.\n\n")
+		fmt.Fprintf(&b, "   Sent automatically, usually within an hour; a promise of this pool, not a contract guarantee.\n\n")
 	}
 	fmt.Fprintf(&b, "Selling tokens: any BitLLM host can join by itself, no contract: https://github.com/bitllm-org/bitllm-gateway/blob/main/PROVIDERS.md\n\n")
 	fmt.Fprintf(&b, "Privacy: this gateway and the host that answers can read your requests. The gateway logs only\n")

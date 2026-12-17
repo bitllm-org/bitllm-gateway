@@ -760,10 +760,11 @@ func (g *Gateway) unreserve(key, ip string, n int64) {
 
 // models serves /v1/models from the upstream, filtered by the public probe.
 func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
-	usable := g.probes.Usable(r.Context())
-	if g.sp() != nil {
+	probed := g.probes.Usable(r.Context())
+	usable, sp := probed, g.sp()
+	if sp != nil {
 		std := map[string]bool{}
-		for name := range g.sp().Models {
+		for name := range sp.Models {
 			if usable == nil || usable[name] {
 				std[name] = true
 			}
@@ -790,8 +791,8 @@ func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := filterModels(b, usable, g.listedTEE)
-	if err == nil && g.sp() != nil && len(g.sp().Routes) > 0 {
-		out, err = addRoutes(out, g.sp().Routes)
+	if err == nil && sp != nil && len(sp.Routes) > 0 {
+		out, err = addRoutes(out, b, sp, probed)
 	}
 	if err != nil {
 		apiError(w, r, http.StatusBadGateway, "upstream", "the BitLLM node sent a model list this gateway cannot read")

@@ -130,8 +130,10 @@ func filterModels(body []byte, usable map[string]bool, allowTEE func(string) boo
 
 // addRoutes lists each route (a buyer-facing model served by several
 // providers) as a model, shaped like the first of its providers that is
-// listed, so OpenAI and Anthropic clients read it like any other.
-func addRoutes(body []byte, routes map[string][]string) ([]byte, error) {
+// listed, so OpenAI and Anthropic clients read it like any other. full is the
+// node's own list: a provider's offer is named model@node here, while the
+// network, and the public probe, know it by the plain model name.
+func addRoutes(body, full []byte, sp *PoolSpec, probed map[string]bool) ([]byte, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, err
@@ -140,23 +142,38 @@ func addRoutes(body []byte, routes map[string][]string) ([]byte, error) {
 	if err := json.Unmarshal(doc["data"], &data); err != nil {
 		return nil, err
 	}
-	byID := map[string]json.RawMessage{}
-	for _, raw := range data {
-		var m struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(raw, &m) == nil {
-			byID[m.ID] = raw
-		}
+	var all struct {
+		Data []json.RawMessage `json:"data"`
 	}
-	names := make([]string, 0, len(routes))
-	for n := range routes {
-		names = append(names, n)
+	if err := json.Unmarshal(full, &all); err != nil {
+		return nil, err
+	}
+	index := func(list []json.RawMessage) map[string]json.RawMessage {
+		out := map[string]json.RawMessage{}
+		for _, raw := range list {
+			var m struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(raw, &m) == nil {
+				out[m.ID] = raw
+			}
+		}
+		return out
+	}
+	byID, network := index(data), index(all.Data)
+	names := make([]string, 0, len(sp.Routes))
+	for n := range sp.Routes {
+		if byID[n] == nil { // else listed already, as a model of the pool
+			names = append(names, n)
+		}
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		for _, c := range routes[name] {
+		for _, c := range sp.Routes[name] {
 			raw, ok := byID[c]
+			if ms := sp.Models[c]; !ok && ms != nil && ms.NetModel != "" && (probed == nil || probed[ms.NetModel]) {
+				raw, ok = network[ms.NetModel]
+			}
 			if !ok {
 				continue
 			}

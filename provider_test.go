@@ -82,6 +82,10 @@ func TestSelfServiceProvider(t *testing.T) {
 	if o := ob.List()[0]; o.Checked == nil || o.Checked.Revision != "abc123" {
 		t.Fatalf("weights not resolved: %+v", o.Checked)
 	}
+	// buyers find it in the model list, once, under the network's name
+	if _, body := f.do("GET", "/v1/models", "", f.bearer()); strings.Count(body, `"id":"good"`) != 1 || strings.Contains(body, "broken") {
+		t.Fatalf("offered model in /v1/models: %s", body)
+	}
 	// a paying buyer who asks for acme reaches acme's node at acme's price
 	setBalance(f, 1_000_000)
 	resp, _ := f.do("POST", chatURL, `{"model":"good","provider":{"only":["acme"]}}`, f.bearer())
@@ -214,5 +218,32 @@ func TestOfferTrustTiers(t *testing.T) {
 	st := BuildStatement(sp, work, to, nil, nil, nil)
 	if st.PayTo["node:B"] != 1 || st.PayTo["node:C"] != 1 || st.Total[statusHeld] != 1 {
 		t.Fatalf("B %v C %v held %v: %+v", st.PayTo["node:B"], st.PayTo["node:C"], st.Total[statusHeld], st.Lines)
+	}
+}
+
+// A provider's model the pool itself does not run must be in /v1/models, or
+// buyers' clients never find it; not when the public probe shows it failed.
+func TestOfferedModelListed(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	_, key, _ := ed25519.GenerateKey(nil)
+	base := &PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true}}}
+	var offers []*Offer
+	for _, m := range []string{"broken", "tee/secret"} {
+		offers = append(offers, signedOffer(key, m, Price{In: 3, Out: 9}, "acme", time.Now()))
+	}
+	f.gw.setSpec(withOffers(base, offers))
+	_, body := f.do("GET", "/v1/models", "", f.bearer())
+	for _, m := range []string{"good", "broken", "tee/secret"} {
+		if strings.Count(body, `"id":"`+m+`"`) != 1 {
+			t.Fatalf("%s missing or doubled: %s", m, body)
+		}
+	}
+	if strings.Contains(body, "@") || strings.Contains(body, "busy-one") {
+		t.Fatalf("unexpected models: %s", body)
+	}
+	var full = []byte(`{"data":[{"id":"broken"},{"id":"good"}]}`)
+	out, err := addRoutes([]byte(`{"data":[{"id":"good"}]}`), full, f.gw.sp(), map[string]bool{"good": true})
+	if err != nil || strings.Contains(string(out), "broken") {
+		t.Fatalf("a model the probe shows failed is listed: %s %v", out, err)
 	}
 }

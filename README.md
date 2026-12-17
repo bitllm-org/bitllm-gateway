@@ -185,7 +185,7 @@ tokens per second). Rules:
   a little on every request (a coarser quant, a cut context) if getting caught costs far more than
   the one checked request.
 - Payout address = the node's claimed owner (`GET /credits`); unclaimed nodes are listed by node id.
-- No money moves: the statement is what a person pays out by hand.
+- `payouts` moves no money: it prints the statement. `settle -payouts` pays it from the pool wallet.
 
 ## Crypto prepayment (no company, no card)
 
