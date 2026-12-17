@@ -15,15 +15,18 @@ func TestGuardBridge(t *testing.T) {
 	now := time.Now().UTC()
 	wl.Add(Work{TS: now.Add(-2 * time.Minute), Key: f.keyID, Model: "m", In: 10, Out: 10})
 	wl.Close()
-	b := &GuardBridge{PoolNode: "POOL", WorkLog: filepath.Join(f.dir, "work.jsonl"), Keys: keys, Window: 15 * time.Minute, Suspend: time.Hour}
+	b := &GuardBridge{PoolNode: "POOL", WorkLog: filepath.Join(f.dir, "work.jsonl"), Keys: keys, Window: 15 * time.Minute, Suspend: time.Hour, MinConf: 0.65}
+	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "ban", Category: "fraud_malware", Confidence: 0.5}); got != "" {
+		t.Fatalf("below the guard's bar: %q", got)
+	}
 
-	if got := b.handle(guardVerdict{TS: now, Node: "OTHER", Verdict: "ban"}); got != "" {
+	if got := b.handle(guardVerdict{TS: now, Node: "OTHER", Verdict: "ban", Confidence: 0.9}); got != "" {
 		t.Fatalf("other node: %q", got)
 	}
 	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "gray"}); got != "" {
 		t.Fatalf("gray: %q", got)
 	}
-	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "ban", Category: "fraud_malware", Reason: "phishing kit"}); got != "suspended:"+f.keyID {
+	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "ban", Confidence: 0.9, Category: "fraud_malware", Reason: "phishing kit"}); got != "suspended:"+f.keyID {
 		t.Fatalf("first ban: %q", got)
 	}
 	f.gw.auth.(*KeyStore).checked = time.Time{}
@@ -31,7 +34,7 @@ func TestGuardBridge(t *testing.T) {
 	if resp.StatusCode != 403 || !strings.Contains(body, "suspended") || !strings.Contains(body, "phishing") {
 		t.Fatalf("suspended key: %d %s", resp.StatusCode, body)
 	}
-	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "ban", Category: "fraud_malware"}); got != "revoked:"+f.keyID {
+	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "ban", Confidence: 0.9, Category: "fraud_malware"}); got != "revoked:"+f.keyID {
 		t.Fatalf("second ban: %q", got)
 	}
 	f.gw.auth.(*KeyStore).checked = time.Time{}
@@ -43,7 +46,7 @@ func TestGuardBridge(t *testing.T) {
 	later := now.Add(time.Hour)
 	wl.Add(Work{TS: later.Add(-time.Minute), Key: other.ID, Model: "m", In: 1})
 	wl.Close()
-	if got := b.handle(guardVerdict{TS: later, Node: "POOL", Verdict: "ban", Category: "minor_sexual"}); got != "revoked:"+other.ID {
+	if got := b.handle(guardVerdict{TS: later, Node: "POOL", Verdict: "ban", Confidence: 0.9, Category: "minor_sexual"}); got != "revoked:"+other.ID {
 		t.Fatalf("red line: %q", got)
 	}
 	_ = otherTok
@@ -55,7 +58,7 @@ func TestGuardBridge(t *testing.T) {
 	wl.Add(Work{TS: t2.Add(-time.Minute), Key: k3.ID, In: 1})
 	wl.Add(Work{TS: t2.Add(-2 * time.Minute), Key: k4.ID, In: 1})
 	wl.Close()
-	if got := b.handle(guardVerdict{TS: t2, Node: "POOL", Verdict: "ban", Category: "fraud_malware"}); got != "ambiguous" {
+	if got := b.handle(guardVerdict{TS: t2, Node: "POOL", Verdict: "ban", Confidence: 0.9, Category: "fraud_malware"}); got != "ambiguous" {
 		t.Fatalf("two keys: %q", got)
 	}
 }

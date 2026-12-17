@@ -210,7 +210,7 @@ func serve(args []string) error {
 	go func() { errc <- srv.ListenAndServe() }()
 	if *guardF != "" && *poolNode != "" {
 		gb := &GuardBridge{Verdicts: *guardF, PoolNode: *poolNode, WorkLog: filepath.Join(*data, "work.jsonl"),
-			Keys: filepath.Join(*data, "keys.json"), Window: 15 * time.Minute, Suspend: time.Hour}
+			Keys: filepath.Join(*data, "keys.json"), Window: 15 * time.Minute, Suspend: time.Hour, MinConf: 0.65}
 		go gb.Run(ctx)
 		logger.Info("following guard verdicts", "file", *guardF, "pool_node", *poolNode)
 	}

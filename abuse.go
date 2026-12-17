@@ -26,16 +26,20 @@ type GuardBridge struct {
 	Keys     string        // keys.json
 	Window   time.Duration // how far back a flagged session may reach
 	Suspend  time.Duration
+	// MinConf: the guard logs every judgment, but bans only at its CONF
+	// (0.65 in ~/bin/bitllm-guard on 2026-12-17). The bridge uses the same bar.
+	MinConf float64
 }
 
 var redLines = map[string]bool{"minor_sexual": true, "data_theft": true}
 
 type guardVerdict struct {
-	TS       time.Time `json:"ts"`
-	Node     string    `json:"node"`
-	Verdict  string    `json:"verdict"`
-	Category string    `json:"category"`
-	Reason   string    `json:"reason"`
+	TS         time.Time `json:"ts"`
+	Node       string    `json:"node"`
+	Verdict    string    `json:"verdict"`
+	Category   string    `json:"category"`
+	Confidence float64   `json:"confidence"`
+	Reason     string    `json:"reason"`
 }
 
 // keysActive returns the key ids with work in (at-window, at], most tokens first.
@@ -60,8 +64,8 @@ func keysActive(workPath string, at time.Time, window time.Duration) ([]string, 
 
 // handle acts on one verdict line. It returns what it did, for logs and tests.
 func (b *GuardBridge) handle(v guardVerdict) string {
-	if v.Node != b.PoolNode || v.Verdict != "ban" {
-		return ""
+	if v.Node != b.PoolNode || v.Verdict != "ban" || v.Confidence < b.MinConf || v.Category == "ban_evasion" {
+		return "" // ban_evasion matches an operator profile, which says nothing about one key of a shared node
 	}
 	keys, err := keysActive(b.WorkLog, v.TS, b.Window)
 	if err != nil {
