@@ -27,10 +27,11 @@ type Billing struct {
 	path    string
 	address string // lowercase 0x hex
 	chains  map[string]ChainCfg
-	// PriceIn / PriceOut: what paid usage costs, USD per million tokens.
-	PriceIn, PriceOut float64
-	client            *http.Client
-	now               func() time.Time
+	// PriceIn / PriceCached / PriceOut: what paid usage costs, USD per
+	// million tokens. Cached is input served from the prefix cache.
+	PriceIn, PriceCached, PriceOut float64
+	client                         *http.Client
+	now                            func() time.Time
 
 	mu sync.Mutex
 	st billingState
@@ -86,12 +87,12 @@ const (
 	transferSig  = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 )
 
-func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceOut float64) (*Billing, error) {
+func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, priceOut float64) (*Billing, error) {
 	address = strings.ToLower(strings.TrimSpace(address))
 	if len(address) != 42 || !strings.HasPrefix(address, "0x") {
 		return nil, fmt.Errorf("bad pay-to address %q", address)
 	}
-	b := &Billing{path: path, address: address, chains: map[string]ChainCfg{}, PriceIn: priceIn, PriceOut: priceOut,
+	b := &Billing{path: path, address: address, chains: map[string]ChainCfg{}, PriceIn: priceIn, PriceCached: priceCached, PriceOut: priceOut,
 		client: &http.Client{Timeout: 20 * time.Second}, now: time.Now}
 	for _, c := range chains {
 		c.Token = strings.ToLower(c.Token)
@@ -132,9 +133,11 @@ func (b *Billing) Balance(key string) int64 {
 	return b.st.Balances[key]
 }
 
-// Cost is what a request costs in micro-USD.
-func (b *Billing) Cost(in, out int64) int64 {
-	return int64((float64(in)*b.PriceIn + float64(out)*b.PriceOut) + 0.5) // USD/M * tokens = micro-USD
+// Cost is what a request costs in micro-USD. cached is the part of in that
+// came from the prefix cache.
+func (b *Billing) Cost(in, cached, out int64) int64 {
+	cached = min(max(cached, 0), in)
+	return int64(float64(in-cached)*b.PriceIn + float64(cached)*b.PriceCached + float64(out)*b.PriceOut + 0.5) // USD/M * tokens = micro-USD
 }
 
 // Charge takes micro-USD from a key. A balance may go below zero by at most
@@ -362,7 +365,7 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 			chains = append(chains, n)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"balance_usd": float64(bal) / 1e6, "invoices": open,
-			"price_usd_per_m": map[string]float64{"in": b.PriceIn, "out": b.PriceOut}, "chains": chains})
+			"price_usd_per_m": map[string]float64{"in": b.PriceIn, "cached_in": b.PriceCached, "out": b.PriceOut}, "chains": chains})
 	default:
 		apiError(w, r, http.StatusNotFound, "not_found", "GET /billing or POST /billing/invoice")
 	}

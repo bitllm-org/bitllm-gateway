@@ -4,13 +4,24 @@
   "models": {
     "deepseek-v4.1-flash-1214-uncensored": {
       "weights_sha256": "",
-      "quant": "fp8",
+      "quant": "fp8 (fp4 experts, block 32, ue8m0)",
       "engine": "vllm",
       "pay_usd_per_m": {
-        "fast":    { "in": 0.08, "out": 0.32 },
-        "economy": { "in": 0.04, "out": 0.16 }
+        "fast": {
+          "in": 0.024,
+          "cached_in": 0.0064,
+          "out": 0.32
+        },
+        "economy": {
+          "in": 0.012,
+          "cached_in": 0.0032,
+          "out": 0.16
+        }
       },
-      "fast": { "max_ttft_ms": 4000, "min_tok_s": 20 }
+      "fast": {
+        "max_ttft_ms": 4000,
+        "min_tok_s": 20
+      }
     }
   }
 }

@@ -49,7 +49,7 @@ func newTestBilling(t *testing.T, dir string) (*Billing, *fakeChain) {
 	srv := httptest.NewServer(http.HandlerFunc(fc.serve))
 	t.Cleanup(srv.Close)
 	b, err := OpenBilling(filepath.Join(dir, "billing.json"), testPayTo,
-		[]ChainCfg{{Name: "base", RPC: srv.URL, Token: "0xtoken", Symbol: "USDC", Confirmations: 5}}, 1, 4)
+		[]ChainCfg{{Name: "base", RPC: srv.URL, Token: "0xtoken", Symbol: "USDC", Confirmations: 5}}, 1, 0.25, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestInvoicePaid(t *testing.T) {
 	// the same logs again are not counted twice; state survives a reopen
 	fc.head = 1100
 	b.scan(context.Background(), b.chains["base"])
-	b2, err := OpenBilling(filepath.Join(dir, "billing.json"), testPayTo, nil, 1, 4)
+	b2, err := OpenBilling(filepath.Join(dir, "billing.json"), testPayTo, nil, 1, 0.25, 4)
 	if err != nil || b2.Balance("k1") != inv.Units {
 		t.Fatalf("after rescan and reopen: %d %v", b2.Balance("k1"), err)
 	}
@@ -130,4 +130,18 @@ func TestPaidPastFreeCap(t *testing.T) {
 		t.Fatalf("billing without key: %d", resp.StatusCode)
 	}
 	_ = io.Discard
+}
+
+func TestCachedInputIsCheaper(t *testing.T) {
+	b, _ := newTestBilling(t, t.TempDir())
+	// 1000 in (800 cached), 100 out: 200*1 + 800*0.25 + 100*4 = 800 micro-USD
+	if got := b.Cost(1000, 800, 100); got != 800 {
+		t.Fatalf("cost %d, want 800", got)
+	}
+	m := newMeter(io.NopCloser(strings.NewReader(`{"usage":{"prompt_tokens":1000,"completion_tokens":100,"prompt_tokens_details":{"cached_tokens":800}}}`)), false, nil)
+	io.ReadAll(m)
+	m.Close()
+	if m.cached != 800 || m.in != 1000 {
+		t.Fatalf("meter cached %d in %d", m.cached, m.in)
+	}
 }

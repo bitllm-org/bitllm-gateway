@@ -156,7 +156,7 @@ func (g *Gateway) authenticate(r *http.Request) (*Key, bool) {
 }
 
 // chargePaid bills the part of a request that went past the free daily cap.
-func (g *Gateway) chargePaid(key string, daily, usedBefore, in, out int64) {
+func (g *Gateway) chargePaid(key string, daily, usedBefore, in, cached, out int64) {
 	if g.billing == nil || in+out == 0 {
 		return
 	}
@@ -165,7 +165,7 @@ func (g *Gateway) chargePaid(key string, daily, usedBefore, in, out int64) {
 		return
 	}
 	frac := float64(over) / float64(in+out)
-	g.billing.Charge(key, int64(float64(g.billing.Cost(in, out))*frac+0.5))
+	g.billing.Charge(key, int64(float64(g.billing.Cost(in, cached, out))*frac+0.5))
 }
 
 func (g *Gateway) limits(k *Key) (int, int64) {
@@ -329,11 +329,11 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		m.Close() // idempotent; makes sure the tail is parsed
 		in, out, est := m.tokens()
 		g.usage.Add(k.ID, in, out)
-		g.chargePaid(k.ID, daily, usedBefore, in, out)
+		g.chargePaid(k.ID, daily, usedBefore, in, m.cached, out)
 		rec.In, rec.Out, rec.Estimated = in, out, est
 		rec.Provider = provider
 		if in+out > 0 {
-			wk := Work{TS: start.UTC(), Model: meta.Model, Provider: provider, In: in, Out: out,
+			wk := Work{TS: start.UTC(), Model: meta.Model, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
 				Estimated: est, Stream: meta.Stream, Canceled: r.Context().Err() != nil}
 			wk.measure(start, m)
 			rec.TTFTms, rec.TokS = wk.TTFTms, wk.TokS

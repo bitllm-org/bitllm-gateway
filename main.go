@@ -100,7 +100,8 @@ func serve(args []string) error {
 	data := fs.String("data", defaultDataDir(), "directory for keys.json and usage.json")
 	payTo := fs.String("pay-to", env("BITLLM_GW_PAY_TO", ""), "EVM address that receives USDC prepayments; empty = free only (env BITLLM_GW_PAY_TO)")
 	chainsF := fs.String("chains", env("BITLLM_GW_CHAINS", "ethereum,arbitrum,base"), "chains to accept USDC on")
-	priceIn := fs.Float64("price-in", 0.10, "paid usage: USD per million input tokens")
+	priceIn := fs.Float64("price-in", 0.03, "paid usage: USD per million input tokens")
+	priceCached := fs.Float64("price-cached", 0.008, "paid usage: USD per million input tokens served from the prefix cache")
 	priceOut := fs.Float64("price-out", 0.40, "paid usage: USD per million output tokens")
 	paidConc := fs.Int("paid-concurrent", 8, "concurrent requests for a key with a positive balance")
 	fs.Parse(args)
@@ -147,13 +148,13 @@ func serve(args []string) error {
 				}
 			}
 		}
-		b, err := OpenBilling(filepath.Join(*data, "billing.json"), *payTo, cs, *priceIn, *priceOut)
+		b, err := OpenBilling(filepath.Join(*data, "billing.json"), *payTo, cs, *priceIn, *priceCached, *priceOut)
 		if err != nil {
 			return err
 		}
 		g.billing = b
 		go b.Watch(ctx, 30*time.Second)
-		logger.Info("taking USDC prepayments", "pay_to", *payTo, "chains", *chainsF, "price_in", *priceIn, "price_out", *priceOut)
+		logger.Info("taking USDC prepayments", "pay_to", *payTo, "chains", *chainsF, "price_in", *priceIn, "price_cached", *priceCached, "price_out", *priceOut)
 	}
 	go func() {
 		t := time.NewTicker(5 * time.Second)

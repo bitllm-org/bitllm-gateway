@@ -16,6 +16,7 @@ type Work struct {
 	Model     string    `json:"model"`
 	Provider  string    `json:"provider"` // node peer id from X-Bitllm-Peer; "" if the node did not say
 	In        int64     `json:"in"`
+	Cached    int64     `json:"cached,omitempty"` // part of In from the prefix cache
 	Out       int64     `json:"out"`
 	Estimated bool      `json:"estimated,omitempty"` // no usage in the response: tokens guessed from size
 	Stream    bool      `json:"stream"`

@@ -17,6 +17,9 @@ type usageFields struct {
 	OutputTokens     int64 `json:"output_tokens"`
 	CacheCreation    int64 `json:"cache_creation_input_tokens"`
 	CacheRead        int64 `json:"cache_read_input_tokens"`
+	PromptDetails    *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
 }
 
 // usageDoc matches a non-streamed response of either API, an OpenAI stream
@@ -47,6 +50,7 @@ type meter struct {
 
 	reported bool
 	in, out  int64
+	cached   int64 // part of in served from the prefix cache
 	onClose  func(*meter)
 	closed   bool
 
@@ -147,6 +151,11 @@ func (m *meter) take(u *usageFields) {
 	m.reported = true
 	m.in = max(m.in, u.PromptTokens+u.InputTokens+u.CacheCreation+u.CacheRead)
 	m.out = max(m.out, u.CompletionTokens+u.OutputTokens)
+	c := u.CacheRead
+	if u.PromptDetails != nil {
+		c += u.PromptDetails.CachedTokens
+	}
+	m.cached = max(m.cached, c)
 }
 
 func (m *meter) finish() {

@@ -39,8 +39,9 @@ type ModelSpec struct {
 }
 
 type Price struct {
-	In  float64 `json:"in"`
-	Out float64 `json:"out"`
+	In     float64 `json:"in"`
+	Cached float64 `json:"cached_in"` // input served from the prefix cache
+	Out    float64 `json:"out"`
 }
 
 // FastBar: a streamed request counts as fast when its first token came within
@@ -186,7 +187,8 @@ func BuildStatement(spec *PoolSpec, work []Work, from, to time.Time, audits map[
 		l.Out += w.Out
 		if ok {
 			p := ms.Pay[k.lane]
-			l.USD += (float64(w.In)*p.In + float64(w.Out)*p.Out) / 1e6
+			c := min(w.Cached, w.In)
+			l.USD += (float64(w.In-c)*p.In + float64(c)*p.Cached + float64(w.Out)*p.Out) / 1e6
 		}
 	}
 	st := Statement{Pool: spec.Name, From: from, To: to, Total: map[string]float64{}, PayTo: map[string]float64{}}
