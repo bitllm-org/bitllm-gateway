@@ -8,14 +8,14 @@
       "engine": "vllm",
       "pay_usd_per_m": {
         "fast": {
-          "in": 0.024,
-          "cached_in": 0.0064,
-          "out": 0.32
-        },
-        "economy": {
           "in": 0.012,
           "cached_in": 0.0032,
           "out": 0.16
+        },
+        "economy": {
+          "in": 0.006,
+          "cached_in": 0.0016,
+          "out": 0.08
         }
       },
       "fast": {
