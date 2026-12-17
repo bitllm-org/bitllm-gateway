@@ -75,7 +75,12 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "3. Prepay for more (USDC on %s; the pool keeps %g%% of each top-up as its fee,\n   token prices are the providers' own):\n\n", strings.Join(chains, ", "), bl.TopupFee*100)
 		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"base\"}' %s/billing/invoice\n\n", base)
 		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one transfer, from any wallet or exchange. It is credited\n")
-		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n\n", base)
+		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n", base)
+		if bl.MaxBalance > 0 {
+			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small.\n", bl.MaxBalance/1e6)
+		}
+		fmt.Fprintf(&b, "   Unused balance back: POST %s/billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"base\"}.\n", base)
+		fmt.Fprintf(&b, "   Paid by hand within about a day; a promise of this pool, not a contract guarantee.\n\n")
 	}
 	fmt.Fprintf(&b, "Privacy: this gateway and the host that answers can read your requests. The gateway logs only\n")
 	fmt.Fprintf(&b, "metadata (key id, model, token counts, timing), never prompts or answers. For privacy or volume,\n")

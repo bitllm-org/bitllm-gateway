@@ -243,3 +243,14 @@ partner serves them. List one only with the partner's agreement.
   partner is paid exactly that. The pool's income is `-topup-fee` (default 1%) of each top-up.
 - Free tokens apply only to models marked `free` (the pool's own hardware). A key without a
   balance is routed to those only; partner models need a prepaid balance (402 otherwise).
+
+### Balance cap and refunds
+
+- `-max-balance` (default $100): a key's balance plus its unpaid invoices may not pass it. Money
+  sits in the pool wallet until used, so this bounds what anyone could lose if the pool vanished.
+- `POST /billing/refund {"address": "0x...", "chain": "base"}` moves a key's unused balance (not
+  held by requests in flight) into a refund to an address the buyer names: paying back to the
+  address a top-up came from would often reach an exchange hot wallet. A person pays it from the
+  pool wallet: list with `GET /admin/refunds`, then `POST /admin/refunds/paid {"id","tx"}`. This is
+  a promise, not a contract guarantee; the contract escrow (x402 batch-settlement) is the plan once
+  there are paying users.

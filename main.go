@@ -105,6 +105,7 @@ func serve(args []string) error {
 	priceIn := fs.Float64("price-in", 0.015, "paid usage: USD per million input tokens")
 	priceCached := fs.Float64("price-cached", 0.004, "paid usage: USD per million input tokens served from the prefix cache")
 	priceOut := fs.Float64("price-out", 0.20, "paid usage: USD per million output tokens")
+	maxBal := fs.Float64("max-balance", 100, "most USD a key may hold (balance plus unpaid invoices); bounds what anyone can lose if the pool disappears")
 	topupFee := fs.Float64("topup-fee", 0.01, "share of each USDC top-up kept by the pool as its fee (token prices pass through)")
 	paidConc := fs.Int("paid-concurrent", 8, "concurrent requests for a key with a positive balance")
 	openSignup := fs.Bool("signup", false, "let anyone get a key with POST /keys (one per IP per day)")
@@ -194,6 +195,7 @@ func serve(args []string) error {
 			return fmt.Errorf("-topup-fee %g: want a share between 0 and 0.5", *topupFee)
 		}
 		b.TopupFee = *topupFee
+		b.MaxBalance = int64(*maxBal * 1e6)
 		g.billing = b
 		every := 30 * time.Second
 		if v := os.Getenv("BITLLM_GW_SCAN_EVERY"); v != "" {

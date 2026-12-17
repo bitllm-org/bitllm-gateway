@@ -298,3 +298,60 @@ func TestSecondRPCMustConfirm(t *testing.T) {
 		t.Fatalf("credited twice: %d", b.Balance("k1"))
 	}
 }
+
+func TestBalanceCap(t *testing.T) {
+	b, _ := newTestBilling(t, t.TempDir())
+	b.MaxBalance = 100_000_000
+	if _, err := b.NewInvoice("k1", "base", 60); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.NewInvoice("k1", "base", 50); err == nil || !strings.Contains(err.Error(), "at most $100") {
+		t.Fatalf("60 + 50 over the cap: %v", err)
+	}
+	b.mu.Lock()
+	b.st.Balances["k2"] = 95_000_000
+	b.mu.Unlock()
+	if _, err := b.NewInvoice("k2", "base", 10); err == nil {
+		t.Fatal("95 + 10 over the cap accepted")
+	}
+	if _, err := b.NewInvoice("k2", "base", 5); err != nil {
+		t.Fatalf("95 + 5: %v", err)
+	}
+}
+
+func TestRefundFlow(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	b, _ := newTestBilling(t, f.dir)
+	f.gw.billing = b
+	b.mu.Lock()
+	b.st.Balances[f.keyID] = 7_000_000
+	b.mu.Unlock()
+	held := b.Hold(f.keyID, 1_000_000) // a request in flight keeps its share
+	resp, body := f.do("POST", "/billing/refund", `{"address":"0x1234567890abcdef1234567890abcdef12345678","chain":"base"}`, f.bearer())
+	if resp.StatusCode != 200 || !strings.Contains(body, `"usd":6`) || !strings.Contains(body, "promise") {
+		t.Fatalf("refund: %d %s", resp.StatusCode, body)
+	}
+	if bal := b.Balance(f.keyID); bal != 1_000_000 {
+		t.Fatalf("balance after refund %d, want the held 1000000", bal)
+	}
+	b.Release(f.keyID, held)
+	if resp, _ := f.do("POST", "/billing/refund", `{"address":"nope","chain":"base"}`, f.bearer()); resp.StatusCode != 400 {
+		t.Fatalf("bad address: %d", resp.StatusCode)
+	}
+	h := b.AdminHandler("t", func(string) bool { return true })
+	req := httptest.NewRequest("GET", "/admin/refunds", nil)
+	req.Header.Set("X-Admin-Token", "t")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	var open []Refund
+	json.Unmarshal(rr.Body.Bytes(), &open)
+	if len(open) != 1 || open[0].Units != 6_000_000 {
+		t.Fatalf("admin refunds: %s", rr.Body.String())
+	}
+	if err := b.MarkRefundPaid(open[0].ID, "0xpaid"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.MarkRefundPaid(open[0].ID, "0xagain"); err == nil {
+		t.Fatal("paid twice")
+	}
+}

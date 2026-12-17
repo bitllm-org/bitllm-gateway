@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -35,8 +36,12 @@ type Billing struct {
 	// TopupFee: the pool's income, a share of each top-up kept as a fee
 	// (0.05 = 5%), as OpenRouter does; token prices pass through unmarked.
 	TopupFee float64
-	client   *http.Client
-	now      func() time.Time
+	// MaxBalance: a key's balance plus its unpaid invoices may not pass
+	// this (micro-USD), so what anyone can lose if the pool disappears is
+	// bounded. 0 = no cap.
+	MaxBalance int64
+	client     *http.Client
+	now        func() time.Time
 
 	mu     sync.Mutex
 	st     billingState
@@ -98,12 +103,25 @@ type billingState struct {
 	Seen      map[string]bool   `json:"seen"`       // chain:tx:logIndex
 	SeenBlock map[string]uint64 `json:"seen_block"` // same ids -> block, to prune Seen below the rescan overlap
 	Unmatched []Unmatched       `json:"unmatched"`
+	// Refunds: unused balance a key asked back, to an address it named.
+	// Paid by a person from the pool wallet, then marked with the tx.
+	Refunds []*Refund `json:"refunds,omitempty"`
 	// AssignedFees: the pool's fee on payments assigned by hand (paid
 	// invoices carry theirs in Invoice.Fee).
 	AssignedFees int64 `json:"assigned_fees,omitempty"`
 	// Pending: transfers the second RPC has not confirmed yet, retried every
 	// round (they may fall out of the rescan overlap meanwhile).
 	Pending []pendingLog `json:"pending"`
+}
+
+type Refund struct {
+	ID      string    `json:"id"`
+	Key     string    `json:"key"`
+	Chain   string    `json:"chain"`
+	Address string    `json:"address"`
+	Units   int64     `json:"units"`
+	Asked   time.Time `json:"asked"`
+	PaidTx  string    `json:"paid_tx,omitempty"`
 }
 
 type pendingLog struct {
@@ -274,6 +292,17 @@ func (b *Billing) NewInvoice(key, chain string, usd float64) (*Invoice, error) {
 		}
 		if inv.Chain == chain {
 			taken[inv.Units] = true
+		}
+	}
+	if b.MaxBalance > 0 {
+		pending := int64(0)
+		for _, inv := range b.st.Invoices {
+			if inv.Key == key && inv.PaidTx == "" {
+				pending += inv.Units
+			}
+		}
+		if b.st.Balances[key]+pending+base > b.MaxBalance {
+			return nil, fmt.Errorf("a key may hold at most $%d (balance plus unpaid invoices), so that what you could lose if this pool disappears stays small; you have $%.2f", b.MaxBalance/1e6, float64(b.st.Balances[key]+pending)/1e6)
 		}
 	}
 	if mine >= maxOpenPerKey {
@@ -683,6 +712,22 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 			"note": "Send exactly this amount, in one transfer, on this chain. The last digits identify your payment. " +
 				"It is credited after the chain confirms it, usually within a few minutes.",
 		})
+	case r.Method == "POST" && r.URL.Path == "/billing/refund":
+		var req struct {
+			Address string `json:"address"`
+			Chain   string `json:"chain"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil {
+			apiError(w, r, http.StatusBadRequest, "invalid", `send {"address": "0x...", "chain": "base"}`)
+			return
+		}
+		rf, err := b.RequestRefund(k.ID, req.Chain, req.Address)
+		if err != nil {
+			apiError(w, r, http.StatusBadRequest, "invalid", err.Error())
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"refund": rf.ID, "usd": float64(rf.Units) / 1e6, "chain": rf.Chain, "to": rf.Address,
+			"note": "Your unused balance is set aside for you and paid by hand from the pool wallet, usually within a day. This is the pool's promise, not a guarantee enforced by a contract."})
 	case r.Method == "GET" && r.URL.Path == "/billing":
 		b.mu.Lock()
 		bal := b.st.Balances[k.ID]
@@ -704,6 +749,52 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 	default:
 		apiError(w, r, http.StatusNotFound, "not_found", "GET /billing or POST /billing/invoice")
 	}
+}
+
+// RequestRefund moves a key's unused balance (not held by requests in
+// flight) into a refund to address on chain. It is a promise: a person
+// pays it from the pool wallet. Paying back to the address a top-up came
+// from would often reach an exchange's hot wallet, not the buyer.
+func (b *Billing) RequestRefund(key, chain, address string) (*Refund, error) {
+	address = strings.ToLower(strings.TrimSpace(address))
+	if len(address) != 42 || !strings.HasPrefix(address, "0x") {
+		return nil, fmt.Errorf("address must be a 0x... EVM address of your own wallet (not an exchange deposit address unless it accepts USDC on that chain)")
+	}
+	if _, err := hex.DecodeString(address[2:]); err != nil {
+		return nil, fmt.Errorf("address is not hex")
+	}
+	if _, ok := b.chains[chain]; !ok {
+		return nil, fmt.Errorf("unknown chain %q", chain)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	avail := b.st.Balances[key] - b.holds[key]
+	if avail < minUnits {
+		return nil, fmt.Errorf("nothing to refund (at least $%.2f not in use)", float64(minUnits)/1e6)
+	}
+	rf := &Refund{ID: randomHex(8), Key: key, Chain: chain, Address: address, Units: avail, Asked: b.now()}
+	b.st.Balances[key] -= avail
+	b.st.Refunds = append(b.st.Refunds, rf)
+	b.saveLocked()
+	logger.Warn("refund requested", "key", key, "usd", float64(avail)/1e6, "chain", chain, "to", address)
+	return rf, nil
+}
+
+// MarkRefundPaid records the transaction that paid a refund.
+func (b *Billing) MarkRefundPaid(id, tx string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, rf := range b.st.Refunds {
+		if rf.ID == id {
+			if rf.PaidTx != "" {
+				return fmt.Errorf("refund %s already paid by %s", id, rf.PaidTx)
+			}
+			rf.PaidTx = tx
+			b.saveLocked()
+			return nil
+		}
+	}
+	return fmt.Errorf("no refund %s", id)
 }
 
 // --- admin, on a separate listener that the public tunnel does not reach ---
@@ -743,6 +834,34 @@ func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.H
 		b.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(u)
+	})
+	mux.HandleFunc("GET /admin/refunds", func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		var open []Refund
+		for _, rf := range b.st.Refunds {
+			if rf.PaidTx == "" {
+				open = append(open, *rf)
+			}
+		}
+		b.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(open)
+	})
+	mux.HandleFunc("POST /admin/refunds/paid", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "Content-Type: application/json", 415)
+			return
+		}
+		var req struct{ ID, Tx string }
+		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || req.ID == "" || req.Tx == "" {
+			http.Error(w, `send {"id": "...", "tx": "0x..."}`, 400)
+			return
+		}
+		if err := b.MarkRefundPaid(req.ID, req.Tx); err != nil {
+			http.Error(w, err.Error(), 404)
+			return
+		}
+		fmt.Fprintln(w, "marked paid")
 	})
 	mux.HandleFunc("POST /admin/assign", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
