@@ -166,15 +166,20 @@ Each answered request adds one line to `work.jsonl` in the data directory: model
 (from the node's `X-Bitllm-Peer` header), tokens, and speed measured here, never taken from the
 provider (time to first token and tokens per second, for streams). No key, prompt or text.
 
-    bitllm-gateway payouts -spec pool.json -from 2026-12-01 -to 2026-12-08
+    bitllm-gateway payouts -spec pool.json              # what is owed now
+    bitllm-gateway payouts -spec pool.json -commit      # after paying it: record it
 
-prints what each provider is owed. `pool.example.json` shows the spec: the pool's standard models
+prints what each provider is owed for all unsettled work before `-to` (default today), and with
+`-commit` records in `payouts-ledger.json` how far each provider and model is paid, so no work is
+paid twice and held work comes back in a later statement. `pool.example.json` shows the spec: the pool's standard models
 (weights hash, quant, engine family: MLX 4-bit and NVFP4 of the same weights are separate entries),
 pay per million tokens in the fast and economy lane, and the fast bar (max time to first token, min
 tokens per second). Rules:
 
 - Only work by a provider that passed the spot checks of the pool's own node (`bitllm --audit`,
-  `GET /audits`) for that model is paid. Unchecked or suspect: held. Non-standard model: forfeited.
+  `GET /audits`) for that model is paid. Unchecked or suspect: held until the checks pass.
+  Non-standard model, or no provider named: forfeited. The pool's own hardware
+  (`trusted_providers`) is paid without checks or holdback.
 - Holdback: work from the last `holdback_days` is held, not paid. A provider that fails spot checks
   for any model forfeits everything in the statement. A 1% spot check only deters a cheat that saves
   a little on every request (a coarser quant, a cut context) if getting caught costs far more than
@@ -193,9 +198,16 @@ address and keeps a prepaid USD balance per key in `billing.json`:
 
 - The amount has a unique tail (below one cent), so any wallet or exchange withdrawal works and
   nothing needs signing. Send exactly that amount in one transfer; a late payment still counts for
-  7 days. A transfer that matches no invoice is kept under `unmatched` for a person to sort out.
-- The watcher polls public RPCs every 30 s and credits after 12 (Ethereum), 40 (Arbitrum) or
-  20 (Base) confirmations. It reads logs only; the gateway holds no private key.
-- Free tokens come first. Past the daily free cap, a key with a positive balance keeps going, gets
-  `-paid-concurrent` slots, and pays `-price-in` / `-price-out` USD per million tokens for the part
-  past the cap. A balance can go below zero by the one request that crossed it.
+  48 hours after the invoice expires. At most 3 open invoices per key.
+- A transfer that matches no invoice (e.g. an exchange rounded the amount) is kept as unmatched:
+  `curl 127.0.0.1:8896/admin/unmatched`, then
+  `curl -d '{"tx":"0x...","key":"k_..."}' 127.0.0.1:8896/admin/assign`. The admin listener is
+  local only; never route it through the tunnel. Transfers under $0.50 are ignored entirely.
+- The watcher polls public RPCs every 30 s, credits after 12 (Ethereum), 40 (Arbitrum) or
+  20 (Base) confirmations, and rescans an overlap below its cursor every round, so an RPC node that
+  lags once cannot lose a payment. It reads logs only; the gateway holds no private key.
+- Free tokens come first, counted per key, per client address (IPv6 by /48) and for all keys
+  together (`-free-pool`); a request reserves its estimated input before it starts. Past them, a
+  key with a positive balance keeps going, gets `-paid-concurrent` slots and pays `-price-in`,
+  `-price-cached`, `-price-out` per million tokens. A key owing more than a cent is refused until
+  it prepays. A stream the client cuts is still charged for what it received.

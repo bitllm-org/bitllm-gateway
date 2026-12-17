@@ -130,22 +130,31 @@ type Line struct {
 
 type Statement struct {
 	Pool  string             `json:"pool"`
-	From  time.Time          `json:"from"`
 	To    time.Time          `json:"to"`
 	Lines []Line             `json:"lines"`
 	Total map[string]float64 `json:"usd_by_status"`
 	// PayTo sums the paid lines per payout address; unclaimed nodes are keyed "node:<id>".
 	PayTo map[string]float64 `json:"pay_to"`
+	// Settle: provider+"\x00"+model -> paid through, once this is paid.
+	Settle map[string]time.Time `json:"-"`
 }
 
 // BuildStatement turns work lines into what each provider is owed.
 // audits maps provider+"\x00"+model to an audit state; owners maps a node to
 // its claimed owner address and name.
-func BuildStatement(spec *PoolSpec, work []Work, from, to time.Time, audits map[string]string, owners map[string][2]string) Statement {
+// BuildStatement turns work into what each provider is owed, from the
+// ledger on. settled maps provider+"\x00"+model to the time its work is paid
+// through; earlier work is skipped. Work newer than the holdback is held and
+// stays for a later statement; so does all work of a provider whose spot
+// checks for that model have not passed yet. Statement.Settle says how far
+// each provider+model is settled once this statement is paid (see -commit).
+// audits maps provider+"\x00"+model to an audit state; owners maps a node to
+// its claimed owner address and name.
+func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string]string, owners map[string][2]string, settled map[string]time.Time) Statement {
 	type key struct{ provider, model, lane, status, reason string }
 	acc := map[key]*Line{}
-	// A provider that failed spot checks for any model forfeits all its work
-	// in the statement, held or not: that is what makes a 1% check bite.
+	// A provider that failed spot checks for any model forfeits all its
+	// unsettled work, held or not: that is what makes a 1% check bite.
 	failed := map[string]bool{}
 	for k, st := range audits {
 		if st == "fail" {
@@ -153,37 +162,43 @@ func BuildStatement(spec *PoolSpec, work []Work, from, to time.Time, audits map[
 			failed[p] = true
 		}
 	}
-	holdFrom := to.AddDate(0, 0, -spec.HoldbackDays)
+	cutoff := to.AddDate(0, 0, -spec.HoldbackDays)
 	trusted := map[string]bool{}
 	for _, p := range spec.Trusted {
 		trusted[p] = true
 	}
+	settle := map[string]time.Time{}
+	stuck := map[string]bool{} // provider+model whose work is held whatever its age
 	for _, w := range work {
+		pm := w.Provider + "\x00" + w.Model
+		if !w.TS.Before(to) || w.TS.Before(settled[pm]) {
+			continue
+		}
 		ms, ok := spec.Models[w.Model]
 		k := key{provider: w.Provider, model: w.Model}
 		switch {
 		case !ok:
 			k.lane, k.status, k.reason = "-", statusForfeited, "not a standard model of this pool"
 		case w.Provider == "":
-			k.lane, k.status, k.reason = ms.lane(w), statusHeld, "node did not name the provider"
-		case w.Estimated:
-			k.lane, k.status, k.reason = ms.lane(w), statusHeld, "no usage in the response, tokens estimated"
+			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, "node did not name the provider"
 		case trusted[w.Provider]:
 			k.lane, k.status, k.reason = ms.lane(w), statusPaid, "pool's own hardware"
 		case failed[w.Provider]:
 			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, "failed spot checks"
 		default:
 			k.lane = ms.lane(w)
-			switch st := audits[w.Provider+"\x00"+w.Model]; st {
+			switch st := audits[pm]; st {
 			case "pass":
 				k.status = statusPaid
-				if spec.HoldbackDays > 0 && !w.TS.Before(holdFrom) {
+				if spec.HoldbackDays > 0 && !w.TS.Before(cutoff) {
 					k.status, k.reason = statusHeld, fmt.Sprintf("holdback: last %d days", spec.HoldbackDays)
 				}
 			case "":
 				k.status, k.reason = statusHeld, "not spot-checked yet"
+				stuck[pm] = true
 			default:
 				k.status, k.reason = statusHeld, "spot checks: "+st
+				stuck[pm] = true
 			}
 		}
 		l := acc[k]
@@ -200,8 +215,20 @@ func BuildStatement(spec *PoolSpec, work []Work, from, to time.Time, audits map[
 			c := min(w.Cached, w.In)
 			l.USD += (float64(w.In-c)*p.In + float64(c)*p.Cached + float64(w.Out)*p.Out) / 1e6
 		}
+		if k.status != statusHeld || trusted[w.Provider] {
+			through := cutoff
+			if trusted[w.Provider] || k.status == statusForfeited {
+				through = to
+			}
+			if through.After(settle[pm]) {
+				settle[pm] = through
+			}
+		}
 	}
-	st := Statement{Pool: spec.Name, From: from, To: to, Total: map[string]float64{}, PayTo: map[string]float64{}}
+	for pm := range stuck {
+		delete(settle, pm) // nothing of it is settled until its checks pass
+	}
+	st := Statement{Pool: spec.Name, To: to, Total: map[string]float64{}, PayTo: map[string]float64{}, Settle: settle}
 	for _, l := range acc {
 		st.Lines = append(st.Lines, *l)
 		st.Total[l.Status] += l.USD
@@ -221,6 +248,35 @@ func BuildStatement(spec *PoolSpec, work []Work, from, to time.Time, audits map[
 		return a.USD > b.USD
 	})
 	return st
+}
+
+// Ledger records how far each provider+model has been paid, and every
+// committed statement.
+type Ledger struct {
+	Settled map[string]time.Time `json:"settled"`
+	Runs    []struct {
+		At    time.Time          `json:"at"`
+		To    time.Time          `json:"to"`
+		PayTo map[string]float64 `json:"pay_to"`
+	} `json:"runs"`
+}
+
+func loadLedger(path string) (*Ledger, error) {
+	l := &Ledger{Settled: map[string]time.Time{}}
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return l, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, l); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if l.Settled == nil {
+		l.Settled = map[string]time.Time{}
+	}
+	return l, nil
 }
 
 func fetchJSON(url string, v any) error {
@@ -245,9 +301,9 @@ func payoutsCmd(args []string) error {
 	data := fs.String("data", defaultDataDir(), "directory with work.jsonl")
 	specPath := fs.String("spec", "pool.json", "pool spec: standard models, pay per lane, fast bar")
 	node := fs.String("node", env("BITLLM_GW_UPSTREAM", "http://127.0.0.1:7778"), "the pool's own node, for /audits and /credits")
-	fromS := fs.String("from", "", "start date YYYY-MM-DD (UTC), default 7 days before -to")
-	toS := fs.String("to", "", "end date YYYY-MM-DD (UTC, exclusive), default today")
+	toS := fs.String("to", "", "pay work before this date YYYY-MM-DD (UTC); default today 00:00 UTC")
 	asJSON := fs.Bool("json", false, "print the statement as JSON")
+	commit := fs.Bool("commit", false, "after you have paid it: record the statement in payouts-ledger.json, so its work is not paid again")
 	fs.Parse(args)
 
 	to := time.Now().UTC().Truncate(24 * time.Hour)
@@ -258,19 +314,16 @@ func payoutsCmd(args []string) error {
 		}
 		to = t
 	}
-	from := to.AddDate(0, 0, -7)
-	if *fromS != "" {
-		t, err := time.Parse(time.DateOnly, *fromS)
-		if err != nil {
-			return fmt.Errorf("bad -from: %w", err)
-		}
-		from = t
-	}
 	spec, err := LoadSpec(*specPath)
 	if err != nil {
 		return err
 	}
-	work, err := ReadWork(filepath.Join(*data, "work.jsonl"), from, to)
+	ledgerPath := filepath.Join(*data, "payouts-ledger.json")
+	ledger, err := loadLedger(ledgerPath)
+	if err != nil {
+		return err
+	}
+	work, err := ReadWork(filepath.Join(*data, "work.jsonl"), time.Time{}, to)
 	if err != nil {
 		return err
 	}
@@ -299,13 +352,44 @@ func payoutsCmd(args []string) error {
 			}
 		}
 	}
-	st := BuildStatement(spec, work, from, to, audits, owners)
+	st := BuildStatement(spec, work, to, audits, owners, ledger.Settled)
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(st)
+		if err := enc.Encode(st); err != nil {
+			return err
+		}
+	} else {
+		printStatement(st, to)
 	}
-	fmt.Printf("pool %s, %s to %s (UTC), %d requests\n\n", st.Pool, from.Format(time.DateOnly), to.Format(time.DateOnly), len(work))
+	if *commit {
+		for pm, t := range st.Settle {
+			if t.After(ledger.Settled[pm]) {
+				ledger.Settled[pm] = t
+			}
+		}
+		ledger.Runs = append(ledger.Runs, struct {
+			At    time.Time          `json:"at"`
+			To    time.Time          `json:"to"`
+			PayTo map[string]float64 `json:"pay_to"`
+		}{time.Now().UTC(), to, st.PayTo})
+		if err := writeJSONAtomic(ledgerPath, ledger); err != nil {
+			return err
+		}
+		fmt.Println("\ncommitted to", ledgerPath)
+	}
+	return nil
+}
+
+func short(s string) string {
+	if len(s) > 14 {
+		return s[:8] + "…" + s[len(s)-4:]
+	}
+	return s
+}
+
+func printStatement(st Statement, to time.Time) {
+	fmt.Printf("pool %s, unsettled work before %s (UTC)\n\n", st.Pool, to.Format(time.DateOnly))
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "STATUS\tOWNER\tPROVIDER\tMODEL\tLANE\tREQ\tIN\tOUT\tUSD\tREASON")
 	for _, l := range st.Lines {
@@ -323,12 +407,4 @@ func payoutsCmd(args []string) error {
 			fmt.Printf("  %s  %.4f USD\n", who, usd)
 		}
 	}
-	return nil
-}
-
-func short(s string) string {
-	if len(s) > 14 {
-		return s[:8] + "…" + s[len(s)-4:]
-	}
-	return s
 }
