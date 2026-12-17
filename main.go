@@ -104,6 +104,9 @@ func serve(args []string) error {
 	priceCached := fs.Float64("price-cached", 0.008, "paid usage: USD per million input tokens served from the prefix cache")
 	priceOut := fs.Float64("price-out", 0.40, "paid usage: USD per million output tokens")
 	paidConc := fs.Int("paid-concurrent", 8, "concurrent requests for a key with a positive balance")
+	openSignup := fs.Bool("signup", false, "let anyone get a key with POST /keys (one per IP per day)")
+	ipHeader := fs.String("client-ip-header", "", "take the client IP from this header, e.g. CF-Connecting-IP behind a Cloudflare tunnel")
+	freePoolF := fs.Int64("free-pool", 0, "free tokens per UTC day for all keys together; 0 = no shared cap")
 	fs.Parse(args)
 
 	u, err := url.Parse(*upstream)
@@ -123,6 +126,10 @@ func serve(args []string) error {
 	}
 	g := NewGateway(Config{Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily, PaidConcurrent: *paidConc},
 		keys, usage, NewProbes(*netURL, *ttl))
+	if *openSignup {
+		g.signup = NewSignup(filepath.Join(*data, "keys.json"), *ipHeader)
+	}
+	g.free = &freePool{limit: *freePoolF}
 	work, err := OpenWorkLog(filepath.Join(*data, "work.jsonl"))
 	if err != nil {
 		return err

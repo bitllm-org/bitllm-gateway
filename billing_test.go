@@ -145,3 +145,32 @@ func TestCachedInputIsCheaper(t *testing.T) {
 		t.Fatalf("meter cached %d in %d", m.cached, m.in)
 	}
 }
+
+func TestSignupAndFreePool(t *testing.T) {
+	f := newFixture(t, Config{DailyTokens: 1000}, nil)
+	f.gw.signup = NewSignup(filepath.Join(f.dir, "keys.json"), "X-Real-IP")
+	f.gw.free = &freePool{limit: 20}
+	resp, body := f.do("POST", "/keys", "", hdr{"X-Real-IP": "203.0.113.7"})
+	if resp.StatusCode != 201 || !strings.Contains(body, `"key":"sk-bitllm-`) {
+		t.Fatalf("signup %d %s", resp.StatusCode, body)
+	}
+	var got struct{ Key string }
+	json.Unmarshal([]byte(body), &got)
+	if resp, _ := f.do("POST", "/keys", "", hdr{"X-Real-IP": "203.0.113.7"}); resp.StatusCode != 429 {
+		t.Fatalf("second key from the same IP: %d", resp.StatusCode)
+	}
+	if resp, _ := f.do("POST", "/keys", "", hdr{"X-Real-IP": "2001:db8::1"}); resp.StatusCode != 201 {
+		t.Fatalf("other IP: %d", resp.StatusCode)
+	}
+	if resp, _ := f.do("POST", "/keys", "", hdr{"X-Real-IP": "2001:db8::2"}); resp.StatusCode != 429 {
+		t.Fatalf("same IPv6 /64: %d", resp.StatusCode)
+	}
+	auth := hdr{"Authorization": "Bearer " + got.Key}
+	// 15 tokens, then 15 more: the shared pool of 20 is now spent
+	f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
+	f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
+	resp, body = f.do("POST", "/v1/chat/completions", `{"model":"good"}`, auth)
+	if resp.StatusCode != 429 || !strings.Contains(body, "all keys") {
+		t.Fatalf("want shared-pool 429, got %d %s", resp.StatusCode, body)
+	}
+}

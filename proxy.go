@@ -32,6 +32,8 @@ type Gateway struct {
 	usage   *Usage
 	work    *WorkLog // nil: no work log
 	billing *Billing // nil: free only
+	signup  *Signup  // nil: keys only by hand
+	free    *freePool
 	probes  *Probes
 	proxy   *httputil.ReverseProxy
 	client  *http.Client
@@ -87,6 +89,7 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", g.health)
+	mux.HandleFunc("/keys", g.serveSignup)
 	mux.HandleFunc("/billing", g.serveBilling)
 	mux.HandleFunc("/billing/", g.serveBilling)
 	mux.HandleFunc("/", g.serveAPI)
@@ -156,11 +159,11 @@ func (g *Gateway) authenticate(r *http.Request) (*Key, bool) {
 }
 
 // chargePaid bills the part of a request that went past the free daily cap.
-func (g *Gateway) chargePaid(key string, daily, usedBefore, in, cached, out int64) {
+func (g *Gateway) chargePaid(key string, freeLeft, in, cached, out int64) {
 	if g.billing == nil || in+out == 0 {
 		return
 	}
-	over := min(in+out, max(0, usedBefore+in+out-daily))
+	over := max(0, in+out-freeLeft)
 	if over == 0 {
 		return
 	}
@@ -261,9 +264,17 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		maxConc = g.cfg.PaidConcurrent
 	}
 	usedBefore := g.usage.Today(k.ID).Total()
-	if usedBefore >= daily && !paid {
+	freeLeft := max(0, daily-usedBefore)
+	poolOpen := g.free.room(time.Now())
+	if !poolOpen {
+		freeLeft = 0
+	}
+	if freeLeft == 0 && !paid {
 		w.Header().Set("Retry-After", strconv.Itoa(secondsToUTCMidnight()))
 		msg := fmt.Sprintf("daily free token cap reached (%d of %d tokens); it resets at 00:00 UTC. Run your own node for more: https://bitllm.org", usedBefore, daily)
+		if !poolOpen {
+			msg = "today's free tokens for all keys are used up; they reset at 00:00 UTC. Run your own node for more: https://bitllm.org"
+		}
 		if g.billing != nil {
 			msg += `. Or prepay in USDC: POST /billing/invoice {"usd": 10, "chain": "base"} with this key`
 		}
@@ -329,7 +340,8 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		m.Close() // idempotent; makes sure the tail is parsed
 		in, out, est := m.tokens()
 		g.usage.Add(k.ID, in, out)
-		g.chargePaid(k.ID, daily, usedBefore, in, m.cached, out)
+		g.chargePaid(k.ID, freeLeft, in, m.cached, out)
+		g.free.add(time.Now(), min(in+out, freeLeft))
 		rec.In, rec.Out, rec.Estimated = in, out, est
 		rec.Provider = provider
 		if in+out > 0 {
