@@ -26,6 +26,11 @@ type Key struct {
 	Label   string    `json:"label,omitempty"`
 	Created time.Time `json:"created"`
 	Revoked time.Time `json:"revoked,omitzero"`
+	// Suspended: refused until this time, with Reason shown to the caller.
+	// Strikes counts suspensions; the guard bridge revokes on the second.
+	Suspended time.Time `json:"suspended,omitzero"`
+	Reason    string    `json:"reason,omitempty"`
+	Strikes   int       `json:"strikes,omitempty"`
 	// Per-key overrides; 0 means the server default.
 	MaxConcurrent int   `json:"max_concurrent,omitempty"`
 	DailyTokens   int64 `json:"daily_tokens,omitempty"`
@@ -233,6 +238,32 @@ func RevokeKey(path, id string) error {
 		}
 		return fmt.Errorf("no key %s", id)
 	})
+}
+
+// SuspendKey refuses a key for d and counts a strike; with revoke it is
+// revoked for good instead. Returns the strikes after this one.
+func SuspendKey(path, id string, d time.Duration, reason string, revoke bool) (int, error) {
+	strikes := 0
+	err := editKeys(path, func(kf *keyFile) error {
+		for _, k := range kf.Keys {
+			if k.ID == id {
+				now := time.Now().UTC().Truncate(time.Second)
+				k.Strikes++
+				strikes = k.Strikes
+				k.Reason = reason
+				if revoke {
+					if k.Active() {
+						k.Revoked = now
+					}
+					return nil
+				}
+				k.Suspended = now.Add(d)
+				return nil
+			}
+		}
+		return fmt.Errorf("no key %s", id)
+	})
+	return strikes, err
 }
 
 // --- usage ---

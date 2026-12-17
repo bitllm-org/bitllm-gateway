@@ -109,6 +109,8 @@ func serve(args []string) error {
 	openSignup := fs.Bool("signup", false, "let anyone get a key with POST /keys (one per IP per day)")
 	ipHeader := fs.String("client-ip-header", "", "take the client IP from this header, e.g. CF-Connecting-IP behind a Cloudflare tunnel")
 	freePoolF := fs.Int64("free-pool", 0, "free tokens per UTC day for all keys together; 0 = no shared cap")
+	guardF := fs.String("guard-verdicts", "", "the ring guard's verdicts.jsonl: suspend the key behind a ban of -pool-node")
+	poolNode := fs.String("pool-node", "", "peer id of the node this gateway sends through (for -guard-verdicts)")
 	specF := fs.String("spec", env("BITLLM_GW_SPEC", ""), "pool spec (see pool.example.json): offer only its standard models; empty = every model the node offers")
 	fs.Parse(args)
 
@@ -206,6 +208,12 @@ func serve(args []string) error {
 	}()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
+	if *guardF != "" && *poolNode != "" {
+		gb := &GuardBridge{Verdicts: *guardF, PoolNode: *poolNode, WorkLog: filepath.Join(*data, "work.jsonl"),
+			Keys: filepath.Join(*data, "keys.json"), Window: 15 * time.Minute, Suspend: time.Hour}
+		go gb.Run(ctx)
+		logger.Info("following guard verdicts", "file", *guardF, "pool_node", *poolNode)
+	}
 	logger.Info("listening", "addr", *listen, "upstream", u.String(), "max_concurrent", *conc,
 		"daily_tokens", *daily, "upstream_key_set", *upKey != "")
 	select {

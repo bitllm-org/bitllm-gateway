@@ -13,6 +13,7 @@ import (
 // provider. It is what a provider is paid from. No key, no prompt, no text.
 type Work struct {
 	TS        time.Time `json:"ts"`
+	Key       string    `json:"key,omitempty"` // key id (not the token), to find who sent what the guard flagged
 	Model     string    `json:"model"`
 	Provider  string    `json:"provider"` // node peer id from X-Bitllm-Peer; "" if the node did not say
 	In        int64     `json:"in"`

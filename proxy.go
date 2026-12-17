@@ -253,6 +253,11 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec.KeyID = k.ID
+	if time.Now().Before(k.Suspended) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(time.Until(k.Suspended).Seconds())+1))
+		apiError(w, r, http.StatusForbidden, "auth", fmt.Sprintf("this key is suspended until %s: %s. A second time revokes it", k.Suspended.Format(time.RFC3339), k.Reason))
+		return
+	}
 	if r.Method != method {
 		w.Header().Set("Allow", method)
 		apiError(w, r, http.StatusMethodNotAllowed, "invalid", "use "+method+" for "+r.URL.Path)
@@ -352,7 +357,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		rec.In, rec.Out, rec.Estimated = in, out, est
 		rec.Provider = provider
 		if in+out > 0 {
-			wk := Work{TS: start.UTC(), Model: meta.Model, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
+			wk := Work{TS: start.UTC(), Key: k.ID, Model: meta.Model, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
 				Estimated: est, Stream: meta.Stream, Canceled: r.Context().Err() != nil}
 			wk.measure(start, m)
 			rec.TTFTms, rec.TokS = wk.TTFTms, wk.TokS

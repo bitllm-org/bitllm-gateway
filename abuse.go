@@ -1,0 +1,139 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"time"
+)
+
+// The gateway never reads prompts. The ring's guard does (it judges what the
+// ring serves), but it sees every gateway user as one node: the pool node.
+// GuardBridge closes that gap: it follows the guard's verdicts, and when one
+// is a ban for the pool node it finds which key sent traffic in the window
+// before the verdict and suspends that key, by the guard's own rules: one
+// hour the first time, revoked the second time, revoked at once for the red
+// lines. When several keys were active it acts on none and logs them for a
+// person, rather than punish the wrong one.
+type GuardBridge struct {
+	Verdicts string        // guard verdicts.jsonl
+	PoolNode string        // the pool node's peer id
+	WorkLog  string        // work.jsonl, which carries key ids
+	Keys     string        // keys.json
+	Window   time.Duration // how far back a flagged session may reach
+	Suspend  time.Duration
+}
+
+var redLines = map[string]bool{"minor_sexual": true, "data_theft": true}
+
+type guardVerdict struct {
+	TS       time.Time `json:"ts"`
+	Node     string    `json:"node"`
+	Verdict  string    `json:"verdict"`
+	Category string    `json:"category"`
+	Reason   string    `json:"reason"`
+}
+
+// keysActive returns the key ids with work in (at-window, at], most tokens first.
+func keysActive(workPath string, at time.Time, window time.Duration) ([]string, error) {
+	ws, err := ReadWork(workPath, at.Add(-window), at.Add(time.Second))
+	if err != nil {
+		return nil, err
+	}
+	tok := map[string]int64{}
+	for _, w := range ws {
+		if w.Key != "" {
+			tok[w.Key] += w.In + w.Out
+		}
+	}
+	out := make([]string, 0, len(tok))
+	for k := range tok {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool { return tok[out[i]] > tok[out[j]] })
+	return out, nil
+}
+
+// handle acts on one verdict line. It returns what it did, for logs and tests.
+func (b *GuardBridge) handle(v guardVerdict) string {
+	if v.Node != b.PoolNode || v.Verdict != "ban" {
+		return ""
+	}
+	keys, err := keysActive(b.WorkLog, v.TS, b.Window)
+	if err != nil {
+		logger.Error("guard bridge: work log", "err", err)
+		return "error"
+	}
+	reason := strings.TrimSpace(v.Category + ": " + v.Reason)
+	if len(reason) > 200 {
+		reason = reason[:200]
+	}
+	switch len(keys) {
+	case 0:
+		logger.Warn("guard ban for the pool node, but no key was active in the window", "category", v.Category, "at", v.TS)
+		return "none"
+	case 1:
+	default:
+		logger.Warn("guard ban for the pool node with several keys active: not acting, a person must look", "keys", keys, "category", v.Category, "at", v.TS)
+		return "ambiguous"
+	}
+	red := redLines[v.Category]
+	strikes, err := SuspendKey(b.Keys, keys[0], b.Suspend, reason, red)
+	if err != nil {
+		logger.Error("guard bridge: suspend", "key", keys[0], "err", err)
+		return "error"
+	}
+	if !red && strikes >= 2 {
+		SuspendKey(b.Keys, keys[0], 0, reason, true)
+		red = true
+	}
+	act := "suspended"
+	if red {
+		act = "revoked"
+	}
+	logger.Warn("guard bridge: key "+act, "key", keys[0], "category", v.Category, "strikes", strikes, "at", v.TS)
+	return act + ":" + keys[0]
+}
+
+// Run follows the verdict file from its current end, like tail -F.
+func (b *GuardBridge) Run(ctx context.Context) {
+	var off int64
+	if st, err := os.Stat(b.Verdicts); err == nil {
+		off = st.Size()
+	}
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		f, err := os.Open(b.Verdicts)
+		if err != nil {
+			continue
+		}
+		st, _ := f.Stat()
+		if st.Size() < off { // rotated or truncated
+			off = 0
+		}
+		f.Seek(off, io.SeekStart)
+		r := bufio.NewReader(f)
+		for {
+			line, err := r.ReadBytes('\n')
+			if err != nil { // a partial last line waits for the next round
+				break
+			}
+			off += int64(len(line))
+			var v guardVerdict
+			if json.Unmarshal(line, &v) == nil {
+				b.handle(v)
+			}
+		}
+		f.Close()
+	}
+}
