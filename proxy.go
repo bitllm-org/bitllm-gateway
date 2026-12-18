@@ -63,6 +63,7 @@ type Gateway struct {
 	reportIPLimit  dayLimit
 	reportDayLimit dayLimit
 	free           *freePool
+	stakers        *Stakers // nil: no offer for stakers
 	probes         *Probes
 	proxy          *httputil.ReverseProxy
 	client         *http.Client
@@ -154,6 +155,7 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", g.health)
 	mux.HandleFunc("GET /{$}", g.serveIndex)
 	mux.HandleFunc("/keys", g.serveSignup)
+	mux.HandleFunc("/stakers", g.serveStakers)
 	mux.HandleFunc("GET /payouts", g.servePayouts)
 	mux.HandleFunc("/providers", g.serveProviders)
 	mux.HandleFunc("/providers/", g.serveProviders)
@@ -327,7 +329,7 @@ func (g *Gateway) limits(k *Key) (int, int64) {
 	if k.MaxConcurrent > 0 {
 		c = k.MaxConcurrent
 	}
-	if k.DailyTokens > 0 {
+	if k.DailyTokens > 0 && (k.FreeUntil.IsZero() || time.Now().Before(k.FreeUntil)) {
 		d = k.DailyTokens
 	}
 	return c, d

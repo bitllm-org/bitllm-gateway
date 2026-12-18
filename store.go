@@ -35,6 +35,11 @@ type Key struct {
 	// Per-key overrides; 0 means the server default.
 	MaxConcurrent int   `json:"max_concurrent,omitempty"`
 	DailyTokens   int64 `json:"daily_tokens,omitempty"`
+	// FreeUntil: DailyTokens applies until then, the server default after.
+	FreeUntil time.Time `json:"free_until,omitzero"`
+	// Claimed: the date in the message a staker signed for this key. Only a
+	// newer message can replace the key, so a used signature is worthless.
+	Claimed time.Time `json:"claimed,omitzero"`
 }
 
 func (k *Key) Active() bool { return k.Revoked.IsZero() }
@@ -226,15 +231,7 @@ func CreateKey(path, owner, label string) (*Key, string, error) {
 	if _, err := rand.Read(raw); err != nil {
 		return nil, "", err
 	}
-	tok := tokenPrefix + base64.RawURLEncoding.EncodeToString(raw)
-	k := &Key{
-		ID:      "k_" + randomHex(6),
-		Hash:    hashToken(tok),
-		Prefix:  tok[:len(tokenPrefix)+4],
-		Owner:   owner,
-		Label:   label,
-		Created: time.Now().UTC().Truncate(time.Second),
-	}
+	k, tok := newKey(raw, owner, label)
 	err := editKeys(path, func(kf *keyFile) error {
 		kf.Keys = append(kf.Keys, k)
 		return nil
@@ -243,6 +240,18 @@ func CreateKey(path, owner, label string) (*Key, string, error) {
 		return nil, "", err
 	}
 	return k, tok, nil
+}
+
+func newKey(raw []byte, owner, label string) (*Key, string) {
+	tok := tokenPrefix + base64.RawURLEncoding.EncodeToString(raw)
+	return &Key{
+		ID:      "k_" + randomHex(6),
+		Hash:    hashToken(tok),
+		Prefix:  tok[:len(tokenPrefix)+4],
+		Owner:   owner,
+		Label:   label,
+		Created: time.Now().UTC().Truncate(time.Second),
+	}, tok
 }
 
 func RevokeKey(path, id string) error {
