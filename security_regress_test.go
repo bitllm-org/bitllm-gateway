@@ -193,3 +193,36 @@ func TestSecPublishFailureIsBroadcast(t *testing.T) {
 		t.Fatalf("sign failure: tx %q broadcast %v err %v", tx, broadcast, err)
 	}
 }
+
+// A key with nothing to refund gets its answer without the gateway reading
+// gas from the public RPCs.
+func TestSecRefundEmptyNoRPC(t *testing.T) {
+	b, _ := newTestBilling(t, t.TempDir())
+	calls := 0
+	b.GasPriceFn = func(ChainCfg) (float64, error) { calls++; return 0.1, nil }
+	for range 5 {
+		if _, err := b.RequestRefund("nobody", "base", "0x"+strings.Repeat("cd", 20)); err == nil {
+			t.Fatal("refunded an empty key")
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("read gas %d times for an empty key", calls)
+	}
+}
+
+// A refund that cannot be saved is undone: otherwise a crash after settle
+// pays it leaves the balance to be refunded again.
+func TestSecRefundSaveFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	b, _ := newTestBilling(t, dir)
+	b.mu.Lock()
+	b.st.Balances["k"] = 5_000_000
+	b.mu.Unlock()
+	b.path = filepath.Join(dir, "missing-dir", "billing.json") // writes fail
+	if _, err := b.RequestRefund("k", "base", "0x"+strings.Repeat("cd", 20)); err == nil {
+		t.Fatal("refund reported as made though it was not saved")
+	}
+	if got := b.Balance("k"); got != 5_000_000 || len(b.st.Refunds) != 0 {
+		t.Fatalf("after a failed save: balance %d, refunds %d", got, len(b.st.Refunds))
+	}
+}

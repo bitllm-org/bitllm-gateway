@@ -512,6 +512,13 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 			continue
 		}
 		if e, seen := j["payout:"+id]; seen && e.Stage != "failed" {
+			if e.Units != units {
+				// A rerun the same day with a different statement: what went
+				// out is not what is owed now. Marking it settled would drop
+				// the difference for good.
+				logger.Error("payout already made today for another amount; a person must reconcile", "to", who, "sent_units", e.Units, "owed_units", units, "tx", e.Tx)
+				continue
+			}
 			if e.Stage == "sent" || (e.Stage == "broadcast" && c.mined(c.chain, e.Tx)) {
 				paidOwner[addr], run.PayTo[who], run.Txs[who] = true, usd, e.Tx
 			} else {
@@ -683,6 +690,10 @@ func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry
 			run.PayToETH[who], run.TxsETH[who] = eth, tx
 		}
 		if e, seen := j["payout:"+id]; seen && e.Stage != "failed" {
+			if e.Units != units {
+				logger.Error("ETH payout already made today for another amount; a person must reconcile", "to", who, "sent_gwei", e.Units, "owed_gwei", units, "tx", e.Tx)
+				continue
+			}
 			if e.Stage == "sent" || (e.Stage == "broadcast" && c.mined(c.chain, e.Tx)) {
 				record(e.Tx)
 			} else {
