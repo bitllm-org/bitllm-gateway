@@ -728,6 +728,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		total := in + out
 		free := min(total, reserved)
+		if !paid {
+			free = total // admitted as free: what the estimate missed is not a debt
+		}
 		if sp != nil && !sp.Models[served].Free {
 			free = 0 // a fallback to a partner's model is never free
 		}

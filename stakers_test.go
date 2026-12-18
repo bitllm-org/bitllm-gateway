@@ -594,3 +594,28 @@ func TestNewKeyWorksAtOnce(t *testing.T) {
 		t.Errorf("a key used right after the claim: %d", c)
 	}
 }
+
+// A request admitted on free tokens costs nothing, also when it used more
+// than was estimated; and all of it counts against the daily limits.
+func TestFreeRequestLeavesNoDebt(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	b, err := OpenBilling(filepath.Join(f.dir, "billing.json"), "0x"+strings.Repeat("11", 20), nil, 1, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.gw.billing = b
+	f.gw.setSpec(&PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true, Sell: Price{In: 1000, Out: 1000}}}})
+	if resp, out := f.do("POST", chatURL, `{"model":"good","max_tokens":1,"messages":[]}`, f.bearer()); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, out)
+	}
+	used := f.gw.usage.Today(f.keyID).Total()
+	if used <= 1+int64(len(`{"model":"good","max_tokens":1,"messages":[]}`))/4+1 {
+		t.Fatalf("setup: the answer must use more than the estimate, used %d", used)
+	}
+	if bal := b.st.Balances[f.keyID]; bal != 0 {
+		t.Errorf("a free request left a balance of %d", bal)
+	}
+	if got := f.gw.ipUsage.Today("ip:" + f.gw.ipBucket(&http.Request{RemoteAddr: "127.0.0.1:1"})).Total(); got != used {
+		t.Errorf("counted %d of %d tokens for the address", got, used)
+	}
+}
