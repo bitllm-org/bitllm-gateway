@@ -156,6 +156,7 @@ func serve(args []string) error {
 		return err
 	}
 	g.offers = ob
+	ob.Trusted = g.trustedNode
 	if *specF != "" {
 		spec, err := LoadSpec(*specF)
 		if err != nil {

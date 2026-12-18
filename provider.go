@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // Providers join a pool with no person in the loop. A provider's agent
@@ -159,6 +160,46 @@ type OfferBook struct {
 	path string
 	mu   sync.Mutex
 	m    map[string]*Offer // offerName -> offer
+	// Trusted reports whether a node is the pool's own hardware (the
+	// spec's trusted_providers); only those may use a "BitLLM" brand.
+	Trusted func(node string) bool
+}
+
+// brandKey is a brand as buyers match it: letter case and anything but
+// letters and digits ignored, so "BitLLM ring" and "bitllm-Ring" collide.
+func brandKey(b string) string {
+	var sb strings.Builder
+	for _, r := range strings.ToLower(b) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+// brandTakenLocked: buyers pin providers by brand (provider.only / order /
+// ignore), so a node must not offer under a brand another node already uses,
+// or under the pool's own name. TEE models are the exception: a tee/ request
+// goes only to an attested server whoever named it, and one TEE provider
+// runs several nodes.
+func (ob *OfferBook) brandTakenLocked(o *Offer) error {
+	k := brandKey(o.Brand)
+	if k == "" {
+		return nil
+	}
+	if strings.Contains(k, "bitllm") && (ob.Trusted == nil || !ob.Trusted(o.Node)) {
+		return fmt.Errorf("the brand %q is reserved for the pool's own hardware", o.Brand)
+	}
+	for _, x := range ob.m {
+		if x.Node == o.Node || x.Withdraw || brandKey(x.Brand) != k {
+			continue
+		}
+		if teeModel(o.Model) && teeModel(x.Model) {
+			continue
+		}
+		return fmt.Errorf("the brand %q is already used by another node; pick your own", o.Brand)
+	}
+	return nil
 }
 
 func OpenOfferBook(path string) (*OfferBook, error) {
@@ -256,6 +297,11 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 	}
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
+	if !o.Withdraw {
+		if err := ob.brandTakenLocked(o); err != nil {
+			return err
+		}
+	}
 	name := offerName(o.Model, o.Node)
 	old := ob.m[name]
 	if old != nil && old.TS >= o.TS {
@@ -479,13 +525,17 @@ func (g *Gateway) handleReport(a *AbuseReport, now time.Time) (string, error) {
 	for k := range keys {
 		key = k
 	}
-	red := redLines[a.Category]
+	// A report carries no evidence, and anyone can run a provider node: only
+	// the pool's own hardware may get a paying key revoked. Other reports
+	// suspend it for an hour and leave the rest to a person.
+	trusted := g.trustedNode(a.Node)
+	red := redLines[a.Category] && trusted
 	reason := strings.TrimSpace("reported by provider: " + a.Category + ": " + a.Reason)
 	strikes, err := SuspendKey(g.keysPath, key, time.Hour, reason, red)
 	if err != nil {
 		return "", err
 	}
-	if !red && strikes >= 2 {
+	if !red && trusted && strikes >= 2 {
 		SuspendKey(g.keysPath, key, 0, reason, true)
 		red = true
 	}
