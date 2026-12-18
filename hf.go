@@ -44,7 +44,33 @@ func parseHF(s string) (repo, rev string, err error) {
 	if rev == "" {
 		rev = "main"
 	}
-	if strings.Count(repo, "/") != 1 || strings.ContainsAny(repo+rev, " +?#\\\n") || len(repo) > 200 || len(rev) > 100 {
+	validPart := func(p string) bool {
+		if len(p) == 0 || len(p) > 96 || strings.Contains(p, "..") {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			alnum := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+			if !alnum && (i == 0 || (c != '.' && c != '_' && c != '-')) {
+				return false
+			}
+		}
+		return true
+	}
+	validRev := func(v string) bool {
+		if len(v) == 0 || len(v) > 100 {
+			return false
+		}
+		for i := 0; i < len(v); i++ {
+			c := v[i]
+			if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	org, name, ok := strings.Cut(repo, "/")
+	if !ok || strings.Contains(name, "/") || !validPart(org) || !validPart(name) || !validRev(rev) {
 		return "", "", fmt.Errorf("weights must be a Hugging Face repo as org/name@revision, e.g. OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored@fd9ada7")
 	}
 	return repo, rev, nil
@@ -132,7 +158,9 @@ func (c *HFChecker) checkRepo(ctx context.Context, spec string) (HFWeights, erro
 			} `json:"lfs"`
 		} `json:"siblings"`
 	}
-	if err := c.get(ctx, "/api/models/"+repo+"/revision/"+url.PathEscape(rev)+"?blobs=true", &meta); err != nil {
+	org, name, _ := strings.Cut(repo, "/")
+	repoPath := url.PathEscape(org) + "/" + url.PathEscape(name)
+	if err := c.get(ctx, "/api/models/"+repoPath+"/revision/"+url.PathEscape(rev)+"?blobs=true", &meta); err != nil {
 		return HFWeights{}, err
 	}
 	if meta.Private || meta.SHA == "" {
@@ -157,7 +185,7 @@ func (c *HFChecker) checkRepo(ctx context.Context, spec string) (HFWeights, erro
 		var idx struct {
 			WeightMap map[string]string `json:"weight_map"`
 		}
-		if err := c.get(ctx, "/"+repo+"/raw/"+meta.SHA+"/model.safetensors.index.json", &idx); err != nil {
+		if err := c.get(ctx, "/"+repoPath+"/raw/"+url.PathEscape(meta.SHA)+"/model.safetensors.index.json", &idx); err != nil {
 			return HFWeights{}, fmt.Errorf("model.safetensors.index.json: %w", err)
 		}
 		set := map[string]bool{}

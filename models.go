@@ -272,27 +272,69 @@ func (g *Gateway) addPricing(body []byte) ([]byte, error) {
 // kept for publicTTL, so browsing prices needs no key and costs the node little.
 const publicTTL = 30 * time.Second
 
+// pubRefresh is one refresh of the keyless /v1/models list. Concurrent
+// callers wait for done and serve the same outcome instead of all fetching.
+type pubRefresh struct {
+	done   chan struct{}
+	body   []byte
+	code   int
+	header http.Header
+}
+
 func (g *Gateway) publicModels(w http.ResponseWriter, r *http.Request) {
 	g.pubMu.Lock()
-	body, fresh := g.pubBody, time.Since(g.pubAt) < publicTTL
-	g.pubMu.Unlock()
-	if !fresh {
-		rec := httptest.NewRecorder()
-		g.models(rec, r)
-		if rec.Code != http.StatusOK {
-			for k, v := range rec.Header() {
-				w.Header()[k] = v
-			}
-			w.WriteHeader(rec.Code)
-			w.Write(rec.Body.Bytes())
+	if g.pubBody != nil && time.Since(g.pubAt) < publicTTL {
+		body := g.pubBody
+		g.pubMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=30")
+		w.Write(body)
+		return
+	}
+	var f *pubRefresh
+	if g.pubFlight != nil {
+		f = g.pubFlight
+		g.pubMu.Unlock()
+		select {
+		case <-f.done:
+		case <-r.Context().Done():
 			return
 		}
-		body = rec.Body.Bytes()
-		g.pubMu.Lock()
-		g.pubBody, g.pubAt = body, time.Now()
+	} else {
+		f = &pubRefresh{done: make(chan struct{})}
+		g.pubFlight = f
 		g.pubMu.Unlock()
+		f.code, f.body, f.header = http.StatusBadGateway, []byte(`{"error":{"message":"model list unavailable","type":"api_error"}}`), http.Header{}
+		func() {
+			// Whatever happens in the fetch (even a panic), the waiters are
+			// released and the next request may refresh again.
+			defer func() {
+				g.pubMu.Lock()
+				if f.code == 0 {
+					g.pubBody, g.pubAt = f.body, time.Now()
+				}
+				g.pubFlight = nil
+				close(f.done)
+				g.pubMu.Unlock()
+			}()
+			rec := httptest.NewRecorder()
+			g.models(rec, r)
+			if rec.Code == http.StatusOK {
+				f.code, f.body, f.header = 0, rec.Body.Bytes(), nil
+			} else {
+				f.code, f.body, f.header = rec.Code, rec.Body.Bytes(), rec.Header()
+			}
+		}()
+	}
+	if f.code != 0 {
+		for k, v := range f.header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(f.code)
+		w.Write(f.body)
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "public, max-age=30")
-	w.Write(body)
+	w.Write(f.body)
 }

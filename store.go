@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"syscall"
@@ -188,7 +189,26 @@ func writeJSONAtomic(path string, v any) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	// Sync the parent so the rename itself survives a power loss; some
+	// filesystems cannot sync a directory, and Windows cannot open one for it.
+	if runtime.GOOS != "windows" {
+		d, err := os.Open(filepath.Dir(path))
+		if err == nil {
+			err = d.Sync()
+			if cerr := d.Close(); err == nil {
+				err = cerr
+			}
+		}
+		// The new file is in place either way: report this, but never as a
+		// failed write, or a caller would undo a change that is on disk.
+		if err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
+			logger.Warn("cannot sync directory after save", "path", path, "err", err)
+		}
+	}
+	return nil
 }
 
 func randomHex(n int) string {

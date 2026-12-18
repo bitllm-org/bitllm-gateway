@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	crand "crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,18 +52,20 @@ type Gateway struct {
 	signup  *Signup  // nil: keys only by hand
 	// The spec the gateway serves: the operator's spec (baseSpec) plus the
 	// providers' signed offers, swapped atomically when an offer arrives.
-	specMu      sync.Mutex // guards baseSpec and the swap of specPtr
-	baseSpec    *PoolSpec
-	specPtr     atomic.Pointer[PoolSpec]
-	offers      *OfferBook // nil: no self-service offers
-	hf          *HFChecker
-	workPath    string
-	keysPath    string
-	reportLimit dayLimit
-	free        *freePool
-	probes      *Probes
-	proxy       *httputil.ReverseProxy
-	client      *http.Client
+	specMu         sync.Mutex // guards baseSpec and the swap of specPtr
+	baseSpec       *PoolSpec
+	specPtr        atomic.Pointer[PoolSpec]
+	offers         *OfferBook // nil: no self-service offers
+	hf             *HFChecker
+	workPath       string
+	keysPath       string
+	reportLimit    dayLimit
+	reportIPLimit  dayLimit
+	reportDayLimit dayLimit
+	free           *freePool
+	probes         *Probes
+	proxy          *httputil.ReverseProxy
+	client         *http.Client
 
 	mu        sync.Mutex
 	inflight  map[string]int
@@ -69,10 +75,13 @@ type Gateway struct {
 	ipUsage   *Usage           // free tokens used per client address per day
 	stats     statsBook        // recent speed per network model, for provider sort=throughput/latency
 
-	healthMu sync.Mutex
-	pubMu    sync.Mutex // the keyless /v1/models answer, see publicModels
-	pubBody  []byte
-	pubAt    time.Time
+	healthMu  sync.Mutex
+	pubMu     sync.Mutex // the keyless /v1/models answer, see publicModels
+	pubBody   []byte
+	pubAt     time.Time
+	pubFlight *pubRefresh // refresh in flight, shared by concurrent callers
+
+	saltKey  [32]byte // keys each buyer's cache_salt, random per process
 	healthAt time.Time
 	healthOK bool
 }
@@ -91,7 +100,9 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 		cfg.MaxBody = 16 << 20 // the node's own request limit
 	}
 	g := &Gateway{cfg: cfg, auth: auth, usage: usage, probes: probes,
-		inflight: map[string]int{}, resv: map[string]int64{}, reportLimit: dayLimit{max: 20}, client: &http.Client{Timeout: 3 * time.Second}}
+		inflight: map[string]int{}, resv: map[string]int64{}, reportLimit: dayLimit{max: 20},
+		reportIPLimit: dayLimit{max: 20}, reportDayLimit: dayLimit{max: 500}, client: &http.Client{Timeout: 3 * time.Second}}
+	crand.Read(g.saltKey[:]) // never fails (Go 1.24+)
 	if cfg.MaxInflight == 0 {
 		cfg.MaxInflight = 64
 		g.cfg.MaxInflight = 64
@@ -432,16 +443,25 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// The body is read before any slot is taken, under a short deadline of
 	// its own, so a slow upload holds nothing. (A server-wide ReadTimeout
 	// would also cut long streamed answers.)
-	// At most 2 bodies per key and 16 overall are buffered at once, so
-	// parallel uploads cannot exhaust memory.
+	// At most 2 bodies per key, 4 per client address and 16 overall are
+	// buffered at once, so parallel uploads cannot exhaust memory: keys are
+	// free, so a few addresses with many keys must not hold every slot.
+	bucket := g.ipBucket(r)
 	if !g.acquire("read:"+k.ID, 2) {
 		w.Header().Set("Retry-After", "2")
 		apiError(w, r, http.StatusTooManyRequests, "concurrency", "too many uploads in flight for this key")
 		return
 	}
+	if !g.acquire("readip:"+bucket, 4) {
+		g.release("read:" + k.ID)
+		w.Header().Set("Retry-After", "2")
+		apiError(w, r, http.StatusTooManyRequests, "concurrency", "too many uploads in flight for this address")
+		return
+	}
 	select {
 	case g.readSlots <- struct{}{}:
 	default:
+		g.release("readip:" + bucket)
 		g.release("read:" + k.ID)
 		w.Header().Set("Retry-After", "2")
 		apiError(w, r, http.StatusServiceUnavailable, "concurrency", "the gateway is at capacity; retry in a few seconds")
@@ -452,6 +472,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.cfg.MaxBody))
 	rc.SetReadDeadline(time.Time{})
 	<-g.readSlots
+	g.release("readip:" + bucket)
 	g.release("read:" + k.ID)
 	if err != nil {
 		var mbe *http.MaxBytesError
@@ -609,6 +630,12 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// One prefix cache per key on servers that partition theirs (vLLM
+	// cache_salt, which a server running bitllm --cache-salt mixes with the
+	// pool's own peer id): a buyer cannot time other buyers' prompts against
+	// the cache. A salt the buyer sent is replaced, never passed on.
+	body = setCacheSalt(body, g.cacheSalt(k.ID))
+
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 
@@ -749,6 +776,33 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 // both names goes first: Go reads them case-insensitively (the last one
 // wins) while the node and vLLM read only the exact key, so a body with
 // "max_tokens":100000 and "Max_Tokens":10 must not slip past the limit.
+// cacheSalt is a key's cache_salt: an HMAC under a secret of this process,
+// so no buyer can compute another's.
+func (g *Gateway) cacheSalt(key string) string {
+	m := hmac.New(sha256.New, g.saltKey[:])
+	m.Write([]byte(key))
+	return hex.EncodeToString(m.Sum(nil)[:16])
+}
+
+// setCacheSalt replaces any cache_salt in the body, in any letter case, with salt.
+func setCacheSalt(body []byte, salt string) []byte {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil {
+		return body
+	}
+	for k := range m {
+		if strings.EqualFold(k, "cache_salt") {
+			delete(m, k)
+		}
+	}
+	m["cache_salt"], _ = json.Marshal(salt)
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 func setMaxTokens(body []byte, completion bool, n int64) []byte {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(body, &m) != nil {
