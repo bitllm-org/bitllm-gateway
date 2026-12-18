@@ -18,7 +18,8 @@ import (
 // before the verdict and suspends that key, by the guard's own rules: one
 // hour the first time, revoked the second time, revoked at once for the red
 // lines. When several keys were active it acts on none and logs them for a
-// person, rather than punish the wrong one.
+// person, rather than punish the wrong one. A verdict that names a key (from
+// the per-key guard, bitllm-pool-guard) acts on that key alone.
 type GuardBridge struct {
 	Verdicts string        // guard verdicts.jsonl
 	PoolNode string        // the pool node's peer id
@@ -36,6 +37,7 @@ var redLines = map[string]bool{"minor_sexual": true, "data_theft": true}
 type guardVerdict struct {
 	TS         time.Time `json:"ts"`
 	Node       string    `json:"node"`
+	Key        string    `json:"key"` // set by the per-key guard, which knows who sent it
 	Verdict    string    `json:"verdict"`
 	Category   string    `json:"category"`
 	Confidence float64   `json:"confidence"`
@@ -67,8 +69,16 @@ func (b *GuardBridge) handle(v guardVerdict) string {
 	if v.Node != b.PoolNode || v.Verdict != "ban" || v.Confidence < b.MinConf || v.Category == "ban_evasion" {
 		return "" // ban_evasion matches an operator profile, which says nothing about one key of a shared node
 	}
-	keys, err := keysActive(b.WorkLog, v.TS, b.Window)
-	if err != nil {
+	var keys []string
+	var err error
+	if v.Key != "" {
+		if k := b.key(v.Key); k == nil || !k.Active() {
+			return "none"
+		} else if v.TS.Before(k.Suspended) && !redLines[v.Category] {
+			return "already" // the same offence, judged twice: not a second strike
+		}
+		keys = []string{v.Key}
+	} else if keys, err = keysActive(b.WorkLog, v.TS, b.Window); err != nil {
 		logger.Error("guard bridge: work log", "err", err)
 		return "error"
 	}
@@ -101,6 +111,21 @@ func (b *GuardBridge) handle(v guardVerdict) string {
 	}
 	logger.Warn("guard bridge: key "+act, "key", keys[0], "category", v.Category, "strikes", strikes, "at", v.TS)
 	return act + ":" + keys[0]
+}
+
+// key finds a key by id, nil if there is none.
+func (b *GuardBridge) key(id string) *Key {
+	kf, err := readKeyFile(b.Keys)
+	if err != nil {
+		logger.Error("guard bridge: keys", "err", err)
+		return nil
+	}
+	for _, k := range kf.Keys {
+		if k.ID == id {
+			return k
+		}
+	}
+	return nil
 }
 
 // Run follows the verdict file from its current end, like tail -F.

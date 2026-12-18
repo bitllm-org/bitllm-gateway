@@ -56,6 +56,7 @@ const usageText = `usage:
   bitllm-gateway key list
   bitllm-gateway usage   [-days N]        tokens per key per day
   bitllm-gateway provider -model M -in X -out Y [-brand B]   (a provider's agent: offer a model, signed by the node key)
+  bitllm-gateway stakers -out FILE [-max-eth 320]   snapshot of Ethereum stakers, for serve -stakers
   bitllm-gateway payouts -spec pool.json [-to D] [-json] [-commit]
   bitllm-gateway settle -refunds -payouts [-dry-run]   pay refunds and statements from the pool wallet
                                            what each provider is owed, from work.jsonl
@@ -81,6 +82,8 @@ func main() {
 		err = payoutsCmd(os.Args[2:])
 	case "provider":
 		err = providerCmd(os.Args[2:])
+	case "stakers":
+		err = stakersCmd(os.Args[2:])
 	case "settle":
 		err = settleCmd(os.Args[2:])
 	case "-h", "--help", "help":
@@ -113,6 +116,7 @@ func serve(args []string) error {
 	priceOut := fs.Float64("price-out", 0.20, "paid usage: USD per million output tokens")
 	maxBal := fs.Float64("max-balance", 100, "most USD a key may hold (balance plus unpaid invoices); bounds what anyone can lose if the pool disappears")
 	topupFee := fs.Float64("topup-fee", 0.01, "share of each top-up (USDC or ETH) kept by the pool as its fee (token prices pass through)")
+	freeConc := fs.Int("free-concurrent", 0, "requests on free tokens served at once, for all keys together, so they cannot crowd out buyers who pay; 0 = no limit")
 	paidConc := fs.Int("paid-concurrent", 8, "concurrent requests for a key with a positive balance")
 	openSignup := fs.Bool("signup", false, "let anyone get a key with POST /keys (one per IP per day)")
 	ipHeader := fs.String("client-ip-header", "", "take the client IP from this header, e.g. CF-Connecting-IP behind a Cloudflare tunnel")
@@ -121,6 +125,12 @@ func serve(args []string) error {
 	guardF := fs.String("guard-verdicts", "", "the ring guard's verdicts.jsonl: suspend the key behind a ban of -pool-node")
 	poolNode := fs.String("pool-node", "", "peer id of the node this gateway sends through (for -guard-verdicts, and shown to providers)")
 	specF := fs.String("spec", env("BITLLM_GW_SPEC", ""), "pool spec (see pool.example.json): offer only its standard models; empty = every model the node offers")
+	stakersF := fs.String("stakers", "", "snapshot written by 'bitllm-gateway stakers': give free tokens to the Ethereum stakers in it (GET /stakers); empty = off")
+	stakerDaily := fs.Int64("stakers-daily", 5_000_000, "free tokens per staker per UTC day")
+	stakerUntil := fs.String("stakers-until", "", "when the stakers' free tokens end, RFC 3339; empty = no end")
+	stakerOrigin := fs.String("stakers-origin", "https://bitllm.org", "the web page that may call /stakers from a browser")
+	stakerModel := fs.String("stakers-model", "", "the model the free tokens are for, as shown to stakers")
+	stakerRPC := fs.String("stakers-rpc", defaultChains[0].RPC, "Ethereum RPC for contract wallets' signatures (Safe)")
 	fs.Parse(args)
 
 	u, err := url.Parse(*upstream)
@@ -138,10 +148,27 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	g := NewGateway(Config{PoolNode: *poolNode, Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily, PaidConcurrent: *paidConc},
+	g := NewGateway(Config{PoolNode: *poolNode, Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily, PaidConcurrent: *paidConc, FreeInflight: *freeConc},
 		keys, usage, NewProbes(*netURL, *ttl))
 	if *openSignup {
 		g.signup = NewSignup(filepath.Join(*data, "keys.json"), *ipHeader)
+	}
+	if *stakersF != "" {
+		if *freePoolF <= 0 { // thousands of keys: without a shared cap they own the hardware
+			return errors.New("-stakers needs -free-pool, the most free tokens all keys may use per day")
+		}
+		st, err := OpenStakers(*stakersF, *data)
+		if err != nil {
+			return err
+		}
+		if *stakerUntil != "" {
+			if st.Until, err = time.Parse(time.RFC3339, *stakerUntil); err != nil {
+				return fmt.Errorf("-stakers-until: %w", err)
+			}
+		}
+		st.Daily, st.Origin, st.Model, st.RPC = *stakerDaily, *stakerOrigin, *stakerModel, *stakerRPC
+		g.stakers = st
+		logger.Info("free tokens for stakers", "addresses", len(st.list.Addresses), "snapshot", st.list.Taken, "daily", st.Daily, "until", *stakerUntil)
 	}
 	ipUsage, err := OpenUsage(filepath.Join(*data, "free-usage.json"))
 	if err != nil {
@@ -165,6 +192,9 @@ func serve(args []string) error {
 		g.setSpec(spec)
 	} else {
 		g.setSpec(nil)
+	}
+	if ms := g.sp().model(*stakerModel); *stakersF != "" && (ms == nil || !ms.Free) {
+		return fmt.Errorf("-stakers needs -stakers-model to be a free model of -spec, or the free tokens go to any node; %q is not", *stakerModel)
 	}
 	work, err := OpenWorkLog(filepath.Join(*data, "work.jsonl"))
 	if err != nil {

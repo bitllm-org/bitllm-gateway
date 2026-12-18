@@ -35,6 +35,12 @@ type Config struct {
 	ClientIPHeader string
 	// MaxInflight: requests in flight for all keys together (0 = 64).
 	MaxInflight int
+	// FreeInflight: how many of those may be on free tokens at once (0 = no
+	// limit). The serving node sees one peer and one queue, so without it a
+	// crowd of free requests stands in front of the buyers who pay.
+	FreeInflight int
+	// FreeWait: how long a free request waits for one of those slots (0 = 30 s).
+	FreeWait time.Duration
 	// MinFreeOutput: a free request must leave at least this many tokens
 	// for the answer (0 = 64).
 	MinFreeOutput int64
@@ -63,6 +69,7 @@ type Gateway struct {
 	reportIPLimit  dayLimit
 	reportDayLimit dayLimit
 	free           *freePool
+	stakers        *Stakers // nil: no offer for stakers
 	probes         *Probes
 	proxy          *httputil.ReverseProxy
 	client         *http.Client
@@ -70,6 +77,8 @@ type Gateway struct {
 	mu        sync.Mutex
 	inflight  map[string]int
 	slots     chan struct{}    // MaxInflight
+	freeSlots chan struct{}    // FreeInflight; nil = no limit
+	freeQueue chan struct{}    // free requests waiting for one, so they cannot fill slots
 	readSlots chan struct{}    // request bodies being read at once
 	resv      map[string]int64 // free tokens reserved by requests in flight, per key, per address and for the pool
 	ipUsage   *Usage           // free tokens used per client address per day
@@ -108,6 +117,13 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 		g.cfg.MaxInflight = 64
 	}
 	g.slots = make(chan struct{}, cfg.MaxInflight)
+	if cfg.FreeInflight > 0 {
+		g.freeSlots = make(chan struct{}, cfg.FreeInflight)
+		g.freeQueue = make(chan struct{}, max(1, cfg.MaxInflight/2-cfg.FreeInflight))
+	}
+	if cfg.FreeWait == 0 {
+		g.cfg.FreeWait = 30 * time.Second
+	}
 	g.hf = NewHFChecker()
 	g.readSlots = make(chan struct{}, 16)
 	if g.cfg.MinFreeOutput == 0 {
@@ -154,6 +170,7 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", g.health)
 	mux.HandleFunc("GET /{$}", g.serveIndex)
 	mux.HandleFunc("/keys", g.serveSignup)
+	mux.HandleFunc("/stakers", g.serveStakers)
 	mux.HandleFunc("GET /payouts", g.servePayouts)
 	mux.HandleFunc("/providers", g.serveProviders)
 	mux.HandleFunc("/providers/", g.serveProviders)
@@ -327,7 +344,7 @@ func (g *Gateway) limits(k *Key) (int, int64) {
 	if k.MaxConcurrent > 0 {
 		c = k.MaxConcurrent
 	}
-	if k.DailyTokens > 0 {
+	if k.DailyTokens > 0 && (k.FreeUntil.IsZero() || time.Now().Before(k.FreeUntil)) {
 		d = k.DailyTokens
 	}
 	return c, d
@@ -341,6 +358,40 @@ func (g *Gateway) acquire(id string, max int) bool {
 	}
 	g.inflight[id]++
 	return true
+}
+
+// acquireFree takes a slot for a request on free tokens, waiting FreeWait for
+// one. False: none came free, too many wait already, or the client left.
+func (g *Gateway) acquireFree(ctx context.Context) bool {
+	if g.freeSlots == nil {
+		return true
+	}
+	select {
+	case g.freeSlots <- struct{}{}:
+		return true
+	default:
+	}
+	select {
+	case g.freeQueue <- struct{}{}:
+		defer func() { <-g.freeQueue }()
+	default:
+		return false
+	}
+	t := time.NewTimer(g.cfg.FreeWait)
+	defer t.Stop()
+	select {
+	case g.freeSlots <- struct{}{}:
+		return true
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	return false
+}
+
+func (g *Gateway) releaseFree() {
+	if g.freeSlots != nil {
+		<-g.freeSlots
+	}
 }
 
 func (g *Gateway) release(id string) {
@@ -577,6 +628,13 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !paid {
+		if !g.acquireFree(r.Context()) {
+			g.unreserve(k.ID, ip, reserved)
+			w.Header().Set("Retry-After", "10")
+			apiError(w, r, http.StatusTooManyRequests, "concurrency", "all slots for free requests are busy; retry in a few seconds")
+			return
+		}
+		defer g.releaseFree()
 		body = setMaxTokens(body, meta.MaxCompl > 0, allowedOut)
 	}
 	// One answer per request: n or best_of would multiply the output past
@@ -670,6 +728,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		total := in + out
 		free := min(total, reserved)
+		if !paid {
+			free = total // admitted as free: what the estimate missed is not a debt
+		}
 		if sp != nil && !sp.Models[served].Free {
 			free = 0 // a fallback to a partner's model is never free
 		}
@@ -709,6 +770,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		fwd := rewriteForProvider(body, net)
+		if ms := sp.model(cand); ms != nil && !ms.PassThrough && peerID != "" && slices.Contains(sp.Trusted, peerID) {
+			fwd = g.tagKey(fwd, r.URL.Path, k.ID)
+		}
 		r.Header.Del("X-Bitllm-Ask-Peer-Gw")
 		if peerID != "" {
 			r.Header.Set("X-Bitllm-Ask-Peer-Gw", peerID) // set by us, after the buyer's headers were read
@@ -782,6 +846,32 @@ func (g *Gateway) cacheSalt(key string) string {
 	m := hmac.New(sha256.New, g.saltKey[:])
 	m.Write([]byte(key))
 	return hex.EncodeToString(m.Sum(nil)[:16])
+}
+
+// tagKey tells the abuse check on the pool's own node which key sent a
+// request, in the field each API has for that. Whatever the buyer put there is
+// replaced. The tag carries a MAC, so nobody else who reaches the node can put
+// a request in another key's name. A partner's node never gets it.
+func (g *Gateway) tagKey(body []byte, path, key string) []byte {
+	if g.stakers == nil {
+		return body
+	}
+	tag := key + "." + g.stakers.mac("guard:"+key)
+	body = dropFields(body, "user", "metadata")
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil {
+		return body
+	}
+	if path == "/v1/messages" {
+		m["metadata"], _ = json.Marshal(map[string]string{"user_id": tag})
+	} else {
+		m["user"], _ = json.Marshal(tag)
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 // setCacheSalt replaces any cache_salt in the body, in any letter case, with salt.

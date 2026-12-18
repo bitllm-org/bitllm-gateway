@@ -58,7 +58,7 @@ Then point a client at it:
     # OpenAI clients: base URL http://127.0.0.1:8899/v1, API key <key>
 
 Claude Code also sends background requests (titles, summaries) to its "small
-fast model". Set `ANTHROPIC_SMALL_FAST_MODEL` to a BitLLM model too. Those
+fast model". Set `ANTHROPIC_DEFAULT_HAIKU_MODEL` to a BitLLM model too. Those
 requests count against the same concurrency and token limits.
 
 ## Admin CLI
@@ -268,6 +268,32 @@ partner serves them. List one only with the partner's agreement.
   partner is paid exactly that. The pool's income is `-topup-fee` (default 1%) of each top-up.
 - Free tokens apply only to models marked `free` (the pool's own hardware). A key without a
   balance is routed to those only; partner models need a prepaid balance (402 otherwise).
+- A `free` model must name the pool's node that serves it: `net_model` (its name on the network)
+  and `peer` (one of `trusted_providers`). The network routes by name, and anybody may serve a name.
+
+### Free tokens for Ethereum stakers
+
+`bitllm-gateway stakers -out stakers.json` asks a public beacon node for every active validator and
+keeps the withdrawal addresses with at most 320 ETH (`-max-eth`). `serve -stakers stakers.json` then
+gives each of them `-stakers-daily` free tokens a day on `-stakers-model`, until `-stakers-until`,
+within `-free-pool` for all keys together. Set `-free-concurrent` below what the node serves at
+once: to the node the whole gateway is one peer, so free requests would otherwise queue in front of
+the buyers who pay.
+
+- `GET /stakers` explains it, for people and agents. `GET /stakers?address=0x...` returns a text to
+  sign, and `POST /stakers` with the signature returns the key. Plain wallets sign with
+  `personal_sign`; contract wallets such as Safe are asked on chain (EIP-1271, `-stakers-rpc`).
+- One key per address. A newer signature replaces the secret and keeps the usage, balance and any
+  suspension. A revoked key stays revoked.
+- The key's owner is a keyed hash of the address. The salt is `stakers.salt` in the data directory:
+  back it up, because with a new salt every address could claim again.
+
+### Acting on abuse
+
+`-guard-verdicts FILE -pool-node ID` follows the verdicts of a checker that runs outside the
+gateway. A ban with a `key` suspends that key for an hour, and revokes it the second time (at once for
+sexual content involving minors and for stolen personal data). A ban without one is acted on only if a
+single key was active in the 15 minutes before.
 
 ### Balance cap and refunds
 
