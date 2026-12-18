@@ -181,6 +181,9 @@ func serve(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *specF != "" {
+		go g.watchSpec(ctx, *specF, 5*time.Second)
+	}
 	if *payTo != "" {
 		var cs []ChainCfg
 		known := defaultChains

@@ -416,6 +416,8 @@ func (g *Gateway) refreshSpec() {
 	if g.offers == nil {
 		return
 	}
+	g.specMu.Lock()
+	defer g.specMu.Unlock()
 	g.specPtr.Store(withOffers(g.baseSpec, g.offers.List()))
 }
 

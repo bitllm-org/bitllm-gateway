@@ -47,6 +47,7 @@ type Gateway struct {
 	signup  *Signup  // nil: keys only by hand
 	// The spec the gateway serves: the operator's spec (baseSpec) plus the
 	// providers' signed offers, swapped atomically when an offer arrives.
+	specMu      sync.Mutex // guards baseSpec and the swap of specPtr
 	baseSpec    *PoolSpec
 	specPtr     atomic.Pointer[PoolSpec]
 	offers      *OfferBook // nil: no self-service offers
@@ -264,6 +265,8 @@ func (g *Gateway) sp() *PoolSpec { return g.specPtr.Load() }
 
 // setSpec installs the operator's spec, merged with any offers.
 func (g *Gateway) setSpec(s *PoolSpec) {
+	g.specMu.Lock()
+	defer g.specMu.Unlock()
 	g.baseSpec = s
 	if g.offers != nil {
 		g.specPtr.Store(withOffers(s, g.offers.List()))
@@ -638,8 +641,12 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			if paid && g.billing != nil {
 				wk.Charged = &charged
 			}
-			if sp != nil && sp.Models[served].PassThrough {
-				wk.Price = &price
+			if ms := sp.model(served); ms != nil {
+				if ms.PassThrough {
+					wk.Price = &price
+				} else if len(ms.Pay) > 0 {
+					wk.Pay = ms.Pay // paid at the rates of the day it was served
+				}
 			}
 			wk.measure(start, m)
 			rec.TTFTms, rec.TokS = wk.TTFTms, wk.TokS
