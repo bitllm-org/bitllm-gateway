@@ -252,12 +252,20 @@ func (c *settleCfg) walletAddress() string {
 // this machine (safe to try again), and the tx hash as soon as it did.
 // The words are read by cast from the file, never logged.
 // With eth, units are gwei of plain ETH instead.
+// sendGasUSDC: the gas limit of a USDC transfer. USDC's code is fixed, so a
+// recipient cannot make it cost more; this only bounds the worst case.
+const sendGasUSDC = 100_000
+
 func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx string, broadcast bool, err error) {
 	cmd := exec.Command(c.cast, "send", chain.Token, "transfer(address,uint256)(bool)", addr, strconv.FormatInt(units, 10),
-		"--mnemonic", c.mnemonic, "--rpc-url", chain.RPC, "--async")
+		"--mnemonic", c.mnemonic, "--rpc-url", chain.RPC, "--async", "--gas-limit", strconv.Itoa(sendGasUSDC))
 	if eth {
+		// A fixed limit: without it cast estimates against the recipient's
+		// code, and a contract that burns gas in receive() would make the
+		// pool pay millions of gas for one refund or payout. A plain
+		// transfer needs 21000; a contract that needs more just fails.
 		cmd = exec.Command(c.cast, "send", addr, "--value", strconv.FormatInt(units, 10)+"000000000",
-			"--mnemonic", c.mnemonic, "--rpc-url", chain.RPC, "--async")
+			"--mnemonic", c.mnemonic, "--rpc-url", chain.RPC, "--async", "--gas-limit", strconv.Itoa(refundGasETH))
 	}
 	before, nerr := c.pendingNonce(chain)
 	if nerr != nil {

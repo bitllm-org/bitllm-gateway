@@ -1,0 +1,158 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Regression tests for the 2026-12-18 money-path audit.
+
+const secApprovalSig = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"
+
+// secFake: the primary RPC returns whatever logs are set (it may lie); the
+// verify RPC finds receipts by case-insensitive hash, as geth does, holding
+// the log that is really on chain.
+type secFake struct {
+	head uint64
+	logs []map[string]any
+	real map[string]map[string]any // lowercase tx -> on-chain log
+}
+
+func (f *secFake) serve(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+	var res any
+	switch req.Method {
+	case "eth_getTransactionReceipt":
+		var tx string
+		json.Unmarshal(req.Params[0], &tx)
+		if l, ok := f.real[strings.ToLower(tx)]; ok {
+			res = map[string]any{"status": "0x1", "blockNumber": l["blockNumber"], "logs": []any{l}}
+		}
+	case "eth_getBlockByNumber":
+		res = map[string]any{"timestamp": fmt.Sprintf("0x%x", time.Now().Unix())}
+	case "eth_blockNumber":
+		res = fmt.Sprintf("0x%x", f.head)
+	case "eth_getLogs":
+		res = f.logs
+	}
+	json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
+}
+
+func secSetup(t *testing.T) (*Billing, *secFake, ChainCfg) {
+	f := &secFake{head: 1000, real: map[string]map[string]any{}}
+	p := httptest.NewServer(http.HandlerFunc(f.serve))
+	v := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(p.Close)
+	t.Cleanup(v.Close)
+	c := ChainCfg{Name: "base", RPC: p.URL, VerifyRPC: v.URL, Token: "0xtoken", Symbol: "USDC", Confirmations: 5, Overlap: 50}
+	b, err := OpenBilling(filepath.Join(t.TempDir(), "billing.json"), testPayTo, []ChainCfg{c}, 1, 0.25, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, f, b.chains["base"]
+}
+
+func secLog(sig, tx string, blk uint64, units int64) map[string]any {
+	return map[string]any{
+		"address": "0xtoken", "blockNumber": fmt.Sprintf("0x%x", blk), "transactionHash": tx, "logIndex": "0x0",
+		"topics": []string{sig, "0x000000000000000000000000" + strings.Repeat("ab", 20), "0x000000000000000000000000" + testPayTo[2:]},
+		"data":   fmt.Sprintf("0x%064x", units),
+	}
+}
+
+// USDC.approve(pool, X) leaves a real log shaped like a Transfer to the pool
+// but moves nothing. A lying primary RPC returning it must not mint balance.
+func TestSecApprovalDoesNotMint(t *testing.T) {
+	b, f, c := secSetup(t)
+	inv, _ := b.NewInvoice("attacker", "base", 100, "")
+	l := secLog(secApprovalSig, "0xaaaa", f.head-10, inv.Units)
+	f.real["0xaaaa"], f.logs = l, []map[string]any{l}
+	b.scan(context.Background(), c)
+	if got := b.Balance("attacker"); got != 0 {
+		t.Fatalf("an Approval log credited %d micro-USD", got)
+	}
+}
+
+// One real Transfer replayed with its hash in other letter case pays once.
+func TestSecHashCaseReplayPaysOnce(t *testing.T) {
+	b, f, c := secSetup(t)
+	inv, _ := b.NewInvoice("attacker", "base", 10, "")
+	l := secLog(transferSig, "0xabcdef", f.head-10, inv.Units)
+	f.real["0xabcdef"], f.logs = l, []map[string]any{l}
+	b.scan(context.Background(), c)
+	if b.Balance("attacker") != inv.Units {
+		t.Fatalf("genuine payment not credited: %d", b.Balance("attacker"))
+	}
+	b.mu.Lock()
+	b.st.Invoices = append(b.st.Invoices, &Invoice{ID: "x", Key: "attacker2", Chain: "base", Units: inv.Units, Created: time.Now().Add(-time.Minute), Expires: time.Now().Add(time.Hour)})
+	b.mu.Unlock()
+	l2 := secLog(transferSig, "0xABCDEF", f.head-10, inv.Units)
+	f.logs = []map[string]any{l2}
+	f.head += 5
+	b.scan(context.Background(), c)
+	if got := b.Balance("attacker2"); got != 0 {
+		t.Fatalf("one transfer paid a second invoice: %d", got)
+	}
+}
+
+// A malformed log from the primary RPC (short sender topic) neither credits
+// nor crashes the watcher.
+func TestSecShortTopicNoPanic(t *testing.T) {
+	b, f, c := secSetup(t)
+	inv, _ := b.NewInvoice("k", "base", 10, "")
+	l := secLog(transferSig, "0xbbbb", f.head-10, inv.Units)
+	l["topics"] = []string{transferSig, "0x01", "0x000000000000000000000000" + testPayTo[2:]}
+	f.real["0xbbbb"], f.logs = l, []map[string]any{l}
+	b.scan(context.Background(), c)
+	if got := b.Balance("k"); got != 0 {
+		t.Fatalf("malformed log credited %d", got)
+	}
+}
+
+// Every transfer settle sends carries a fixed gas limit, so a recipient
+// contract cannot make the pool pay for gas it burns.
+func TestSecSendHasGasLimit(t *testing.T) {
+	dir := t.TempDir()
+	args := filepath.Join(dir, "args")
+	cast := filepath.Join(dir, "cast")
+	script := "#!/bin/sh\necho \"$@\" >> " + args + "\ncase \"$1\" in\n nonce) echo 7;;\n send) echo 0x" + strings.Repeat("a", 64) + ";;\n receipt) echo 1;;\nesac\n"
+	if err := os.WriteFile(cast, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "address"), []byte(testPayTo), 0o600)
+	c := &settleCfg{cast: cast, mnemonic: filepath.Join(dir, "account.words")}
+	chain := ChainCfg{Name: "ethereum", RPC: "http://127.0.0.1:1", Token: "0xtoken"}
+	for _, eth := range []bool{true, false} {
+		if _, _, err := c.send(chain, "0x"+strings.Repeat("cd", 20), 1000, eth); err != nil {
+			t.Fatalf("eth=%v: %v", eth, err)
+		}
+	}
+	raw, _ := os.ReadFile(args)
+	var sends []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "send ") {
+			sends = append(sends, line)
+		}
+	}
+	if len(sends) != 2 {
+		t.Fatalf("sends: %q", sends)
+	}
+	if !strings.Contains(sends[0], "--gas-limit 21000") {
+		t.Errorf("ETH send without a 21000 gas limit: %s", sends[0])
+	}
+	if !strings.Contains(sends[1], fmt.Sprintf("--gas-limit %d", sendGasUSDC)) {
+		t.Errorf("USDC send without a gas limit: %s", sends[1])
+	}
+}
