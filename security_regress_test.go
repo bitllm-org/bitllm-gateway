@@ -226,3 +226,27 @@ func TestSecRefundSaveFailureRollsBack(t *testing.T) {
 		t.Fatalf("after a failed save: balance %d, refunds %d", got, len(b.st.Refunds))
 	}
 }
+
+// The block time that decides which invoice a transfer may pay comes from
+// the second RPC, not the one that returned the log.
+func TestSecBlockTimeFromVerifyRPC(t *testing.T) {
+	var asked []string
+	mk := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct{ Method string }
+			json.NewDecoder(r.Body).Decode(&req)
+			if req.Method == "eth_getBlockByNumber" {
+				asked = append(asked, name)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"timestamp": "0x10"}})
+		}))
+	}
+	p, v := mk("primary"), mk("verify")
+	defer p.Close()
+	defer v.Close()
+	b, _ := newTestBilling(t, t.TempDir())
+	b.blockTime(context.Background(), ChainCfg{RPC: p.URL, VerifyRPC: v.URL}, 5)
+	if len(asked) != 1 || asked[0] != "verify" {
+		t.Fatalf("block time asked of %v", asked)
+	}
+}

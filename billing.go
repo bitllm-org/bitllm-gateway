@@ -849,7 +849,13 @@ func (b *Billing) blockTime(ctx context.Context, c ChainCfg, blk uint64) time.Ti
 	var h struct {
 		Timestamp string `json:"timestamp"`
 	}
-	if b.rpc(ctx, c.RPC, "eth_getBlockByNumber", []any{fmt.Sprintf("0x%x", blk), false}, &h) != nil {
+	// From the second RPC when there is one: the time decides which invoice
+	// a transfer may pay, so the RPC that found the log must not set it.
+	url := c.RPC
+	if c.VerifyRPC != "" {
+		url = c.VerifyRPC
+	}
+	if b.rpc(ctx, url, "eth_getBlockByNumber", []any{fmt.Sprintf("0x%x", blk), false}, &h) != nil {
 		return time.Time{}
 	}
 	ts, err := hexU(h.Timestamp)
