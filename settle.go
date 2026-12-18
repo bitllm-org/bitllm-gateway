@@ -247,43 +247,51 @@ func (c *settleCfg) walletAddress() string {
 	return strings.TrimSpace(string(b))
 }
 
+// sendGasUSDC: the gas limit of a USDC transfer. USDC's code is fixed, so a
+// recipient cannot make it cost more; this only bounds the worst case.
+const sendGasUSDC = 100_000
+
 // send broadcasts a transfer of units of the chain's USDC to addr and
 // waits for it to be mined. It returns broadcast=false when nothing left
 // this machine (safe to try again), and the tx hash as soon as it did.
 // The words are read by cast from the file, never logged.
 // With eth, units are gwei of plain ETH instead.
-// sendGasUSDC: the gas limit of a USDC transfer. USDC's code is fixed, so a
-// recipient cannot make it cost more; this only bounds the worst case.
-const sendGasUSDC = 100_000
-
+//
+// It signs first (cast mktx) and only then publishes, so the hash is known
+// before anything goes out. A failure while signing sent nothing; any
+// failure from publish on is left to a person: the node may have taken the
+// transaction, and signing a new one would pay twice. (Publishing the same
+// signed transaction again is always safe: it carries its nonce.)
 func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx string, broadcast bool, err error) {
-	cmd := exec.Command(c.cast, "send", chain.Token, "transfer(address,uint256)(bool)", addr, strconv.FormatInt(units, 10),
-		"--mnemonic", c.mnemonic, "--rpc-url", chain.RPC, "--async", "--gas-limit", strconv.Itoa(sendGasUSDC))
+	args := []string{"mktx", chain.Token, "transfer(address,uint256)(bool)", addr, strconv.FormatInt(units, 10),
+		"--gas-limit", strconv.Itoa(sendGasUSDC)}
 	if eth {
 		// A fixed limit: without it cast estimates against the recipient's
 		// code, and a contract that burns gas in receive() would make the
 		// pool pay millions of gas for one refund or payout. A plain
 		// transfer needs 21000; a contract that needs more just fails.
-		cmd = exec.Command(c.cast, "send", addr, "--value", strconv.FormatInt(units, 10)+"000000000",
-			"--mnemonic", c.mnemonic, "--rpc-url", chain.RPC, "--async", "--gas-limit", strconv.Itoa(refundGasETH))
+		args = []string{"mktx", addr, "--value", strconv.FormatInt(units, 10) + "000000000", "--gas-limit", strconv.Itoa(refundGasETH)}
 	}
-	before, nerr := c.pendingNonce(chain)
-	if nerr != nil {
-		return "", false, nerr // nothing sent
-	}
+	args = append(args, "--mnemonic", c.mnemonic, "--rpc-url", chain.RPC)
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	tx = strings.TrimSpace(string(out))
+	mk := exec.Command(c.cast, args...)
+	mk.Stderr = &stderr
+	out, err := mk.Output()
+	raw := strings.TrimSpace(string(out))
+	if err != nil || !strings.HasPrefix(raw, "0x") {
+		return "", false, fmt.Errorf("cast mktx: %v: %s", err, strings.TrimSpace(stderr.String())) // nothing sent
+	}
+	h, err := exec.Command(c.cast, "keccak", raw).Output()
+	tx = strings.TrimSpace(string(h))
 	if err != nil || !strings.HasPrefix(tx, "0x") || len(tx) != 66 {
-		err = fmt.Errorf("cast send: %v: %s", err, strings.TrimSpace(stderr.String()))
-		// No hash came back, but the node may have taken the transaction
-		// (a timeout after it accepted it). If the wallet's nonce moved, or
-		// cannot be read, something may be out: never send again on our own.
-		if after, nerr := c.pendingNonce(chain); nerr != nil || after != before {
-			return "", true, fmt.Errorf("%v; the wallet's nonce moved (%d to %d, %v): it may have gone out, a person must check", err, before, after, nerr)
-		}
-		return "", false, err
+		return "", false, fmt.Errorf("cast keccak: %v", err) // nothing sent
+	}
+	stderr.Reset()
+	pub := exec.Command(c.cast, "publish", raw, "--rpc-url", chain.RPC, "--async")
+	pub.Stderr = &stderr
+	out, err = pub.Output()
+	if got := strings.TrimSpace(string(out)); err != nil || !strings.EqualFold(got, tx) {
+		return tx, true, fmt.Errorf("publish %s: %v %q: %s; it may have gone out, a person must check (never sign a new one for it)", tx, err, got, strings.TrimSpace(stderr.String()))
 	}
 	rc := exec.Command(c.cast, "receipt", tx, "status", "--rpc-url", chain.RPC, "--confirmations", "1")
 	st, err := rc.Output()
@@ -294,15 +302,6 @@ func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx
 		return tx, true, fmt.Errorf("transfer %s failed on chain (status %s)", tx, strings.TrimSpace(string(st)))
 	}
 	return tx, true, nil
-}
-
-// pendingNonce: the wallet's next nonce, counting transactions not yet mined.
-func (c *settleCfg) pendingNonce(chain ChainCfg) (uint64, error) {
-	out, err := exec.Command(c.cast, "nonce", "--block", "pending", "--rpc-url", chain.RPC, c.walletAddress()).Output()
-	if err != nil {
-		return 0, fmt.Errorf("cannot read the wallet's nonce: %v", err)
-	}
-	return strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
 }
 
 func (c *settleCfg) transfer(chain ChainCfg, addr string, units int64, eth bool) (string, bool, error) {
