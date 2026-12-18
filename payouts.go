@@ -296,6 +296,9 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 		l.Out += w.Out
 		if ok {
 			p := ms.Pay[k.lane]
+			if lp, ok := w.Pay[k.lane]; ok {
+				p = lp
+			}
 			if ms.PassThrough {
 				p = ms.Sell
 				if w.Price != nil {

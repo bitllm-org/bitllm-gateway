@@ -28,6 +28,9 @@ type Work struct {
 	// Price: what the buyer was charged per million tokens, on a pass-through
 	// model. The provider is paid this, whatever it has changed its price to since.
 	Price *Price `json:"price,omitempty"`
+	// Pay: on the pool's own (non pass-through) models, the spec's pay per
+	// lane when it was served, so a price change applies from then on only.
+	Pay map[string]Price `json:"pay,omitempty"`
 	// The part of the charge paid from the buyer's ETH: gwei, and what it was
 	// worth in micro-USD then. On a pass-through model the provider is paid
 	// that ETH, and only the rest in USDC.

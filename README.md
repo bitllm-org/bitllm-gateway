@@ -176,7 +176,9 @@ prints what each provider is owed for all unsettled work before `-to` (default t
 paid twice and held work comes back in a later statement. `pool.example.json` shows the spec: the pool's standard models
 (weights hash, quant, engine family: MLX 4-bit and NVFP4 of the same weights are separate entries),
 pay per million tokens in the fast and economy lane, and the fast bar (max time to first token, min
-tokens per second). Rules:
+tokens per second). A running gateway reloads the `-spec` file within ~5 s of a save, no restart: a
+price change applies to requests from then on, each request is paid at the pay of the moment it was
+served, and a file that does not load keeps the last good spec. Rules:
 
 - Only work by a provider that passed the spot checks of the pool's own node (`bitllm --audit`,
   `GET /audits`) for that model is paid. Unchecked or suspect: held until the checks pass.
