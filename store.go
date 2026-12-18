@@ -40,6 +40,9 @@ type Key struct {
 	// Claimed: the date in the message a staker signed for this key. Only a
 	// newer message can replace the key, so a used signature is worthless.
 	Claimed time.Time `json:"claimed,omitzero"`
+	// Via: a keyed hash of the linked wallet that claimed it (linked.go);
+	// empty = the withdrawal address itself.
+	Via string `json:"via,omitempty"`
 }
 
 func (k *Key) Active() bool { return k.Revoked.IsZero() }

@@ -130,7 +130,7 @@ func serve(args []string) error {
 	stakerUntil := fs.String("stakers-until", "", "when the stakers' free tokens end, RFC 3339; empty = no end")
 	stakerOrigin := fs.String("stakers-origin", "https://bitllm.org", "the web page that may call /stakers from a browser")
 	stakerModel := fs.String("stakers-model", "", "the model the free tokens are for, as shown to stakers")
-	stakerRPC := fs.String("stakers-rpc", defaultChains[0].RPC, "Ethereum RPC for contract wallets' signatures (Safe)")
+	stakerRPC := fs.String("stakers-rpc", "https://eth.drpc.org,https://rpc.mevblocker.io,https://cloudflare-eth.com", "Ethereum RPCs, tried in order, for contract wallets' signatures and the transactions that link a wallet; they must keep old receipts")
 	fs.Parse(args)
 
 	u, err := url.Parse(*upstream)

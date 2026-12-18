@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	crand "crypto/rand"
@@ -37,6 +36,9 @@ type StakerList struct {
 type StakerEntry struct {
 	Validators int     `json:"n"`
 	ETH        float64 `json:"eth"`
+	// Keys: the first 8 bytes of each validator's public key. A deposit made
+	// before its withdrawal address was set names only the key.
+	Keys []string `json:"k,omitempty"`
 }
 
 // Stakers serves /stakers.
@@ -48,7 +50,7 @@ type Stakers struct {
 	Until    time.Time // the free tokens end here; zero = no end
 	Origin   string    // the web page allowed to call this from a browser
 	Model    string    // the model the free tokens are for, shown to the user
-	RPC      string    // for contract wallets (EIP-1271); empty = not supported
+	RPC      string    // Ethereum nodes, comma separated: for contract wallets (EIP-1271) and linked wallets; empty = neither
 	client   *http.Client
 	now      func() time.Time
 
@@ -59,7 +61,7 @@ type Stakers struct {
 
 const (
 	stakerMsgTTL   = 24 * time.Hour // long enough to fetch a hardware wallet
-	stakerMaxTries = 30
+	stakerMaxTries = 60
 )
 
 func OpenStakers(listPath, dataDir string) (*Stakers, error) {
@@ -111,16 +113,28 @@ func stakerMessage(addr string, issued time.Time) string {
 }
 
 var errStakerBanned = errors.New("the key of this address was revoked for abuse")
+var errStakerTaken = errors.New("this address already has a key from another wallet: only that wallet, or the withdrawal address itself, can replace it")
+var errWalletUsed = errors.New("this wallet already has a key for another staker: a linked wallet can claim for one address")
 var errStakerReplay = errors.New("this message was already used: ask for a new one and sign that")
 
 // issue gives addr its key. An address has one key for good: claiming again
 // replaces the secret and keeps the key's id, and with it today's usage, any
-// prepaid balance and any suspension.
-func (s *Stakers) issue(addr string, issued time.Time) (k *Key, tok string, err error) {
+// prepaid balance and any suspension. wallet is the linked wallet that signed,
+// "" for the withdrawal address itself, which always has the last word.
+func (s *Stakers) issue(addr, wallet string, issued time.Time) (k *Key, tok string, err error) {
+	via := ""
+	if wallet != "" {
+		via = s.mac("via:" + wallet)
+	}
 	raw := make([]byte, 32)
 	crand.Read(raw)
 	k, tok = newKey(raw, s.owner(addr), "")
 	err = editKeys(s.keysPath, func(kf *keyFile) error {
+		for _, old := range kf.Keys {
+			if via != "" && old.Via == via && old.Owner != k.Owner {
+				return errWalletUsed
+			}
+		}
 		for _, old := range kf.Keys {
 			if old.Owner != k.Owner {
 				continue
@@ -128,14 +142,17 @@ func (s *Stakers) issue(addr string, issued time.Time) (k *Key, tok string, err 
 			if !old.Active() {
 				return errStakerBanned
 			}
+			if via != "" && old.Via != via {
+				return errStakerTaken
+			}
 			if !issued.After(old.Claimed) {
 				return errStakerReplay
 			}
-			old.Hash, old.Prefix, old.Claimed, old.DailyTokens, old.FreeUntil = k.Hash, k.Prefix, issued, s.Daily, s.Until
+			old.Hash, old.Prefix, old.Claimed, old.DailyTokens, old.FreeUntil, old.Via = k.Hash, k.Prefix, issued, s.Daily, s.Until, via
 			k = old
 			return nil
 		}
-		k.Claimed, k.DailyTokens, k.FreeUntil = issued, s.Daily, s.Until
+		k.Claimed, k.DailyTokens, k.FreeUntil, k.Via = issued, s.Daily, s.Until, via
 		kf.Keys = append(kf.Keys, k)
 		return nil
 	})
@@ -157,38 +174,21 @@ func (s *Stakers) signedBy(ctx context.Context, addr, msg string, sig []byte) (b
 	if pad := len(sig) % 32; pad != 0 {
 		data += strings.Repeat("00", 32-pad)
 	}
-	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "eth_call",
-		"params": []any{map[string]string{"to": addr, "data": "0x" + data}, "latest"}})
-	req, _ := http.NewRequestWithContext(ctx, "POST", s.RPC, bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	var r struct {
-		Result string `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if resp.StatusCode != 200 {
-		return false, fmt.Errorf("the Ethereum node answered %d", resp.StatusCode)
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); err != nil {
-		return false, err
-	}
 	// A contract that does not know the call reverts, and a plain wallet
-	// answers "0x": both mean no.
-	// Any other error (a rate limit) says nothing about the signature.
-	if r.Error != nil {
-		if m := strings.ToLower(r.Error.Message); r.Error.Code != 3 && !strings.Contains(m, "revert") && !strings.Contains(m, "opcode") {
-			return false, fmt.Errorf("the Ethereum node answered: %.100s", r.Error.Message)
+	// answers "0x": both mean no. Any other error (a rate limit) says nothing
+	// about the signature, so the next node is asked.
+	var last error
+	for _, node := range strings.Split(s.RPC, ",") {
+		raw, err := s.askOne(ctx, strings.TrimSpace(node), "eth_call", []any{map[string]string{"to": addr, "data": "0x" + data}, "latest"})
+		var re *rpcError
+		if errors.As(err, &re) && re.reverted() {
+			return false, nil
 		}
-		return false, nil
+		if last = err; err == nil {
+			return string(raw) == `"0x`+magic+strings.Repeat("0", 56)+`"`, nil
+		}
 	}
-	return r.Result == "0x"+magic+strings.Repeat("0", 56), nil
+	return false, last
 }
 
 // allow counts claims per client address and hour: a failed one costs an RPC call.
@@ -249,15 +249,21 @@ func (g *Gateway) serveStakers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		issued := s.now().UTC().Truncate(time.Second)
-		reply(200, s.terms(map[string]any{"eligible": true, "address": checksumAddress(addr), "validators": e.Validators,
-			"message": stakerMessage(addr, issued), "issued": issued.Format(time.RFC3339)}))
+		m := map[string]any{"eligible": true, "address": checksumAddress(addr), "validators": e.Validators, "signer": checksumAddress(addr), "before": s.list.Taken.UTC().Format(time.RFC3339),
+			"message": stakerMessage(addr, issued), "issued": issued.Format(time.RFC3339)}
+		if tx := r.URL.Query().Get("tx"); tx != "" {
+			wallet, ok := g.linkedWallet(w, r, addr, tx)
+			if !ok {
+				return
+			}
+			m["signer"], m["message"] = checksumAddress(wallet), linkedMessage(addr, wallet, issued)
+		}
+		reply(200, s.terms(m))
 	case "POST":
-		if !s.allow(g.ipBucket(r)) {
-			w.Header().Set("Retry-After", "3600")
-			apiError(w, r, http.StatusTooManyRequests, "quota", "too many claims from your address; try again in an hour")
+		if !g.allowClaim(w, r) {
 			return
 		}
-		var req struct{ Address, Issued, Signature string }
+		var req struct{ Address, Issued, Signature, Tx string }
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req) != nil {
 			apiError(w, r, http.StatusBadRequest, "invalid", `send {"address", "issued", "signature"} as JSON`)
 			return
@@ -287,22 +293,30 @@ func (g *Gateway) serveStakers(w http.ResponseWriter, r *http.Request) {
 			apiError(w, r, http.StatusBadRequest, "invalid", err.Error())
 			return
 		}
-		ok, err := s.signedBy(r.Context(), addr, stakerMessage(addr, issued), sig)
+		signer, wallet, msg := addr, "", stakerMessage(addr, issued)
+		if req.Tx != "" {
+			var ok bool
+			if wallet, ok = g.linkedWallet(w, r, addr, req.Tx); !ok {
+				return
+			}
+			signer, msg = wallet, linkedMessage(addr, wallet, issued)
+		}
+		ok, err := s.signedBy(r.Context(), signer, msg, sig)
 		if err != nil {
 			logger.Warn("staker signature check", "err", err)
 			apiError(w, r, http.StatusBadGateway, "upstream", "could not check a contract wallet's signature right now; try again in a minute")
 			return
 		}
 		if !ok {
-			apiError(w, r, http.StatusForbidden, "auth", "the signature is not from "+checksumAddress(addr)+" over exactly this message. Sign the text as it is, with the withdrawal address")
+			apiError(w, r, http.StatusForbidden, "auth", "the signature is not from "+checksumAddress(signer)+" over exactly this message. Sign the text as it is, with that address")
 			return
 		}
-		k, tok, err := s.issue(addr, issued)
+		k, tok, err := s.issue(addr, wallet, issued)
 		switch {
 		case errors.Is(err, errStakerBanned):
 			apiError(w, r, http.StatusForbidden, "auth", err.Error())
 			return
-		case errors.Is(err, errStakerReplay):
+		case errors.Is(err, errStakerReplay), errors.Is(err, errStakerTaken), errors.Is(err, errWalletUsed):
 			apiError(w, r, http.StatusConflict, "invalid", err.Error())
 			return
 		case err != nil:
@@ -317,6 +331,32 @@ func (g *Gateway) serveStakers(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, POST, OPTIONS")
 		apiError(w, r, http.StatusMethodNotAllowed, "invalid", "use GET or POST")
 	}
+}
+
+func (g *Gateway) allowClaim(w http.ResponseWriter, r *http.Request) bool {
+	if g.stakers.allow(g.ipBucket(r)) {
+		return true
+	}
+	w.Header().Set("Retry-After", "3600")
+	apiError(w, r, http.StatusTooManyRequests, "quota", "too many claims from your address; try again in an hour")
+	return false
+}
+
+// linkedWallet finds the wallet that tx links to addr, or answers why not.
+func (g *Gateway) linkedWallet(w http.ResponseWriter, r *http.Request, addr, tx string) (string, bool) {
+	if r.Method == "GET" && !g.allowClaim(w, r) { // it costs calls to a node; a POST is already counted
+		return "", false
+	}
+	wallet, err := g.stakers.linked(r.Context(), addr, tx)
+	var no errNoLink
+	switch {
+	case errors.As(err, &no):
+		apiError(w, r, http.StatusBadRequest, "invalid", no.Error())
+	case err != nil:
+		logger.Warn("staker transaction lookup", "err", err)
+		apiError(w, r, http.StatusBadGateway, "upstream", "could not look up the transaction right now; try again in a minute")
+	}
+	return wallet, err == nil
 }
 
 func (s *Stakers) terms(m map[string]any) map[string]any {
@@ -349,29 +389,36 @@ func (s *Stakers) howTo(base string) string {
 	return fmt.Sprintf(`BitLLM for Ethereum stakers
 ===========================
 
-Run a validator and hold its withdrawal address? You get an API key with %s free tokens
+Run a validator? You get an API key with %s free tokens
 per UTC day%s. The whole pool has a daily limit too, first come, first served.
 Model: %s. Web page: https://bitllm.org/stakers/
 
 Agents: the human signs. Never ask for a private key, a seed phrase or validator keys, and never
 send a transaction: the only thing needed is one signed text message.
 
-1. Check the withdrawal address and get the message to sign:
+The withdrawal address can stay in cold storage: another wallet may sign, if a transaction from
+before %[5]s links the two. That is the validator's deposit (the wallet that paid it
+signs), or a direct transfer of 0.1 ETH or more between them, in either direction.
 
-    curl "%[4]s/stakers?address=0x..."
+1. Give the withdrawal address and that transaction, and get the message to sign and the "signer":
 
-2. Sign "message" exactly as it is, with that address (personal_sign). With Foundry's cast:
+    curl "%[4]s/stakers?address=0x...&tx=0x..."
 
-    cast wallet sign --ledger "<message>"        (or --trezor, --account <keystore>)
+   Without "tx" the withdrawal address itself signs. It need not connect to anything: sign offline.
+
+2. Sign "message" exactly as it is, with "signer" (personal_sign). With Foundry's cast:
+
+    cast wallet sign --account <keystore> "<message>"        (or --ledger, --trezor)
 
    A Safe works too, if its signature for the message is complete.
 
-3. Send address, the "issued" value from step 1, and the signature:
+3. Send address, tx (if you gave one), the "issued" value from step 1, and the signature:
 
     curl %[4]s/stakers -H 'Content-Type: application/json' \
-      -d '{"address":"0x...","issued":"...","signature":"0x..."}'
+      -d '{"address":"0x...","tx":"0x...","issued":"...","signature":"0x..."}'
 
-   The answer has the key, shown once. Lost it? Do this again: the new key replaces the old one.
+   The answer (201) has the key, shown once. Lost it? Do this again with a new message: the new
+   key replaces the old one. One key per withdrawal address, and one address per linked wallet.
 
 4. Use it. Claude Code:
 
@@ -386,8 +433,8 @@ check on our own hardware reads them for abuse and keeps an excerpt only when it
 gateway logs token counts, and stores your address only as a keyed hash. Do not send secrets.
 Attacking systems you do not own, fraud and malware suspend the key for an hour, then for good.
 Sexual content involving minors, and taking real people's data, end it at once.
-Withdrawal addresses that are Rocket Pool minipools or EigenPods cannot sign, so they do not work yet.
-`, strconv.FormatInt(s.Daily, 10), until, s.Model, base)
+A minipool or EigenPod cannot sign, but the wallet that paid its deposit can.
+`, strconv.FormatInt(s.Daily, 10), until, s.Model, base, s.list.Taken.UTC().Format(time.DateOnly))
 }
 
 // --- snapshot ---
@@ -415,6 +462,7 @@ func readValidators(r io.Reader) (map[string]StakerEntry, int, error) {
 		var v struct {
 			Status    string
 			Validator struct {
+				Pubkey  string
 				WC      string `json:"withdrawal_credentials"`
 				Balance string `json:"effective_balance"`
 				Exit    string `json:"exit_epoch"`
@@ -438,6 +486,9 @@ func readValidators(r io.Reader) (map[string]StakerEntry, int, error) {
 		}
 		e := m["0x"+wc[26:]]
 		e.Validators++
+		if len(v.Validator.Pubkey) == 98 {
+			e.Keys = append(e.Keys, strings.ToLower(v.Validator.Pubkey[2:18]))
+		}
 		e.ETH += float64(gwei) / 1e9
 		m["0x"+wc[26:]] = e
 	}

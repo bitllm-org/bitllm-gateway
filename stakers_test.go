@@ -96,7 +96,7 @@ func newStakerRig(t *testing.T, who ...int64) *stakerRig {
 	l := StakerList{Taken: rig.now, MaxETH: 320, Addresses: map[string]StakerEntry{}}
 	for _, d := range who {
 		a, _ := signAs(d, "")
-		l.Addresses[a] = StakerEntry{1, 32}
+		l.Addresses[a] = StakerEntry{Validators: 1, ETH: 32}
 	}
 	path := filepath.Join(rig.dir, "stakers.json")
 	if err := writeJSONAtomic(path, l); err != nil {
@@ -330,7 +330,7 @@ func TestStakerClaimsAtOnce(t *testing.T) {
 func TestStakerContractWalletAndLimits(t *testing.T) {
 	r := newStakerRig(t, 11)
 	safe := "0x" + strings.Repeat("ab", 20)
-	r.s.list.Addresses[safe] = StakerEntry{2, 64}
+	r.s.list.Addresses[safe] = StakerEntry{Validators: 2, ETH: 64}
 	answer, calls := `"0x1626ba7e`+strings.Repeat("0", 56)+`"`, 0
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		calls++
@@ -379,7 +379,7 @@ func TestStakersOffAndCORS(t *testing.T) {
 
 func TestReadValidators(t *testing.T) {
 	v := func(status, wc, bal, exit string) string {
-		return fmt.Sprintf(`{"index":"1","balance":"1","status":%q,"validator":{"pubkey":"0x","withdrawal_credentials":%q,"effective_balance":%q,"slashed":false,"exit_epoch":%q}}`, status, wc, bal, exit)
+		return fmt.Sprintf(`{"index":"1","balance":"1","status":%q,"validator":{"pubkey":"0x`+strings.Repeat("AB", 48)+`","withdrawal_credentials":%q,"effective_balance":%q,"slashed":false,"exit_epoch":%q}}`, status, wc, bal, exit)
 	}
 	a, b := strings.Repeat("a", 40), strings.Repeat("B", 40)
 	in := `{"execution_optimistic":false,"finalized":true,"data":[` + strings.Join([]string{
@@ -390,7 +390,7 @@ func TestReadValidators(t *testing.T) {
 		v("active_exiting", "0x01"+strings.Repeat("0", 22)+a, "32000000000", "9"),
 	}, ",") + `]}`
 	m, n, err := readValidators(strings.NewReader(in))
-	if err != nil || n != 4 || len(m) != 2 || m["0x"+a] != (StakerEntry{2, 63}) || m["0x"+strings.ToLower(b)] != (StakerEntry{1, 64}) {
+	if err != nil || n != 4 || len(m) != 2 || fmt.Sprint(m["0x"+a]) != "{2 63 [abababababababab abababababababab]}" || fmt.Sprint(m["0x"+strings.ToLower(b)]) != "{1 64 [abababababababab]}" {
 		t.Errorf("%v %d %v", m, n, err)
 	}
 	for _, cut := range []int{200, 2} { // inside a validator, and right after one
@@ -435,7 +435,7 @@ func TestFreeModelIsPinnedToOurNode(t *testing.T) {
 	}
 
 	snap := filepath.Join(dir, "stakers.json")
-	writeJSONAtomic(snap, StakerList{Taken: time.Now(), Addresses: map[string]StakerEntry{"0x01": {1, 32}}})
+	writeJSONAtomic(snap, StakerList{Taken: time.Now(), Addresses: map[string]StakerEntry{"0x01": {Validators: 1, ETH: 32}}})
 	args := []string{"-stakers", snap, "-free-pool", "1", "-data", dir, "-network-json", ""}
 	for _, more := range [][]string{nil, {"-spec", write(``), "-stakers-model", "good"}, {"-spec", write(`,"free":true,"net_model":"good","peer":"OURS"`), "-stakers-model", "other"}} {
 		if err := serve(append(args, more...)); err == nil || !strings.Contains(err.Error(), "-stakers-model") {
