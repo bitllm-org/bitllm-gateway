@@ -283,6 +283,11 @@ the buyers who pay.
 - `GET /stakers` explains it, for people and agents. `GET /stakers?address=0x...` returns a text to
   sign, and `POST /stakers` with the signature returns the key. Plain wallets sign with
   `personal_sign`; contract wallets such as Safe are asked on chain (EIP-1271, `-stakers-rpc`).
+- The withdrawal address can stay offline: with `tx=0x...` a linked wallet signs instead. The link is
+  a transaction from before the snapshot: the validator's deposit (the wallet that paid it signs), or
+  a direct transfer of at least 0.1 ETH between the two. A linked wallet can claim for one address
+  only, and the withdrawal address itself can always replace its key. The nodes in `-stakers-rpc` are
+  tried in order and must keep old receipts.
 - One key per address. A newer signature replaces the secret and keeps the usage, balance and any
   suspension. A revoked key stays revoked.
 - The key's owner is a keyed hash of the address. The salt is `stakers.salt` in the data directory:
