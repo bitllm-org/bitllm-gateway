@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -258,6 +259,14 @@ func (g *Gateway) chargePaid(key string, p Price, freeLeft, in, cached, out, lim
 	}
 	ethGwei, ethMicros = g.billing.Charge(key, charged)
 	return charged, ethGwei, ethMicros
+}
+
+// trustedNode: the node is listed in the operator's trusted_providers.
+// It reads the spec in force without specMu: the offer book calls it under
+// its own lock, and setSpec takes the two the other way round.
+func (g *Gateway) trustedNode(node string) bool {
+	sp := g.sp()
+	return sp != nil && slices.Contains(sp.Trusted, node)
 }
 
 // sp is the spec in force (nil: every model the node offers).

@@ -128,6 +128,15 @@ func TestSelfServiceProvider(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(body, "suspended") {
 		t.Fatalf("report: %d %s", resp.StatusCode, body)
 	}
+	// a red-line report from a node that is not the pool's own suspends,
+	// it does not revoke: a report carries no evidence
+	rp = &AbuseReport{Node: node, At: ws[0].TS.Unix(), Category: "minor_sexual", Reason: "x", TS: time.Now().Unix()}
+	rp.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, rp.Message()))
+	js, _ = json.Marshal(rp)
+	resp, body = f.do("POST", "/providers/report", string(js), nil)
+	if resp.StatusCode != 200 || !strings.Contains(body, "suspended") || strings.Contains(body, "revoked") {
+		t.Fatalf("untrusted red-line report: %d %s", resp.StatusCode, body)
+	}
 	// withdraw
 	w := signedOffer(key, "good", Price{}, "acme", time.Now().Add(time.Second))
 	w.Withdraw = true
