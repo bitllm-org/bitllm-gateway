@@ -501,6 +501,13 @@ func (b *Billing) creditLocked(chain, currency, tx, from string, units int64, at
 
 // --- chain watcher ---
 
+// isTransferTo: an ERC-20 Transfer event to the pool. The topic filter of
+// eth_getLogs is applied by the RPC, which may lie or err, so check it here:
+// an Approval(owner, pool, value) log has the same shape and moves nothing.
+func isTransferTo(l logEntry, topicTo string) bool {
+	return len(l.Topics) == 3 && len(l.Topics[1]) == 66 && strings.EqualFold(l.Topics[0], transferSig) && strings.EqualFold(l.Topics[2], topicTo)
+}
+
 func (b *Billing) rpc(ctx context.Context, url, method string, params any, out any) error {
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 	req, _ := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
@@ -545,6 +552,9 @@ type logEntry struct {
 // a successful transaction with this exact log in the same block, at least
 // Confirmations deep. Any error or mismatch means "not yet".
 func (b *Billing) confirmed(ctx context.Context, c ChainCfg, l logEntry) bool {
+	if len(l.Topics) != 3 || !strings.EqualFold(l.Topics[0], transferSig) {
+		return false // only a Transfer moves tokens (an Approval has the same shape)
+	}
 	if c.VerifyRPC == "" {
 		return true
 	}
@@ -648,9 +658,11 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	b.mu.Lock()
 	kept := logs[:0]
 	for _, l := range logs {
+		// One spelling per transfer: Seen ids must not depend on the case an
+		// RPC chose (the second RPC looks hashes up case-insensitively).
+		l.TxHash, l.LogIndex = strings.ToLower(l.TxHash), strings.ToLower(l.LogIndex)
 		blk, perr := hexU(l.BlockNumber)
-		if perr != nil || blk == 0 || !strings.EqualFold(l.Address, c.Token) || l.Removed || len(l.Topics) < 3 ||
-			!strings.EqualFold(l.Topics[2], topicTo) {
+		if perr != nil || blk == 0 || !strings.EqualFold(l.Address, c.Token) || l.Removed || !isTransferTo(l, topicTo) {
 			continue
 		}
 		v, ok := new(big.Int).SetString(strings.TrimPrefix(l.Data, "0x"), 16)
@@ -728,8 +740,7 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	}
 	for _, l := range logs {
 		blk, perr := hexU(l.BlockNumber)
-		if perr != nil || blk == 0 || !strings.EqualFold(l.Address, c.Token) || l.Removed || len(l.Topics) < 3 ||
-			!strings.EqualFold(l.Topics[2], topicTo) {
+		if perr != nil || blk == 0 || !strings.EqualFold(l.Address, c.Token) || l.Removed || !isTransferTo(l, topicTo) {
 			continue
 		}
 		v, ok := new(big.Int).SetString(strings.TrimPrefix(l.Data, "0x"), 16)
