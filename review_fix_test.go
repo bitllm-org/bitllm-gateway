@@ -34,7 +34,10 @@ func TestDisconnectStillCounted(t *testing.T) {
 	}
 	cancel()
 	resp.Body.Close()
-	close(f.up.release)
+	// The upstream stays held until it sees the gateway hang up; releasing it
+	// here would race that and let it send its usage chunk, which is then
+	// (rightly) trusted instead of the cut-stream estimate this test checks.
+	defer close(f.up.release)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && f.gw.usage.Today(f.keyID).Total() == 0 {
 		time.Sleep(20 * time.Millisecond)
