@@ -94,9 +94,13 @@ func OpenStakers(listPath, dataDir string) (*Stakers, error) {
 
 // owner names a staker in keys.json without revealing the address.
 func (s *Stakers) owner(addr string) string {
+	return "staker:" + s.mac(addr)
+}
+
+func (s *Stakers) mac(text string) string {
 	m := hmac.New(sha256.New, s.salt)
-	m.Write([]byte(addr))
-	return "staker:" + hex.EncodeToString(m.Sum(nil)[:16])
+	m.Write([]byte(text))
+	return hex.EncodeToString(m.Sum(nil)[:16])
 }
 
 // message is the text to sign: one line of plain ASCII, safe to paste into a
@@ -235,6 +239,10 @@ func (g *Gateway) serveStakers(w http.ResponseWriter, r *http.Request) {
 			apiError(w, r, http.StatusBadRequest, "invalid", err.Error())
 			return
 		}
+		if why := s.ended(); why != "" {
+			reply(200, map[string]any{"eligible": false, "address": checksumAddress(addr), "reason": why})
+			return
+		}
 		e, ok := s.list.Addresses[addr]
 		if !ok {
 			reply(200, map[string]any{"eligible": false, "address": checksumAddress(addr), "reason": s.why()})
@@ -264,8 +272,8 @@ func (g *Gateway) serveStakers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := s.now()
-		if !s.Until.IsZero() && now.After(s.Until) {
-			apiError(w, r, http.StatusForbidden, "auth", "the offer ended on "+s.Until.UTC().Format(time.DateOnly))
+		if why := s.ended(); why != "" {
+			apiError(w, r, http.StatusForbidden, "auth", why)
 			return
 		}
 		issued, err := time.Parse(time.RFC3339, req.Issued)
@@ -317,6 +325,14 @@ func (s *Stakers) terms(m map[string]any) map[string]any {
 		m["free_until"] = s.Until.UTC().Format(time.RFC3339)
 	}
 	return m
+}
+
+// ended says that the offer is over, "" while it runs.
+func (s *Stakers) ended() string {
+	if s.Until.IsZero() || !s.now().After(s.Until) {
+		return ""
+	}
+	return "the offer ended on " + s.Until.UTC().Format(time.DateOnly)
 }
 
 func (s *Stakers) why() string {

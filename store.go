@@ -123,6 +123,11 @@ func (s *KeyStore) Lookup(token string) (*Key, bool) {
 		}
 	}
 	k, ok := s.byHash[hashToken(token)]
+	if !ok { // perhaps issued a moment ago
+		if err := s.reload(false); err == nil {
+			k, ok = s.byHash[hashToken(token)]
+		}
+	}
 	if !ok || !k.Active() {
 		return nil, false
 	}

@@ -767,6 +767,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		fwd := rewriteForProvider(body, net)
+		if ms := sp.model(cand); ms != nil && !ms.PassThrough && peerID != "" && slices.Contains(sp.Trusted, peerID) {
+			fwd = g.tagKey(fwd, r.URL.Path, k.ID)
+		}
 		r.Header.Del("X-Bitllm-Ask-Peer-Gw")
 		if peerID != "" {
 			r.Header.Set("X-Bitllm-Ask-Peer-Gw", peerID) // set by us, after the buyer's headers were read
@@ -840,6 +843,32 @@ func (g *Gateway) cacheSalt(key string) string {
 	m := hmac.New(sha256.New, g.saltKey[:])
 	m.Write([]byte(key))
 	return hex.EncodeToString(m.Sum(nil)[:16])
+}
+
+// tagKey tells the abuse check on the pool's own node which key sent a
+// request, in the field each API has for that. Whatever the buyer put there is
+// replaced. The tag carries a MAC, so nobody else who reaches the node can put
+// a request in another key's name. A partner's node never gets it.
+func (g *Gateway) tagKey(body []byte, path, key string) []byte {
+	if g.stakers == nil {
+		return body
+	}
+	tag := key + "." + g.stakers.mac("guard:"+key)
+	body = dropFields(body, "user", "metadata")
+	var m map[string]json.RawMessage
+	if json.Unmarshal(body, &m) != nil {
+		return body
+	}
+	if path == "/v1/messages" {
+		m["metadata"], _ = json.Marshal(map[string]string{"user_id": tag})
+	} else {
+		m["user"], _ = json.Marshal(tag)
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 // setCacheSalt replaces any cache_salt in the body, in any letter case, with salt.

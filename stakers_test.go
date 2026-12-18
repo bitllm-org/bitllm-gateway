@@ -292,10 +292,10 @@ func TestStakerBanAndEnd(t *testing.T) {
 	if c := r.chat(key, "ring"); c != 429 {
 		t.Errorf("free after the end: %d", c)
 	}
-	r.now = time.Now()
 	b, _ := signAs(12, "")
 	m = r.get(b)
 	_, sig = signAs(12, m["message"].(string))
+	r.now = time.Now()
 	if code, _ := r.post(b, m["issued"].(string), sig); code != 403 {
 		t.Errorf("claim after the end: %d", code)
 	}
@@ -540,5 +540,57 @@ func TestFreeSlotsOverHTTP(t *testing.T) {
 	<-f.gw.freeSlots
 	if resp, body := f.do("POST", chatURL, oaBody, f.bearer()); resp.StatusCode != 200 || len(f.gw.freeSlots) != 0 {
 		t.Errorf("free again: %d %d %s", resp.StatusCode, len(f.gw.freeSlots), body)
+	}
+}
+
+func TestStakerLookupAfterTheEnd(t *testing.T) {
+	r := newStakerRig(t, 11)
+	a, _ := signAs(11, "")
+	r.s.Until = r.now
+	if m := r.get(a); m["eligible"] != true {
+		t.Errorf("at the last moment: %v", m)
+	}
+	r.now = r.now.Add(time.Second)
+	if m := r.get(a); m["eligible"] != false || !strings.Contains(m["reason"].(string), "ended") || m["message"] != nil {
+		t.Errorf("after the end: %v", m)
+	}
+}
+
+// The pool's own node learns which key sent a request; a partner's does not.
+func TestKeyTagReachesOurNodeOnly(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	f.gw.stakers = &Stakers{salt: make([]byte, 32)}
+	f.gw.setSpec(&PoolSpec{Trusted: []string{"OURS"}, Models: map[string]*ModelSpec{"good": {Free: true, NetModel: "good", Peer: "OURS"}}})
+	tag := f.keyID + "." + f.gw.stakers.mac("guard:"+f.keyID)
+	sent := func(path, extra string) map[string]any {
+		t.Helper()
+		resp, out := f.do("POST", path, `{"model":"good","max_tokens":8,"messages":[{"role":"user","content":"hi"}]`+extra+`}`, f.bearer())
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: %d %s", path, resp.StatusCode, out)
+		}
+		var m map[string]any
+		json.Unmarshal([]byte(f.up.lastBody), &m)
+		return m
+	}
+	if m := sent(chatURL, `,"user":"k_victim.ff","User":"x","metadata":{"user_id":"k_victim.ff"}`); m["user"] != tag || m["User"] != nil || m["metadata"] != nil {
+		t.Errorf("chat: %v", m)
+	}
+	if m := sent("/v1/messages", `,"user":"k_victim.ff","metadata":{"user_id":"k_victim.ff"}`); m["user"] != nil || fmt.Sprint(m["metadata"]) != "map[user_id:"+tag+"]" {
+		t.Errorf("messages: %v", m)
+	}
+	f.gw.setSpec(&PoolSpec{Trusted: []string{"OURS"}, Models: map[string]*ModelSpec{"good": {Free: true, NetModel: "good", Peer: "THEIRS"}}})
+	if m := sent(chatURL, `,"user":"mine"`); m["user"] != "mine" {
+		t.Errorf("a partner's node got the tag: %v", m["user"])
+	}
+}
+
+// A key works from the moment it is issued.
+func TestNewKeyWorksAtOnce(t *testing.T) {
+	r := newStakerRig(t, 11, 12)
+	k1, _ := r.claim(11)
+	r.chat(k1, "ring") // the store has just looked at the file
+	k2, _ := r.claim(12)
+	if c := r.chat(k2, "ring"); c != 200 {
+		t.Errorf("a key used right after the claim: %d", c)
 	}
 }
