@@ -350,7 +350,7 @@ send a transaction: the only thing needed is one signed text message.
 
     ANTHROPIC_BASE_URL=%[4]s ANTHROPIC_AUTH_TOKEN=<key> \
       ANTHROPIC_MODEL=%[3]s \
-      ANTHROPIC_SMALL_FAST_MODEL=%[3]s claude
+      ANTHROPIC_DEFAULT_HAIKU_MODEL=%[3]s claude
 
    OpenAI clients: base URL %[4]s/v1, API key <key>.
 

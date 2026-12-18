@@ -58,7 +58,7 @@ Then point a client at it:
     # OpenAI clients: base URL http://127.0.0.1:8899/v1, API key <key>
 
 Claude Code also sends background requests (titles, summaries) to its "small
-fast model". Set `ANTHROPIC_SMALL_FAST_MODEL` to a BitLLM model too. Those
+fast model". Set `ANTHROPIC_DEFAULT_HAIKU_MODEL` to a BitLLM model too. Those
 requests count against the same concurrency and token limits.
 
 ## Admin CLI
