@@ -442,3 +442,45 @@ func TestFreeModelIsPinnedToOurNode(t *testing.T) {
 		}
 	}
 }
+
+// The signed text has whole seconds: a fraction must not make it a newer one.
+func TestStakerReplayWithFraction(t *testing.T) {
+	r := newStakerRig(t, 11)
+	a, _ := signAs(11, "")
+	m := r.get(a)
+	issued := m["issued"].(string)
+	_, sig := signAs(11, m["message"].(string))
+	if code, out := r.post(a, issued, sig); code != 201 {
+		t.Fatalf("claim: %d %v", code, out)
+	}
+	for _, f := range []string{".5Z", ".000000001Z", ".999+00:00"} {
+		if code, out := r.post(a, strings.TrimSuffix(issued, "Z")+f, sig); code != 409 {
+			t.Errorf("%s: %d %v", f, code, out)
+		}
+	}
+}
+
+func TestContractWalletNodeAnswers(t *testing.T) {
+	yes := `"result":"0x1626ba7e` + strings.Repeat("0", 56) + `"`
+	for _, c := range []struct {
+		body    string
+		ok, bad bool
+	}{
+		{yes, true, false},
+		{yes + `,"error":null`, true, false},
+		{`"result":"0x"`, false, false},
+		{`"result":"0x` + strings.Repeat("0", 64) + `"`, false, false},
+		{`"error":{"code":3,"message":"execution reverted"}`, false, false},
+		{`"error":{"code":-32005,"message":"rate limit exceeded"}`, false, true}, // not the signer's fault
+	} {
+		rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, `{"jsonrpc":"2.0","id":1,`+c.body+`}`)
+		}))
+		s := &Stakers{RPC: rpc.URL, client: rpc.Client()}
+		ok, err := s.signedBy(t.Context(), "0x"+strings.Repeat("ab", 20), "m", make([]byte, 65))
+		rpc.Close()
+		if ok != c.ok || (err != nil) != c.bad {
+			t.Errorf("%s: %v %v", c.body, ok, err)
+		}
+	}
+}

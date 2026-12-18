@@ -163,8 +163,11 @@ func (s *Stakers) signedBy(ctx context.Context, addr, msg string, sig []byte) (b
 	}
 	defer resp.Body.Close()
 	var r struct {
-		Result string          `json:"result"`
-		Error  json.RawMessage `json:"error"`
+		Result string `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
 	}
 	if resp.StatusCode != 200 {
 		return false, fmt.Errorf("the Ethereum node answered %d", resp.StatusCode)
@@ -174,7 +177,14 @@ func (s *Stakers) signedBy(ctx context.Context, addr, msg string, sig []byte) (b
 	}
 	// A contract that does not know the call reverts, and a plain wallet
 	// answers "0x": both mean no.
-	return len(r.Error) == 0 && r.Result == "0x"+magic+strings.Repeat("0", 56), nil
+	// Any other error (a rate limit) says nothing about the signature.
+	if r.Error != nil {
+		if m := strings.ToLower(r.Error.Message); r.Error.Code != 3 && !strings.Contains(m, "revert") && !strings.Contains(m, "opcode") {
+			return false, fmt.Errorf("the Ethereum node answered: %.100s", r.Error.Message)
+		}
+		return false, nil
+	}
+	return r.Result == "0x"+magic+strings.Repeat("0", 56), nil
 }
 
 // allow counts claims per client address and hour: a failed one costs an RPC call.
@@ -259,6 +269,7 @@ func (g *Gateway) serveStakers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		issued, err := time.Parse(time.RFC3339, req.Issued)
+		issued = issued.Truncate(time.Second) // as signed: ".5Z" would pass one signature off as a newer one
 		if err != nil || issued.After(now.Add(time.Minute)) || now.Sub(issued) > stakerMsgTTL {
 			apiError(w, r, http.StatusBadRequest, "invalid", "the message is older than 24 hours or its date is wrong: ask for a new one and sign that")
 			return
