@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -133,6 +134,11 @@ func LoadSpec(path string) (*PoolSpec, error) {
 				return nil, fmt.Errorf("%s: model %s is a partner's (pass_through) and cannot be free: the pool would pay for free tokens", path, name)
 			}
 			continue // paid at its sell price
+		}
+		// The network routes by model name, and anybody may serve a name. Free
+		// tokens are for the pool's own hardware, so they name the node.
+		if m.Free && (m.NetModel == "" || !slices.Contains(s.Trusted, m.Peer)) {
+			return nil, fmt.Errorf("%s: model %s is free, so it must name the pool's own node that serves it: set net_model, and peer to one of trusted_providers", path, name)
 		}
 		for _, l := range []string{laneFast, laneEconomy} {
 			if _, ok := m.Pay[l]; !ok {

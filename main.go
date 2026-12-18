@@ -192,6 +192,9 @@ func serve(args []string) error {
 	} else {
 		g.setSpec(nil)
 	}
+	if ms := g.sp().model(*stakerModel); *stakersF != "" && (ms == nil || !ms.Free) {
+		return fmt.Errorf("-stakers needs -stakers-model to be a free model of -spec, or the free tokens go to any node; %q is not", *stakerModel)
+	}
 	work, err := OpenWorkLog(filepath.Join(*data, "work.jsonl"))
 	if err != nil {
 		return err

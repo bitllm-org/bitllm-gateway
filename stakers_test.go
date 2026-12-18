@@ -405,3 +405,40 @@ func TestStakersNeedASharedCap(t *testing.T) {
 		t.Errorf("serve without a shared cap: %v", err)
 	}
 }
+
+// Free tokens reach the pool's own node only: the network routes by name, and
+// anybody may serve the same name.
+func TestFreeModelIsPinnedToOurNode(t *testing.T) {
+	dir := t.TempDir()
+	n := 0
+	write := func(model string) string {
+		n++
+		p := filepath.Join(dir, fmt.Sprintf("pool%d.json", n))
+		os.WriteFile(p, []byte(`{"trusted_providers":["OURS"],"models":{"good":{"pay_usd_per_m":{"fast":{},"economy":{}}`+model+`}}}`), 0o600)
+		return p
+	}
+	for _, bad := range []string{`,"free":true`, `,"free":true,"peer":"OURS"`, `,"free":true,"net_model":"good"`, `,"free":true,"net_model":"good","peer":"THEIRS"`} {
+		if _, err := LoadSpec(write(bad)); err == nil || !strings.Contains(err.Error(), "trusted_providers") {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+	sp, err := LoadSpec(write(`,"free":true,"net_model":"good","peer":"OURS"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t, Config{}, nil)
+	f.gw.setSpec(sp)
+	resp, body := f.do("POST", chatURL, oaBody, hdr{"Authorization": "Bearer " + f.key, "X-Bitllm-Ask-Peer": "THEIRS"})
+	if resp.StatusCode != 200 || f.up.lastPeer != "OURS" {
+		t.Errorf("a free request went to %q: %d %s", f.up.lastPeer, resp.StatusCode, body)
+	}
+
+	snap := filepath.Join(dir, "stakers.json")
+	writeJSONAtomic(snap, StakerList{Taken: time.Now(), Addresses: map[string]StakerEntry{"0x01": {1, 32}}})
+	args := []string{"-stakers", snap, "-free-pool", "1", "-data", dir, "-network-json", ""}
+	for _, more := range [][]string{nil, {"-spec", write(``), "-stakers-model", "good"}, {"-spec", write(`,"free":true,"net_model":"good","peer":"OURS"`), "-stakers-model", "other"}} {
+		if err := serve(append(args, more...)); err == nil || !strings.Contains(err.Error(), "-stakers-model") {
+			t.Errorf("serve %v: %v", more, err)
+		}
+	}
+}

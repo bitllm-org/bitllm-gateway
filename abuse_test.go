@@ -62,3 +62,43 @@ func TestGuardBridge(t *testing.T) {
 		t.Fatalf("two keys: %q", got)
 	}
 }
+
+// With several keys active, a verdict that names the key acts on that one only.
+func TestGuardBridgeNamedKey(t *testing.T) {
+	dir := t.TempDir()
+	keys := filepath.Join(dir, "keys.json")
+	bad, _, _ := CreateKey(keys, "staker:x", "")
+	good, _, _ := CreateKey(keys, "staker:y", "")
+	now := time.Now().UTC()
+	wl, _ := OpenWorkLog(filepath.Join(dir, "work.jsonl"))
+	wl.Add(Work{TS: now.Add(-time.Minute), Key: bad.ID, In: 1})
+	wl.Add(Work{TS: now.Add(-time.Minute), Key: good.ID, In: 1})
+	wl.Close()
+	b := &GuardBridge{PoolNode: "POOL", WorkLog: filepath.Join(dir, "work.jsonl"), Keys: keys, Window: 15 * time.Minute, Suspend: time.Hour, MinConf: 0.65}
+	v := guardVerdict{TS: now, Node: "POOL", Key: bad.ID, Verdict: "ban", Confidence: 0.9, Category: "fraud_malware"}
+	at := func(d time.Duration) guardVerdict { w := v; w.TS = now.Add(d); return w }
+	for i, c := range []struct {
+		v    guardVerdict
+		want string
+	}{
+		{v, "suspended:" + bad.ID},
+		{at(time.Minute), "already"}, // a second verdict on the same offence
+		{at(2 * time.Hour), "revoked:" + bad.ID},
+		{at(3 * time.Hour), "none"},
+		{guardVerdict{TS: now, Node: "POOL", Key: "k_nobody", Verdict: "ban", Confidence: 0.9}, "none"},
+		{guardVerdict{TS: now, Node: "POOL", Key: good.ID, Verdict: "ban (logged only)", Confidence: 0.9}, ""},
+	} {
+		if got := b.handle(c.v); got != c.want {
+			t.Errorf("step %d: %q, want %q", i, got, c.want)
+		}
+	}
+	if k := b.key(good.ID); !k.Active() || k.Strikes != 0 {
+		t.Errorf("the other key was touched: %+v", k)
+	}
+	v.Key, v.Category = good.ID, "fraud_malware"
+	b.handle(v)
+	v.Category = "minor_sexual"
+	if got := b.handle(v); got != "revoked:"+good.ID {
+		t.Errorf("a red line during a suspension: %q", got)
+	}
+}
