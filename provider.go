@@ -410,7 +410,18 @@ func (g *Gateway) serveProviders(w http.ResponseWriter, r *http.Request) {
 			apiError(w, r, http.StatusBadRequest, "invalid", "send a signed report")
 			return
 		}
-		res, err := g.handleReport(&rp, time.Now())
+		// Anyone can mint a node key per report, so bound the work before
+		// verifying the signature or reading work.jsonl.
+		now := time.Now()
+		if !g.reportIPLimit.allow("ip:"+g.ipBucket(r), now) {
+			apiError(w, r, http.StatusTooManyRequests, "quota", "too many abuse reports from your address today (max 20); try again after 00:00 UTC")
+			return
+		}
+		if !g.reportDayLimit.allow("all", now) {
+			apiError(w, r, http.StatusTooManyRequests, "quota", "too many abuse reports for the pool today (max 500); try again after 00:00 UTC")
+			return
+		}
+		res, err := g.handleReport(&rp, now)
 		if err != nil {
 			apiError(w, r, http.StatusBadRequest, "invalid", err.Error())
 			return
@@ -560,10 +571,14 @@ func (d *dayLimit) allow(id string, now time.Time) bool {
 	if day := now.UTC().Format(time.DateOnly); day != d.day {
 		d.day, d.n = day, map[string]int{}
 	}
-	if d.n[id] >= d.max {
+	n, seen := d.n[id]
+	if !seen && len(d.n) >= 10000 { // keep the day's map bounded: refuse new ids only
 		return false
 	}
-	d.n[id]++
+	if n >= d.max {
+		return false
+	}
+	d.n[id] = n + 1
 	return true
 }
 

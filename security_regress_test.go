@@ -250,3 +250,22 @@ func TestSecBlockTimeFromVerifyRPC(t *testing.T) {
 		t.Fatalf("block time asked of %v", asked)
 	}
 }
+
+// Each key gets its own cache_salt; whatever salt a buyer sends, in any
+// letter case, is replaced.
+func TestSecCacheSaltPerKey(t *testing.T) {
+	g := &Gateway{}
+	g.saltKey[0] = 1
+	a, b := g.cacheSalt("k_a"), g.cacheSalt("k_b")
+	if a == b || len(a) != 32 || g.cacheSalt("k_a") != a {
+		t.Fatalf("salts %q %q", a, b)
+	}
+	out := setCacheSalt([]byte(`{"model":"m","cache_salt":"victim","Cache_Salt":"x"}`), a)
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["cache_salt"] != a || len(m) != 2 {
+		t.Fatalf("body %s", out)
+	}
+}
