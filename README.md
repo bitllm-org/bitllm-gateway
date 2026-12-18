@@ -276,7 +276,9 @@ partner serves them. List one only with the partner's agreement.
 `bitllm-gateway stakers -out stakers.json` asks a public beacon node for every active validator and
 keeps the withdrawal addresses with at most 320 ETH (`-max-eth`). `serve -stakers stakers.json` then
 gives each of them `-stakers-daily` free tokens a day on `-stakers-model`, until `-stakers-until`,
-within `-free-pool` for all keys together.
+within `-free-pool` for all keys together. Set `-free-concurrent` below what the node serves at
+once: to the node the whole gateway is one peer, so free requests would otherwise queue in front of
+the buyers who pay.
 
 - `GET /stakers` explains it, for people and agents. `GET /stakers?address=0x...` returns a text to
   sign, and `POST /stakers` with the signature returns the key. Plain wallets sign with

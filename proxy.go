@@ -35,6 +35,12 @@ type Config struct {
 	ClientIPHeader string
 	// MaxInflight: requests in flight for all keys together (0 = 64).
 	MaxInflight int
+	// FreeInflight: how many of those may be on free tokens at once (0 = no
+	// limit). The serving node sees one peer and one queue, so without it a
+	// crowd of free requests stands in front of the buyers who pay.
+	FreeInflight int
+	// FreeWait: how long a free request waits for one of those slots (0 = 30 s).
+	FreeWait time.Duration
 	// MinFreeOutput: a free request must leave at least this many tokens
 	// for the answer (0 = 64).
 	MinFreeOutput int64
@@ -71,6 +77,8 @@ type Gateway struct {
 	mu        sync.Mutex
 	inflight  map[string]int
 	slots     chan struct{}    // MaxInflight
+	freeSlots chan struct{}    // FreeInflight; nil = no limit
+	freeQueue chan struct{}    // free requests waiting for one, so they cannot fill slots
 	readSlots chan struct{}    // request bodies being read at once
 	resv      map[string]int64 // free tokens reserved by requests in flight, per key, per address and for the pool
 	ipUsage   *Usage           // free tokens used per client address per day
@@ -109,6 +117,13 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 		g.cfg.MaxInflight = 64
 	}
 	g.slots = make(chan struct{}, cfg.MaxInflight)
+	if cfg.FreeInflight > 0 {
+		g.freeSlots = make(chan struct{}, cfg.FreeInflight)
+		g.freeQueue = make(chan struct{}, max(1, cfg.MaxInflight/2-cfg.FreeInflight))
+	}
+	if cfg.FreeWait == 0 {
+		g.cfg.FreeWait = 30 * time.Second
+	}
 	g.hf = NewHFChecker()
 	g.readSlots = make(chan struct{}, 16)
 	if g.cfg.MinFreeOutput == 0 {
@@ -345,6 +360,40 @@ func (g *Gateway) acquire(id string, max int) bool {
 	return true
 }
 
+// acquireFree takes a slot for a request on free tokens, waiting FreeWait for
+// one. False: none came free, too many wait already, or the client left.
+func (g *Gateway) acquireFree(ctx context.Context) bool {
+	if g.freeSlots == nil {
+		return true
+	}
+	select {
+	case g.freeSlots <- struct{}{}:
+		return true
+	default:
+	}
+	select {
+	case g.freeQueue <- struct{}{}:
+		defer func() { <-g.freeQueue }()
+	default:
+		return false
+	}
+	t := time.NewTimer(g.cfg.FreeWait)
+	defer t.Stop()
+	select {
+	case g.freeSlots <- struct{}{}:
+		return true
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	return false
+}
+
+func (g *Gateway) releaseFree() {
+	if g.freeSlots != nil {
+		<-g.freeSlots
+	}
+}
+
 func (g *Gateway) release(id string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -579,6 +628,13 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !paid {
+		if !g.acquireFree(r.Context()) {
+			g.unreserve(k.ID, ip, reserved)
+			w.Header().Set("Retry-After", "10")
+			apiError(w, r, http.StatusTooManyRequests, "concurrency", "all slots for free requests are busy; retry in a few seconds")
+			return
+		}
+		defer g.releaseFree()
 		body = setMaxTokens(body, meta.MaxCompl > 0, allowedOut)
 	}
 	// One answer per request: n or best_of would multiply the output past

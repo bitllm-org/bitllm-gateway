@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -482,5 +483,62 @@ func TestContractWalletNodeAnswers(t *testing.T) {
 		if ok != c.ok || (err != nil) != c.bad {
 			t.Errorf("%s: %v %v", c.body, ok, err)
 		}
+	}
+}
+
+// Free requests fill their own slots only: a buyer who pays still gets through.
+func TestFreeRequestsLeaveRoomForPaid(t *testing.T) {
+	g := NewGateway(Config{Upstream: &url.URL{}, MaxInflight: 8, FreeInflight: 2, FreeWait: 20 * time.Millisecond}, nil, nil, NewProbes("", time.Minute))
+	ctx := t.Context()
+	if !g.acquireFree(ctx) || !g.acquireFree(ctx) {
+		t.Fatal("the first two must pass")
+	}
+	if start := time.Now(); g.acquireFree(ctx) || time.Since(start) < 15*time.Millisecond {
+		t.Error("the third must wait, then be refused")
+	}
+	if len(g.slots) != 0 || len(g.freeQueue) != 0 {
+		t.Errorf("a refused request left something held: %d %d", len(g.slots), len(g.freeQueue))
+	}
+	g.cfg.FreeWait = 10 * time.Second
+	got := make(chan bool)
+	go func() { got <- g.acquireFree(ctx) }()
+	for len(g.freeQueue) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	g.releaseFree()
+	if !<-got {
+		t.Error("a waiting request must get the slot that comes free")
+	}
+	gone, cancel := context.WithCancel(ctx)
+	go func() { got <- g.acquireFree(gone) }()
+	for len(g.freeQueue) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if <-got || len(g.freeQueue) != 0 {
+		t.Error("a client that left still waits")
+	}
+	for range cap(g.freeQueue) {
+		g.freeQueue <- struct{}{}
+	}
+	if start := time.Now(); g.acquireFree(ctx) || time.Since(start) > time.Second {
+		t.Error("with the queue full it must be refused at once")
+	}
+}
+
+// The same over HTTP: both outcomes, and nothing stays reserved.
+func TestFreeSlotsOverHTTP(t *testing.T) {
+	f := newFixture(t, Config{FreeInflight: 1, FreeWait: 20 * time.Millisecond}, nil)
+	f.gw.freeSlots <- struct{}{} // somebody else's request
+	resp, body := f.do("POST", chatURL, oaBody, f.bearer())
+	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") == "" || !strings.Contains(body, "free requests") {
+		t.Errorf("busy: %d %s", resp.StatusCode, body)
+	}
+	if len(f.gw.resv) != 0 || len(f.gw.slots) != 0 || len(f.gw.inflight) != 0 {
+		t.Errorf("left behind: %v %d %v", f.gw.resv, len(f.gw.slots), f.gw.inflight)
+	}
+	<-f.gw.freeSlots
+	if resp, body := f.do("POST", chatURL, oaBody, f.bearer()); resp.StatusCode != 200 || len(f.gw.freeSlots) != 0 {
+		t.Errorf("free again: %d %d %s", resp.StatusCode, len(f.gw.freeSlots), body)
 	}
 }

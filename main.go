@@ -116,6 +116,7 @@ func serve(args []string) error {
 	priceOut := fs.Float64("price-out", 0.20, "paid usage: USD per million output tokens")
 	maxBal := fs.Float64("max-balance", 100, "most USD a key may hold (balance plus unpaid invoices); bounds what anyone can lose if the pool disappears")
 	topupFee := fs.Float64("topup-fee", 0.01, "share of each top-up (USDC or ETH) kept by the pool as its fee (token prices pass through)")
+	freeConc := fs.Int("free-concurrent", 0, "requests on free tokens served at once, for all keys together, so they cannot crowd out buyers who pay; 0 = no limit")
 	paidConc := fs.Int("paid-concurrent", 8, "concurrent requests for a key with a positive balance")
 	openSignup := fs.Bool("signup", false, "let anyone get a key with POST /keys (one per IP per day)")
 	ipHeader := fs.String("client-ip-header", "", "take the client IP from this header, e.g. CF-Connecting-IP behind a Cloudflare tunnel")
@@ -147,7 +148,7 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	g := NewGateway(Config{PoolNode: *poolNode, Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily, PaidConcurrent: *paidConc},
+	g := NewGateway(Config{PoolNode: *poolNode, Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily, PaidConcurrent: *paidConc, FreeInflight: *freeConc},
 		keys, usage, NewProbes(*netURL, *ttl))
 	if *openSignup {
 		g.signup = NewSignup(filepath.Join(*data, "keys.json"), *ipHeader)
