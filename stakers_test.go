@@ -57,7 +57,8 @@ func TestEthSigMatchesCast(t *testing.T) {
 
 func TestRecoverRefusesJunk(t *testing.T) {
 	h := personalHash("x")
-	for _, b := range [][]byte{nil, make([]byte, 64), make([]byte, 65), append(secpN.Bytes(), append(secpN.Bytes(), 27)...), append(big.NewInt(1).FillBytes(make([]byte, 64)), 99)} {
+	noS := append(secpGx.FillBytes(make([]byte, 32)), make([]byte, 33)...) // s = 0 would "recover" a key anyone can work out
+	for _, b := range [][]byte{nil, make([]byte, 64), make([]byte, 65), noS, append(secpN.Bytes(), append(secpN.Bytes(), 27)...), append(big.NewInt(1).FillBytes(make([]byte, 64)), 99)} {
 		if a, err := recoverAddress(h, b); err == nil {
 			t.Errorf("%x recovered %s", b, a)
 		}
@@ -391,7 +392,16 @@ func TestReadValidators(t *testing.T) {
 	if err != nil || n != 4 || len(m) != 2 || m["0x"+a] != (StakerEntry{2, 63}) || m["0x"+strings.ToLower(b)] != (StakerEntry{1, 64}) {
 		t.Errorf("%v %d %v", m, n, err)
 	}
-	if _, _, err := readValidators(strings.NewReader(in[:len(in)-200])); err == nil {
-		t.Error("a cut-off answer passed")
+	for _, cut := range []int{200, 2} { // inside a validator, and right after one
+		if _, _, err := readValidators(strings.NewReader(in[:len(in)-cut])); err == nil {
+			t.Errorf("an answer missing its last %d bytes passed", cut)
+		}
+	}
+}
+
+func TestStakersNeedASharedCap(t *testing.T) {
+	err := serve([]string{"-stakers", "any.json", "-data", t.TempDir(), "-network-json", ""})
+	if err == nil || !strings.Contains(err.Error(), "-free-pool") {
+		t.Errorf("serve without a shared cap: %v", err)
 	}
 }
