@@ -583,8 +583,12 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		if outCap <= 0 || outCap > outAfford {
 			outCap = outAfford
-			body = setMaxTokens(body, meta.MaxCompl > 0, outCap)
 		}
+		// Always write the limit back in its one canonical spelling: the
+		// gateway reads JSON keys case-insensitively, the serving node does
+		// not, so {"Max_Tokens":5} would be held and charged for 5 tokens
+		// while the node generated without a limit.
+		body = setMaxTokens(body, meta.MaxCompl > 0, outCap)
 		want := max(1, inCost+int64(float64(outCap)*worst.Out)) // at most avail: outCap was cut to fit
 		// Check and hold in one step: parallel requests cannot all pass the
 		// check above and overdraw together.
@@ -621,6 +625,10 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			if outCap > 0 {
 				out = min(out, outCap) // it was not allowed to write more
 			}
+			// A token takes at least a byte on the wire: a provider cannot
+			// claim more output than it sent (a 2-byte answer reporting a
+			// billion tokens would otherwise take the whole hold).
+			out = min(out, m.bytes)
 			in = min(in, inBound) // a token is at least a byte, images aside
 			m.cached = min(m.cached, in)
 		}
@@ -633,7 +641,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		g.ipUsage.Add(ip, free, 0)
 		g.free.add(time.Now(), free)
 		price := g.sellPriceIn(sp, served)
-		charged, ethGwei, ethMicros := g.chargePaid(k.ID, price, free, in, m.cached, out, 0)
+		charged, ethGwei, ethMicros := g.chargePaid(k.ID, price, free, in, m.cached, out, held) // never past what it held
 		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
 		if total > 0 {
 			wk := Work{TS: start.UTC(), Key: k.ID, Model: served, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
