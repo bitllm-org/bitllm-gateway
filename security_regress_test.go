@@ -121,38 +121,75 @@ func TestSecShortTopicNoPanic(t *testing.T) {
 	}
 }
 
-// Every transfer settle sends carries a fixed gas limit, so a recipient
-// contract cannot make the pool pay for gas it burns.
-func TestSecSendHasGasLimit(t *testing.T) {
+// secCast writes a fake cast that logs its arguments and answers mktx,
+// keccak, publish and receipt; publish fails when failPublish is set, mktx
+// when failSign is.
+func secCast(t *testing.T, failSign, failPublish bool) (*settleCfg, string) {
 	dir := t.TempDir()
 	args := filepath.Join(dir, "args")
 	cast := filepath.Join(dir, "cast")
-	script := "#!/bin/sh\necho \"$@\" >> " + args + "\ncase \"$1\" in\n nonce) echo 7;;\n send) echo 0x" + strings.Repeat("a", 64) + ";;\n receipt) echo 1;;\nesac\n"
+	hash := "0x" + strings.Repeat("a", 64)
+	sign, pub := "echo 0xf86b01", "echo "+hash
+	if failSign {
+		sign = "echo 'no RPC' >&2; exit 1"
+	}
+	if failPublish {
+		pub = "echo 'timeout' >&2; exit 1"
+	}
+	script := "#!/bin/sh\necho \"$@\" >> " + args + "\ncase \"$1\" in\n mktx) " + sign + ";;\n keccak) echo " + hash + ";;\n publish) " + pub + ";;\n receipt) echo 1;;\nesac\n"
 	if err := os.WriteFile(cast, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(dir, "address"), []byte(testPayTo), 0o600)
-	c := &settleCfg{cast: cast, mnemonic: filepath.Join(dir, "account.words")}
-	chain := ChainCfg{Name: "ethereum", RPC: "http://127.0.0.1:1", Token: "0xtoken"}
+	return &settleCfg{cast: cast, mnemonic: filepath.Join(dir, "account.words")}, args
+}
+
+func secCalls(t *testing.T, args, verb string) []string {
+	raw, _ := os.ReadFile(args)
+	var out []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, verb+" ") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+var secChain = ChainCfg{Name: "ethereum", RPC: "http://127.0.0.1:1", Token: "0xtoken"}
+
+// Every transfer settle signs carries a fixed gas limit, so a recipient
+// contract cannot make the pool pay for gas it burns.
+func TestSecSendHasGasLimit(t *testing.T) {
+	c, args := secCast(t, false, false)
 	for _, eth := range []bool{true, false} {
-		if _, _, err := c.send(chain, "0x"+strings.Repeat("cd", 20), 1000, eth); err != nil {
+		if _, _, err := c.send(secChain, "0x"+strings.Repeat("cd", 20), 1000, eth); err != nil {
 			t.Fatalf("eth=%v: %v", eth, err)
 		}
 	}
-	raw, _ := os.ReadFile(args)
-	var sends []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.HasPrefix(line, "send ") {
-			sends = append(sends, line)
-		}
+	mk := secCalls(t, args, "mktx")
+	if len(mk) != 2 {
+		t.Fatalf("mktx calls: %q", mk)
 	}
-	if len(sends) != 2 {
-		t.Fatalf("sends: %q", sends)
+	if !strings.Contains(mk[0], "--gas-limit 21000") {
+		t.Errorf("ETH transfer without a 21000 gas limit: %s", mk[0])
 	}
-	if !strings.Contains(sends[0], "--gas-limit 21000") {
-		t.Errorf("ETH send without a 21000 gas limit: %s", sends[0])
+	if !strings.Contains(mk[1], fmt.Sprintf("--gas-limit %d", sendGasUSDC)) {
+		t.Errorf("USDC transfer without a gas limit: %s", mk[1])
 	}
-	if !strings.Contains(sends[1], fmt.Sprintf("--gas-limit %d", sendGasUSDC)) {
-		t.Errorf("USDC send without a gas limit: %s", sends[1])
+}
+
+// Once a signed transfer was handed to publish, a failure is never "nothing
+// sent": settle would sign a new one and pay twice. A failure while signing
+// is.
+func TestSecPublishFailureIsBroadcast(t *testing.T) {
+	c, _ := secCast(t, false, true)
+	tx, broadcast, err := c.send(secChain, "0x"+strings.Repeat("cd", 20), 1000, false)
+	if err == nil || !broadcast || tx != "0x"+strings.Repeat("a", 64) {
+		t.Fatalf("publish failure: tx %q broadcast %v err %v", tx, broadcast, err)
+	}
+	c, args := secCast(t, true, false)
+	tx, broadcast, err = c.send(secChain, "0x"+strings.Repeat("cd", 20), 1000, false)
+	if err == nil || broadcast || tx != "" || len(secCalls(t, args, "publish")) != 0 {
+		t.Fatalf("sign failure: tx %q broadcast %v err %v", tx, broadcast, err)
 	}
 }
