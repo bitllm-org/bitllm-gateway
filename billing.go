@@ -51,6 +51,9 @@ type Billing struct {
 	dirty  bool              // balances changed by Charge, saved by Flush
 	window map[string]uint64 // blocks per eth_getLogs call, halved on errors
 
+	gasMu    sync.Mutex // never held with mu
+	gasCache map[string]gasQuote
+
 	priceMu    sync.Mutex // taken inside mu, never the other way
 	ethPrice   float64
 	ethPriceAt time.Time
@@ -164,6 +167,32 @@ func (b *Billing) gasPriceGwei(c ChainCfg) (float64, error) {
 	if b.GasPriceFn != nil {
 		return b.GasPriceFn(c)
 	}
+	// Cached for a short while: refund requests must not each cost two
+	// calls to the public RPCs.
+	b.gasMu.Lock()
+	if g, ok := b.gasCache[c.Name]; ok && time.Since(g.at) < 30*time.Second {
+		b.gasMu.Unlock()
+		return g.gwei, nil
+	}
+	b.gasMu.Unlock()
+	g, err := b.readGasPrice(c)
+	if err == nil {
+		b.gasMu.Lock()
+		if b.gasCache == nil {
+			b.gasCache = map[string]gasQuote{}
+		}
+		b.gasCache[c.Name] = gasQuote{g, time.Now()}
+		b.gasMu.Unlock()
+	}
+	return g, err
+}
+
+type gasQuote struct {
+	gwei float64
+	at   time.Time
+}
+
+func (b *Billing) readGasPrice(c ChainCfg) (float64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	best, ok := 0.0, false
@@ -245,11 +274,18 @@ func OpenBilling(path, address string, chains []ChainCfg, priceIn, priceCached, 
 	return b, nil
 }
 
-func (b *Billing) saveLocked() {
-	b.dirty = false
-	if err := writeJSONAtomic(b.path, &b.st); err != nil {
+func (b *Billing) saveLocked() { b.saveErrLocked() }
+
+// saveErrLocked saves and says whether it worked, for changes that must not
+// stand unless they are on disk.
+func (b *Billing) saveErrLocked() error {
+	err := writeJSONAtomic(b.path, &b.st)
+	if err != nil {
 		logger.Error("billing save failed", "err", err)
+		return err
 	}
+	b.dirty = false
+	return nil
 }
 
 func (b *Billing) Balance(key string) int64 {
@@ -953,6 +989,14 @@ func (b *Billing) RequestRefund(key, chain, address string) ([]*Refund, error) {
 	if !ok {
 		return nil, fmt.Errorf("unknown chain %q", chain)
 	}
+	// Nothing to refund: answer before reading gas, so a key cannot make the
+	// gateway hammer the public RPCs (and get its IP rate-limited there).
+	b.mu.Lock()
+	empty := b.st.Balances[key] < minUnits && b.st.ETH[key] < minGwei
+	b.mu.Unlock()
+	if empty {
+		return nil, fmt.Errorf("nothing to refund (at least $%.2f of USDC or %s ETH not in use)", float64(minUnits)/1e6, fmtETH(minGwei))
+	}
 	// The refund pays its own transfer's gas: otherwise topping up and
 	// asking it back, again and again, would spend the pool's ETH.
 	gas, err := b.gasPriceGwei(c)
@@ -1009,7 +1053,13 @@ func (b *Billing) RequestRefund(key, chain, address string) ([]*Refund, error) {
 		return nil, fmt.Errorf("nothing to refund (at least $%.2f of USDC or %s ETH not in use)", float64(minUnits)/1e6, fmtETH(minGwei))
 	}
 	b.st.Refunds = append(b.st.Refunds, out...)
-	b.saveLocked()
+	if err := b.saveErrLocked(); err != nil {
+		// Not on disk: undo, or a crash after settle pays it would leave the
+		// balance in place to be refunded again.
+		b.st.Refunds = b.st.Refunds[:len(b.st.Refunds)-len(out)]
+		b.st.Balances[key], b.st.ETH[key] = usdc, eth
+		return nil, fmt.Errorf("could not record the refund, nothing was changed; try again later")
+	}
 	for _, rf := range out {
 		logger.Warn("refund requested", "key", key, "currency", rf.Currency, "units", rf.Units, "chain", chain, "to", address)
 	}

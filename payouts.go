@@ -548,7 +548,7 @@ func prepareStatement(data, specPath, node string, to time.Time) (Statement, *Le
 	}
 	for _, o := range od {
 		for _, n := range o.Nodes {
-			if o.Owner != "" {
+			if o.Owner != "" && validPayTo(o.Owner) { // it goes to cast as an argument
 				owners[n.Node] = [2]string{o.Owner, o.Name}
 			}
 		}
