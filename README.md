@@ -44,7 +44,11 @@ What it does:
   weights at a commit (`weights`) and their `weights_sha256`. Anyone can
   download that commit and compare with `bitllm hash-model DIR`. That proves
   what the repo holds, not what a host runs: a BitLLM node with `--audit`
-  spot-checks answers against it, and `tee/` models prove it by attestation.
+  spot-checks answers against those weights. A `tee/` model's attestation
+  proves the TEE build your text is sealed to, not which weights it loads.
+  The hash covers every weight file in the repo (the files in
+  `model.safetensors.index.json` when it has one), so a repo with several
+  GGUF quants hashes all of them, not only the one served.
   Offers must name such a repo; the pool's own models set `hf` and
   `weights_sha256` in pool.json.
 - Serves `GET /healthz` without a key: 200 `{"ok":true}` when the upstream
