@@ -86,6 +86,11 @@ func TestSelfServiceProvider(t *testing.T) {
 	if _, body := f.do("GET", "/v1/models", "", f.bearer()); strings.Count(body, `"id":"good"`) != 1 || strings.Contains(body, "broken") {
 		t.Fatalf("offered model in /v1/models: %s", body)
 	}
+	// and can check the weights: the repo at its commit and their hash
+	if _, body := f.do("GET", "/v1/models", "", f.bearer()); !strings.Contains(body, `"weights":"`+ob.List()[0].Checked.String()+`"`) ||
+		!strings.Contains(body, `"weights_sha256":"`+ob.List()[0].Checked.Hash+`"`) {
+		t.Fatalf("weights not in /v1/models: %s", body)
+	}
 	// a paying buyer who asks for acme reaches acme's node at acme's price
 	setBalance(f, 1_000_000)
 	resp, _ := f.do("POST", chatURL, `{"model":"good","provider":{"only":["acme"]}}`, f.bearer())

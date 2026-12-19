@@ -40,6 +40,13 @@ What it does:
 - Logs one JSON line per request with metadata only: time, key id, method,
   path, model, stream, status, input/output tokens, whether they were
   estimated, cancelled, latency. Prompts and completions are never logged.
+- Adds to each provider in `/v1/models` the public Hugging Face repo of its
+  weights at a commit (`weights`) and their `weights_sha256`. Anyone can
+  download that commit and compare with `bitllm hash-model DIR`. That proves
+  what the repo holds, not what a host runs: a BitLLM node with `--audit`
+  spot-checks answers against it, and `tee/` models prove it by attestation.
+  Offers must name such a repo; the pool's own models set `hf` and
+  `weights_sha256` in pool.json.
 - Serves `GET /healthz` without a key: 200 `{"ok":true}` when the upstream
   node answers, otherwise 503. The upstream check runs at most every 5 seconds.
 
