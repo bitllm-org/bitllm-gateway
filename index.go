@@ -69,7 +69,8 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(&b, "\nFree tokens apply to the pool's own hardware only; partner models need a prepaid balance.")
 		fmt.Fprintln(&b, "Check the weights: GET /v1/models gives each provider's Hugging Face repo at a commit and its weights_sha256;")
 		fmt.Fprintln(&b, "download that commit and compare `bitllm hash-model DIR`. That proves what the repo holds, not what a host runs:")
-		fmt.Fprintln(&b, "a BitLLM node with --audit spot-checks answers against it, and tee/ models prove it by attestation.")
+		fmt.Fprintln(&b, "a BitLLM node with --audit spot-checks answers against those weights. A tee/ model's attestation proves the TEE")
+		fmt.Fprintln(&b, "build your text is sealed to, not which weights it loads.")
 		fmt.Fprintln(&b)
 	}
 	fmt.Fprintf(&b, "1. Get a key (one per address per day, shown once):\n\n    curl -X POST %s/keys\n\n", base)
