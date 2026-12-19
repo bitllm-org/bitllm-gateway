@@ -39,6 +39,9 @@ type StakerEntry struct {
 	// Keys: the first 8 bytes of each validator's public key. A deposit made
 	// before its withdrawal address was set names only the key.
 	Keys []string `json:"k,omitempty"`
+	// Deposit: a transaction in which another wallet paid a validator's deposit,
+	// so that the user need not look for one.
+	Deposit string `json:"d,omitempty"`
 }
 
 // Stakers serves /stakers.
@@ -251,6 +254,9 @@ func (g *Gateway) serveStakers(w http.ResponseWriter, r *http.Request) {
 		issued := s.now().UTC().Truncate(time.Second)
 		m := map[string]any{"eligible": true, "address": checksumAddress(addr), "validators": e.Validators, "signer": checksumAddress(addr), "before": s.list.Taken.UTC().Format(time.RFC3339),
 			"message": stakerMessage(addr, issued), "issued": issued.Format(time.RFC3339)}
+		if e.Deposit != "" {
+			m["deposit"] = e.Deposit
+		}
 		if tx := r.URL.Query().Get("tx"); tx != "" {
 			wallet, ok := g.linkedWallet(w, r, addr, tx)
 			if !ok {
@@ -405,6 +411,8 @@ signs), or a direct transfer of 0.1 ETH or more between them, in either directio
     curl "%[4]s/stakers?address=0x...&tx=0x..."
 
    Without "tx" the withdrawal address itself signs. It need not connect to anything: sign offline.
+   If the answer has "deposit", that is the transaction in which another wallet paid the validator's
+   deposit: if that wallet is the user's, ask again with it as "tx".
 
 2. Sign "message" exactly as it is, with "signer" (personal_sign). With Foundry's cast:
 
