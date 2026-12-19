@@ -161,6 +161,16 @@ func TestLinkedWalletClaims(t *testing.T) {
 	}
 	r.s.RPC = linkChain(t, r.s.list.Taken, map[string]linkTx{txn(1): ok(cold, hot), txn(2): ok(cold, hot2), txn(3): ok(cold2, hot)})
 
+	if _, m := r.ask("GET", "/stakers?address="+cold, nil); m["deposit"] != nil {
+		t.Errorf("a deposit out of nowhere: %v", m["deposit"])
+	}
+	e := r.s.list.Addresses[cold]
+	e.Deposit = txn(1)
+	r.s.list.Addresses[cold] = e
+	if _, m := r.ask("GET", "/stakers?address="+cold, nil); m["deposit"] != txn(1) || m["signer"] != checksumAddress(cold) {
+		t.Errorf("the known deposit: %v", m)
+	}
+
 	// The wrong wallet, and a message for the address itself, do not count.
 	if c, m := r.claimVia(cold, txn(1), 14); c != 403 {
 		t.Fatalf("another wallet's signature: %d %v", c, m)

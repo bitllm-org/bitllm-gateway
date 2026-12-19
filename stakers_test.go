@@ -390,7 +390,7 @@ func TestReadValidators(t *testing.T) {
 		v("active_exiting", "0x01"+strings.Repeat("0", 22)+a, "32000000000", "9"),
 	}, ",") + `]}`
 	m, n, err := readValidators(strings.NewReader(in))
-	if err != nil || n != 4 || len(m) != 2 || fmt.Sprint(m["0x"+a]) != "{2 63 [abababababababab abababababababab]}" || fmt.Sprint(m["0x"+strings.ToLower(b)]) != "{1 64 [abababababababab]}" {
+	if err != nil || n != 4 || len(m) != 2 || fmt.Sprint(m["0x"+a]) != "{2 63 [abababababababab abababababababab] }" || fmt.Sprint(m["0x"+strings.ToLower(b)]) != "{1 64 [abababababababab] }" {
 		t.Errorf("%v %d %v", m, n, err)
 	}
 	for _, cut := range []int{200, 2} { // inside a validator, and right after one
