@@ -240,6 +240,14 @@ func (g *Gateway) addPricing(body []byte) ([]byte, error) {
 				pr["free_tokens"] = true
 				free = true
 			}
+			// What a buyer needs to check the weights: the public repo at a
+			// commit and the `bitllm hash-model` hash of its weight files.
+			if ms.HF != "" {
+				pr["weights"] = ms.HF
+			}
+			if ms.WeightsSHA256 != "" {
+				pr["weights_sha256"] = ms.WeightsSHA256
+			}
 			if st, ok := g.stats.get(c); ok {
 				if st.tokS > 0 {
 					pr["throughput_tok_s"] = math.Round(st.tokS*10) / 10
