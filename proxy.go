@@ -307,12 +307,13 @@ func (g *Gateway) trustedNode(node string) bool {
 // sp is the spec in force (nil: every model the node offers).
 func (g *Gateway) sp() *PoolSpec { return g.specPtr.Load() }
 
-// setSpec installs the operator's spec, merged with any offers.
+// setSpec installs the operator's spec, merged with any offers. Without a spec
+// every model of the node is served already, and offers add nothing.
 func (g *Gateway) setSpec(s *PoolSpec) {
 	g.specMu.Lock()
 	defer g.specMu.Unlock()
 	g.baseSpec = s
-	if g.offers != nil {
+	if s != nil && g.offers != nil {
 		g.specPtr.Store(withOffers(s, g.offers.List()))
 		return
 	}
