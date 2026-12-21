@@ -53,8 +53,7 @@ type Stakers struct {
 	Until    time.Time // the free tokens end here; zero = no end
 	Origin   string    // the web page allowed to call this from a browser
 	Model    string    // the model the free tokens are for, shown to the user
-	RPC      string    // Ethereum nodes, comma separated: for contract wallets (EIP-1271) and linked wallets; empty = neither
-	client   *http.Client
+	ethNodes           // for contract wallets (EIP-1271) and linked wallets; no RPC = neither
 	now      func() time.Time
 
 	mu    sync.Mutex
@@ -79,7 +78,18 @@ func OpenStakers(listPath, dataDir string) (*Stakers, error) {
 	if len(l.Addresses) == 0 {
 		return nil, fmt.Errorf("%s: no addresses", listPath)
 	}
-	// The salt must outlive restarts: it is how a returning staker's key is found.
+	salt, err := openSalt(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Stakers{list: &l, keysPath: filepath.Join(dataDir, "keys.json"), salt: salt, Daily: 5_000_000,
+		ethNodes: ethNodes{client: &http.Client{Timeout: 15 * time.Second}}, now: time.Now, tries: map[string]int{}}, nil
+}
+
+// openSalt reads the secret that keys addresses in keys.json, made on first
+// use. It must outlive restarts: it is how a returning claimant's key is found,
+// and the pool guard checks request tags with it.
+func openSalt(dataDir string) ([]byte, error) {
 	sp := filepath.Join(dataDir, "stakers.salt")
 	salt, err := os.ReadFile(sp)
 	if errors.Is(err, os.ErrNotExist) {
@@ -93,8 +103,7 @@ func OpenStakers(listPath, dataDir string) (*Stakers, error) {
 	if len(salt) != 32 {
 		return nil, fmt.Errorf("%s: want 32 bytes, have %d", sp, len(salt))
 	}
-	return &Stakers{list: &l, keysPath: filepath.Join(dataDir, "keys.json"), salt: salt, Daily: 5_000_000,
-		client: &http.Client{Timeout: 15 * time.Second}, now: time.Now, tries: map[string]int{}}, nil
+	return salt, nil
 }
 
 // owner names a staker in keys.json without revealing the address.
@@ -138,8 +147,10 @@ func (s *Stakers) issue(addr, wallet string, issued time.Time) (k *Key, tok stri
 				return errWalletUsed
 			}
 		}
+		// The same address may have claimed as a holder on /wallets: that key is its key.
+		holder := walletOwner(s.mac, "ethereum", addr)
 		for _, old := range kf.Keys {
-			if old.Owner != k.Owner {
+			if old.Owner != k.Owner && old.Owner != holder {
 				continue
 			}
 			if !old.Active() {
@@ -152,6 +163,7 @@ func (s *Stakers) issue(addr, wallet string, issued time.Time) (k *Key, tok stri
 				return errStakerReplay
 			}
 			old.Hash, old.Prefix, old.Claimed, old.DailyTokens, old.FreeUntil, old.Via = k.Hash, k.Prefix, issued, s.Daily, s.Until, via
+			old.MaxConcurrent = 0
 			k = old
 			return nil
 		}
@@ -164,7 +176,7 @@ func (s *Stakers) issue(addr, wallet string, issued time.Time) (k *Key, tok stri
 
 // signedBy checks the signature of a plain wallet, then of a contract wallet
 // such as a Safe, which answers for itself (EIP-1271).
-func (s *Stakers) signedBy(ctx context.Context, addr, msg string, sig []byte) (bool, error) {
+func (s *ethNodes) signedBy(ctx context.Context, addr, msg string, sig []byte) (bool, error) {
 	hash := personalHash(msg)
 	if got, err := recoverAddress(hash, sig); err == nil && got == addr {
 		return true, nil

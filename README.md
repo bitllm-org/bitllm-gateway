@@ -304,6 +304,29 @@ the buyers who pay.
 - The key's owner is a keyed hash of the address. The salt is `stakers.salt` in the data directory:
   back it up, because with a new salt every address could claim again.
 
+### Free tokens for crypto wallets
+
+`serve -wallets -wallets-block N` gives a key to any Ethereum address that held at least
+`-wallets-min-eth` (0.1) at block N: `-wallets-daily` (2 million) free tokens a day,
+`-wallets-concurrent` (2) requests at a time, on `-wallets-model` (default `-stakers-model`), within the
+same `-free-pool` and `-free-concurrent` as stakers. `bitllm-gateway snapshot-block -at 2026-12-01T00:00:00Z`
+prints the block and the `-wallets-block-time` to show people.
+
+- The balance at the snapshot block counts, never today's: otherwise one coin moved from wallet to
+  wallet would claim many times. Each lookup is one `eth_getBalance(address, N)` on the nodes in
+  `-stakers-rpc`, which must serve old state (archive). The answer is kept in memory: it never changes.
+- `GET /wallets` explains it, `GET /wallets?address=0x...` checks and returns a text to sign,
+  `POST /wallets {"address","issued","signature"}` returns the key. The signature is `personal_sign`,
+  or EIP-1271 for a contract wallet. `chain` (default `ethereum`) names the chain: another chain is
+  another `walletChain` in wallets.go (parse, show, message, signed, held).
+- One key per address, shared with the stakers' offer: an address in the stakers' snapshot gets the
+  stakers' terms here while their offer runs, and keeps its staker key either way.
+- The owner is `wallet:` and a keyed hash under `stakers.salt`. The pool guard acts on `wallet:`
+  keys as on `staker:` ones.
+- `/wallets/funnel` counts, per UTC day, how far people got: `open`, `connect`, `sign_rejected` and
+  `copied` come from the page (once per client address a day), `check`, `eligible`, `sign_failed`,
+  `claimed` and `error` from the gateway. No address is kept. Stored in `funnel.json`.
+
 ### Acting on abuse
 
 `-guard-verdicts FILE -pool-node ID` follows the verdicts of a checker that runs outside the

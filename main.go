@@ -57,6 +57,7 @@ const usageText = `usage:
   bitllm-gateway usage   [-days N]        tokens per key per day
   bitllm-gateway provider -model M -in X -out Y [-brand B]   (a provider's agent: offer a model, signed by the node key)
   bitllm-gateway stakers -out FILE [-max-eth 320]   snapshot of Ethereum stakers, for serve -stakers
+  bitllm-gateway snapshot-block -at TIME   the last Ethereum block at or before TIME, for serve -wallets-block
   bitllm-gateway payouts -spec pool.json [-to D] [-json] [-commit]
   bitllm-gateway settle -refunds -payouts [-dry-run]   pay refunds and statements from the pool wallet
                                            what each provider is owed, from work.jsonl
@@ -84,6 +85,8 @@ func main() {
 		err = providerCmd(os.Args[2:])
 	case "stakers":
 		err = stakersCmd(os.Args[2:])
+	case "snapshot-block":
+		err = snapshotBlockCmd(os.Args[2:])
 	case "settle":
 		err = settleCmd(os.Args[2:])
 	case "-h", "--help", "help":
@@ -131,7 +134,18 @@ func serve(args []string) error {
 	stakerOrigin := fs.String("stakers-origin", "https://bitllm.org", "the web page that may call /stakers from a browser")
 	stakerModel := fs.String("stakers-model", "", "the model the free tokens are for, as shown to stakers")
 	stakerRPC := fs.String("stakers-rpc", "https://eth.drpc.org,https://rpc.mevblocker.io,https://cloudflare-eth.com", "Ethereum RPCs, tried in order, for contract wallets' signatures and the transactions that link a wallet; they must keep old receipts")
+	walletsF := fs.Bool("wallets", false, "give free tokens to wallets that held coins at a snapshot (GET /wallets); needs -free-pool and -wallets-block")
+	walletBlock := fs.Uint64("wallets-block", 0, "Ethereum snapshot block: the balance there counts (bitllm-gateway snapshot-block -at TIME)")
+	walletBlockTime := fs.String("wallets-block-time", "", "the snapshot time -wallets-block stands for (the state after it), RFC 3339, shown to people")
+	walletMin := fs.String("wallets-min-eth", "0.1", "ETH an address must have held at -wallets-block")
+	walletDaily := fs.Int64("wallets-daily", 2_000_000, "free tokens per wallet per UTC day")
+	walletConc := fs.Int("wallets-concurrent", 2, "concurrent requests per wallet key")
+	walletUntil := fs.String("wallets-until", "", "when the wallets' free tokens end, RFC 3339; empty = no end")
+	walletModel := fs.String("wallets-model", "", "the model the free tokens are for (a free model of -spec); default -stakers-model")
 	fs.Parse(args)
+	if *walletModel == "" {
+		*walletModel = *stakerModel
+	}
 
 	u, err := url.Parse(*upstream)
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -170,6 +184,36 @@ func serve(args []string) error {
 		g.stakers = st
 		logger.Info("free tokens for stakers", "addresses", len(st.list.Addresses), "snapshot", st.list.Taken, "daily", st.Daily, "until", *stakerUntil)
 	}
+	if *walletsF {
+		if *freePoolF <= 0 {
+			return errors.New("-wallets needs -free-pool, the most free tokens all keys may use per day")
+		}
+		var at time.Time
+		if *walletBlockTime != "" {
+			if at, err = time.Parse(time.RFC3339, *walletBlockTime); err != nil {
+				return fmt.Errorf("-wallets-block-time: %w", err)
+			}
+		}
+		eth, err := newEthHolders(&ethNodes{RPC: *stakerRPC, client: &http.Client{Timeout: 15 * time.Second}}, *walletBlock, at, *walletMin)
+		if err != nil {
+			return err
+		}
+		wl, err := OpenWallets(*data, eth)
+		if err != nil {
+			return err
+		}
+		if *walletUntil != "" {
+			if wl.Until, err = time.Parse(time.RFC3339, *walletUntil); err != nil {
+				return fmt.Errorf("-wallets-until: %w", err)
+			}
+		}
+		if wl.funnel, err = OpenFunnel(filepath.Join(*data, "funnel.json")); err != nil {
+			return err
+		}
+		wl.Daily, wl.Concurrent, wl.Origin, wl.Model, wl.stakers = *walletDaily, *walletConc, *stakerOrigin, *walletModel, g.stakers
+		g.wallets = wl
+		logger.Info("free tokens for wallets", "block", *walletBlock, "min_eth", *walletMin, "daily", wl.Daily, "concurrent", wl.Concurrent, "until", *walletUntil)
+	}
 	ipUsage, err := OpenUsage(filepath.Join(*data, "free-usage.json"))
 	if err != nil {
 		return err
@@ -195,6 +239,9 @@ func serve(args []string) error {
 	}
 	if ms := g.sp().model(*stakerModel); *stakersF != "" && (ms == nil || !ms.Free) {
 		return fmt.Errorf("-stakers needs -stakers-model to be a free model of -spec, or the free tokens go to any node; %q is not", *stakerModel)
+	}
+	if ms := g.sp().model(*walletModel); *walletsF && (ms == nil || !ms.Free) {
+		return fmt.Errorf("-wallets needs -wallets-model to be a free model of -spec, or the free tokens go to any node; %q is not", *walletModel)
 	}
 	work, err := OpenWorkLog(filepath.Join(*data, "work.jsonl"))
 	if err != nil {
@@ -291,6 +338,11 @@ func serve(args []string) error {
 				if err := g.ipUsage.Flush(); err != nil {
 					logger.Error("free usage flush failed", "err", err)
 				}
+				if g.wallets != nil {
+					if err := g.wallets.funnel.Flush(); err != nil {
+						logger.Error("funnel flush failed", "err", err)
+					}
+				}
 			}
 		}
 	}()
@@ -314,6 +366,9 @@ func serve(args []string) error {
 	defer cancel()
 	err = srv.Shutdown(sctx)
 	g.billing.Flush()
+	if g.wallets != nil {
+		g.wallets.funnel.Flush()
+	}
 	if ferr := usage.Flush(); ferr != nil {
 		logger.Error("usage flush failed", "err", ferr)
 	}

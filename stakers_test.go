@@ -477,7 +477,7 @@ func TestContractWalletNodeAnswers(t *testing.T) {
 		rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			io.WriteString(w, `{"jsonrpc":"2.0","id":1,`+c.body+`}`)
 		}))
-		s := &Stakers{RPC: rpc.URL, client: rpc.Client()}
+		s := &ethNodes{RPC: rpc.URL, client: rpc.Client()}
 		ok, err := s.signedBy(t.Context(), "0x"+strings.Repeat("ab", 20), "m", make([]byte, 65))
 		rpc.Close()
 		if ok != c.ok || (err != nil) != c.bad {
