@@ -154,13 +154,13 @@ func (m *meter) take(u *usageFields) {
 		return
 	}
 	m.reported = true
-	m.in = max(m.in, u.PromptTokens+u.InputTokens+u.CacheCreation+u.CacheRead)
-	m.out = max(m.out, u.CompletionTokens+u.OutputTokens)
-	c := u.CacheRead
+	// Some servers (oMLX) send the same counts under both APIs' names.
+	m.in = max(m.in, u.PromptTokens, u.InputTokens+u.CacheCreation+u.CacheRead)
+	m.out = max(m.out, u.CompletionTokens, u.OutputTokens)
+	m.cached = max(m.cached, u.CacheRead)
 	if u.PromptDetails != nil {
-		c += u.PromptDetails.CachedTokens
+		m.cached = max(m.cached, u.PromptDetails.CachedTokens)
 	}
-	m.cached = max(m.cached, c)
 }
 
 func (m *meter) finish() {
