@@ -254,9 +254,10 @@ func serve(args []string) error {
 	defer work.Close()
 	g.work = work
 
+	var live liveRequests
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           g.Handler(),
+		Handler:           live.wrap(g.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No WriteTimeout: streamed answers can run for many minutes.
@@ -327,6 +328,20 @@ func serve(args []string) error {
 		}
 		logger.Info("taking USDC and ETH prepayments", "pay_to", *payTo, "chains", *chainsF, "price_in", *priceIn, "price_cached", *priceCached, "price_out", *priceOut)
 	}
+	flush := func() {
+		if err := usage.Flush(); err != nil {
+			logger.Error("usage flush failed", "err", err)
+		}
+		g.billing.Flush()
+		if err := g.ipUsage.Flush(); err != nil {
+			logger.Error("free usage flush failed", "err", err)
+		}
+		if g.wallets != nil {
+			if err := g.wallets.funnel.Flush(); err != nil {
+				logger.Error("funnel flush failed", "err", err)
+			}
+		}
+	}
 	go func() {
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
@@ -335,18 +350,7 @@ func serve(args []string) error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if err := usage.Flush(); err != nil {
-					logger.Error("usage flush failed", "err", err)
-				}
-				g.billing.Flush()
-				if err := g.ipUsage.Flush(); err != nil {
-					logger.Error("free usage flush failed", "err", err)
-				}
-				if g.wallets != nil {
-					if err := g.wallets.funnel.Flush(); err != nil {
-						logger.Error("funnel flush failed", "err", err)
-					}
-				}
+				flush()
 			}
 		}
 	}()
@@ -366,19 +370,9 @@ func serve(args []string) error {
 	case <-ctx.Done():
 	}
 	logger.Info("shutting down")
-	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	err = srv.Shutdown(sctx)
-	g.billing.Flush()
-	if g.wallets != nil {
-		g.wallets.funnel.Flush()
-	}
-	if ferr := usage.Flush(); ferr != nil {
-		logger.Error("usage flush failed", "err", ferr)
-	}
-	if errors.Is(err, http.ErrServerClosed) {
-		err = nil
-	}
+	// Both together stay under systemd's default 90 s before it kills.
+	err = live.stop(srv, 30*time.Second, 15*time.Second)
+	flush()
 	return err
 }
 
