@@ -156,6 +156,63 @@ func LoadSpec(path string) (*PoolSpec, error) {
 	return &s, nil
 }
 
+// payMargin: the pool keeps at least this much over what it pays. Selling
+// at 1.25x pay leaves 20% for the pool.
+const payMargin = 1.25
+
+// checkPayCap refuses a spec that pays a provider more per token than buyers
+// pay, in any lane: a provider who serves long prompts (or long answers) for
+// its own key would draw USDC out of the pool (12-21: input paid 0.012
+// against a 0.005 sell price, harmless only while the peer was our own
+// node). Pay must stay at or below the sell price / payMargin; a model with
+// no price_usd_per_m sells at def, the gateway's -price-* defaults.
+// pass_through models are exempt: the partner is paid the sell price itself.
+func (s *PoolSpec) checkPayCap(def Price) error {
+	if s == nil {
+		return nil
+	}
+	names := make([]string, 0, len(s.Models))
+	for n := range s.Models {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var bad []string
+	for _, name := range names {
+		m := s.Models[name]
+		if m.PassThrough {
+			continue
+		}
+		sell := def
+		if m.Sell.In > 0 || m.Sell.Out > 0 { // as sellPriceIn decides
+			sell = m.Sell
+		}
+		for _, l := range []string{laneFast, laneEconomy} {
+			p, ok := m.Pay[l]
+			if !ok {
+				continue
+			}
+			// Cached input is billed and paid at no more than input.
+			for _, f := range []struct {
+				field     string
+				pay, sell float64
+			}{
+				{"in", p.In, sell.In},
+				{"cached_in", min(p.Cached, p.In), min(sell.Cached, sell.In)},
+				{"out", p.Out, sell.Out},
+			} {
+				if f.pay*payMargin > f.sell*(1+1e-9) {
+					bad = append(bad, fmt.Sprintf("model %s lane %s %s: pays %g, sells at %g, so pay may be at most %g",
+						name, l, f.field, f.pay, f.sell, f.sell/payMargin))
+				}
+			}
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("pay above sell price / %g (a provider could draw USDC out of the pool):\n  %s", payMargin, strings.Join(bad, "\n  "))
+	}
+	return nil
+}
+
 // Audit states come from the pool's own node (`bitllm --audit`, GET /audits).
 // Only a provider that passed its spot checks for a model is paid for it.
 // A suspect or unchecked one is held (carried to the next statement); a

@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const specJSON = `{"name":"t","models":{"m":{"pay_usd_per_m":{"fast":{"in":1,"out":4},"economy":{"in":0.5,"out":2}},"price_usd_per_m":{"in":%s,"out":4}}}}`
+const specJSON = `{"name":"t","models":{"m":{"pay_usd_per_m":{"fast":{"in":0.004,"out":3},"economy":{"in":0.002,"out":2}},"price_usd_per_m":{"in":%s,"out":4}}}}`
 
 func writeSpec(t *testing.T, path, body string) {
 	t.Helper()

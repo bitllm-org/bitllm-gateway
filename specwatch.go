@@ -44,6 +44,9 @@ func (g *Gateway) watchSpec(ctx context.Context, path string, every time.Duratio
 		}
 		mod, size = st.ModTime(), st.Size()
 		spec, err := LoadSpec(path)
+		if err == nil {
+			err = spec.checkPayCap(g.defaultSell)
+		}
 		if err != nil {
 			logger.Error("pool spec reload failed; keeping the last good spec", "path", path, "err", err)
 			continue
