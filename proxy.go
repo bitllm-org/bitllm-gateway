@@ -55,7 +55,10 @@ type Gateway struct {
 	usage   *Usage
 	work    *WorkLog // nil: no work log
 	billing *Billing // nil: free only
-	signup  *Signup  // nil: keys only by hand
+	// defaultSell: the -price-* defaults, the sell price of a spec model
+	// without its own; pay is checked against it (checkPayCap).
+	defaultSell Price
+	signup      *Signup // nil: keys only by hand
 	// The spec the gateway serves: the operator's spec (baseSpec) plus the
 	// providers' signed offers, swapped atomically when an offer arrives.
 	specMu         sync.Mutex // guards baseSpec and the swap of specPtr

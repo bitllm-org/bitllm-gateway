@@ -150,6 +150,7 @@ func serve(args []string) error {
 	}
 	g := NewGateway(Config{PoolNode: *poolNode, Upstream: u, UpstreamKey: *upKey, MaxConcurrent: *conc, DailyTokens: *daily, PaidConcurrent: *paidConc, FreeInflight: *freeConc},
 		keys, usage, NewProbes(*netURL, *ttl))
+	g.defaultSell = Price{In: *priceIn, Cached: *priceCached, Out: *priceOut}
 	if *openSignup {
 		g.signup = NewSignup(filepath.Join(*data, "keys.json"), *ipHeader)
 	}
@@ -188,6 +189,9 @@ func serve(args []string) error {
 		spec, err := LoadSpec(*specF)
 		if err != nil {
 			return err
+		}
+		if err := spec.checkPayCap(g.defaultSell); err != nil {
+			return fmt.Errorf("%s: %w", *specF, err)
 		}
 		g.setSpec(spec)
 	} else {
