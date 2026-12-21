@@ -577,8 +577,8 @@ func (f *Funnel) Client(event, bucket string) {
 		f.seenD, f.seen = d, map[string]bool{}
 	}
 	k := event + " " + bucket
-	dup := f.seen[k]
-	f.seen[k] = true
+	dup := f.seen[k] || len(f.seen) >= 500_000 // a flood counts no more
+	f.seen[k] = f.seen[k] || !dup
 	f.mu.Unlock()
 	if !dup {
 		f.Add(event)
