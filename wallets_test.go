@@ -305,7 +305,7 @@ func TestWalletNodeDownAndLimits(t *testing.T) {
 	resp, _ := http.Get(r.srv.URL + "/wallets")
 	b, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(b), "personal_sign") || resp.Header.Get("Access-Control-Allow-Origin") != "https://bitllm.org" {
+	if !strings.Contains(string(b), "personal_sign") || !strings.Contains(string(b), "may change or end") || resp.Header.Get("Access-Control-Allow-Origin") != "https://bitllm.org" {
 		t.Errorf("how-to: %s", b)
 	}
 	for range walletMaxTries {

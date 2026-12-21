@@ -403,6 +403,7 @@ func (w *Wallets) howTo(base string) string {
 
 Held coins on the snapshot date? Get an API key with %d free tokens per UTC day,
 %d requests at a time. The whole pool has a daily limit too, first come, first served.
+The allowance and these rules may change or end.
 Model: %s. Web page: https://bitllm.org/free/
 
 Who qualifies (the balance at the snapshot counts, not today's):
