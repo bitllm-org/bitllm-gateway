@@ -144,9 +144,15 @@ func depositFields(data string) (pubkey, wc []byte) {
 	return field(0), field(1)
 }
 
+// ethNodes are Ethereum RPCs, comma separated, tried in order.
+type ethNodes struct {
+	RPC    string
+	client *http.Client
+}
+
 // ask calls an Ethereum node, and the next one when a node fails or does not
 // know the answer (many keep no old receipts). out stays nil if none knows it.
-func (s *Stakers) ask(ctx context.Context, out any, method string, params ...any) error {
+func (s *ethNodes) ask(ctx context.Context, out any, method string, params ...any) error {
 	var last error
 	known := false
 	for _, u := range strings.Split(s.RPC, ",") {
@@ -166,7 +172,7 @@ func (s *Stakers) ask(ctx context.Context, out any, method string, params ...any
 	return nil
 }
 
-func (s *Stakers) askOne(ctx context.Context, node, method string, params []any) (json.RawMessage, error) {
+func (s *ethNodes) askOne(ctx context.Context, node, method string, params []any) (json.RawMessage, error) {
 	if node == "" {
 		return nil, errors.New("no Ethereum node is set")
 	}

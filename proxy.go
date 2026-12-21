@@ -73,6 +73,7 @@ type Gateway struct {
 	reportDayLimit dayLimit
 	free           *freePool
 	stakers        *Stakers // nil: no offer for stakers
+	wallets        *Wallets // nil: no offer for wallets
 	probes         *Probes
 	proxy          *httputil.ReverseProxy
 	client         *http.Client
@@ -174,6 +175,9 @@ func (g *Gateway) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", g.serveIndex)
 	mux.HandleFunc("/keys", g.serveSignup)
 	mux.HandleFunc("/stakers", g.serveStakers)
+	mux.HandleFunc("/wallets", g.serveWallets)
+	mux.HandleFunc("/wallets/event", g.serveWallets)
+	mux.HandleFunc("/wallets/funnel", g.serveWallets)
 	mux.HandleFunc("GET /payouts", g.servePayouts)
 	mux.HandleFunc("/providers", g.serveProviders)
 	mux.HandleFunc("/providers/", g.serveProviders)
@@ -856,10 +860,16 @@ func (g *Gateway) cacheSalt(key string) string {
 // replaced. The tag carries a MAC, so nobody else who reaches the node can put
 // a request in another key's name. A partner's node never gets it.
 func (g *Gateway) tagKey(body []byte, path, key string) []byte {
-	if g.stakers == nil {
+	var mac func(string) string
+	switch {
+	case g.stakers != nil:
+		mac = g.stakers.mac
+	case g.wallets != nil:
+		mac = g.wallets.mac // the same salt
+	default:
 		return body
 	}
-	tag := key + "." + g.stakers.mac("guard:"+key)
+	tag := key + "." + mac("guard:"+key)
 	body = dropFields(body, "user", "metadata")
 	var m map[string]json.RawMessage
 	if json.Unmarshal(body, &m) != nil {
