@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -91,16 +93,45 @@ func isWeightFile(name string) bool {
 type HFChecker struct {
 	Base   string // https://huggingface.co
 	client *http.Client
+	slots  chan struct{} // one per check at work: anyone can ask for one
 	mu     sync.Mutex
 	cache  map[string]HFWeights
 }
 
+const (
+	maxHFMeta   = 32 << 20
+	maxHFIndex  = 128 << 20 // a model of a trillion weights has one of 60 MB
+	maxHFToken  = 1 << 20   // of one name in the index
+	maxHFDepth  = 32
+	maxHFChecks = 2
+)
+
 func NewHFChecker() *HFChecker {
-	return &HFChecker{Base: "https://huggingface.co", client: &http.Client{Timeout: 30 * time.Second}, cache: map[string]HFWeights{}}
+	return &HFChecker{Base: "https://huggingface.co", cache: map[string]HFWeights{}, slots: make(chan struct{}, maxHFChecks),
+		client: &http.Client{Timeout: 45 * time.Second, CheckRedirect: stayOnHF}}
 }
 
-func (c *HFChecker) get(ctx context.Context, path string, v any) error {
-	req, _ := http.NewRequestWithContext(ctx, "GET", c.Base+path, nil)
+// stayOnHF follows a redirect only to Hugging Face, which sends large files
+// from hosts of its own such as us.aws.cdn.hf.co.
+func stayOnHF(req *http.Request, via []*http.Request) error {
+	if len(via) > 5 {
+		return errors.New("too many redirects")
+	}
+	host := strings.ToLower(req.URL.Host) // with its port, if it names one
+	for _, d := range []string{"huggingface.co", "hf.co"} {
+		if req.URL.Scheme == "https" && (host == d || strings.HasSuffix(host, "."+d)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("Hugging Face redirected to %s://%s, which is not its own", req.URL.Scheme, host)
+}
+
+// get gives the answer to read, and fails when it is longer than limit.
+func (c *HFChecker) get(ctx context.Context, path string, limit int64, read func(io.Reader) error) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", c.Base+path, nil)
+	if err != nil {
+		return err
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return err
@@ -112,7 +143,98 @@ func (c *HFChecker) get(ctx context.Context, path string, v any) error {
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("Hugging Face answered %d", resp.StatusCode)
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(v)
+	err = read(http.MaxBytesReader(nil, resp.Body, limit))
+	if tooLong := (*http.MaxBytesError)(nil); errors.As(err, &tooLong) {
+		return tooLarge(limit)
+	}
+	return err
+}
+
+func tooLarge(limit int64) error {
+	return fmt.Errorf("larger than the %d MB this pool reads", limit>>20)
+}
+
+// tokenReader fails when one JSON token takes more than maxHFToken: the
+// decoder would hold all of it in memory.
+type tokenReader struct {
+	io.Reader
+	left int
+}
+
+func (t *tokenReader) Read(p []byte) (int, error) {
+	if t.left <= 0 {
+		return 0, errors.New("a name in it is too long")
+	}
+	n, err := t.Reader.Read(p[:min(len(p), t.left)])
+	t.left -= n
+	return n, err
+}
+
+// indexFiles returns the files a model.safetensors.index.json names, each
+// once. It keeps nothing else, since the index has a line for every tensor,
+// and stops at a file that is not in shas, the weight files of the repo.
+func indexFiles(r io.Reader, shas map[string]string) ([]string, error) {
+	tr := &tokenReader{Reader: r}
+	dec := json.NewDecoder(tr)
+	files := map[string]bool{}
+	var key string // the last name at the top level
+	found := false
+	for depth, inMap, isKey := 0, false, false; ; {
+		tr.left = maxHFToken
+		tok, err := dec.Token()
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return nil, err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			if d == '{' || d == '[' {
+				if depth++; depth > maxHFDepth || depth == 1 && d != '{' || inMap {
+					return nil, errors.New("not an index of weight files")
+				}
+				if depth == 2 && key == "weight_map" {
+					if d != '{' || found {
+						return nil, errors.New("weight_map must be one object")
+					}
+					inMap, found = true, true
+				}
+				isKey = depth == 1 || inMap
+				continue
+			}
+			depth--
+			inMap = false
+			if isKey = depth == 1; depth > 0 {
+				continue
+			}
+			break
+		}
+		switch {
+		case depth == 0:
+			return nil, errors.New("not an index of weight files")
+		case isKey:
+			if depth == 1 {
+				key = tok.(string)
+			}
+			isKey = false
+		case inMap:
+			f, _ := tok.(string)
+			if len(shas[f]) != 64 {
+				return nil, fmt.Errorf("no sha256 for %.200q in the repo metadata", f)
+			}
+			files[f], isKey = true, true
+		case depth == 1:
+			isKey = true
+		}
+	}
+	tr.left = maxHFToken
+	if _, err := dec.Token(); err != io.EOF { // reads to the end, for the hash
+		if err == nil {
+			err = errors.New("text after the index")
+		}
+		return nil, err
+	}
+	return slices.Collect(maps.Keys(files)), nil
 }
 
 // Check resolves repo@rev and computes the weights hash over the files the
@@ -148,6 +270,12 @@ func (c *HFChecker) checkRepo(ctx context.Context, spec string) (HFWeights, erro
 		return w, nil
 	}
 	c.mu.Unlock()
+	select {
+	case c.slots <- struct{}{}:
+		defer func() { <-c.slots }()
+	case <-ctx.Done():
+		return HFWeights{}, errors.New("too many repos are being checked; try again in a minute")
+	}
 	var meta struct {
 		SHA      string `json:"sha"`
 		Private  bool   `json:"private"`
@@ -155,12 +283,14 @@ func (c *HFChecker) checkRepo(ctx context.Context, spec string) (HFWeights, erro
 			Name string `json:"rfilename"`
 			LFS  *struct {
 				SHA256 string `json:"sha256"`
+				Size   int64  `json:"size"`
 			} `json:"lfs"`
 		} `json:"siblings"`
 	}
 	org, name, _ := strings.Cut(repo, "/")
 	repoPath := url.PathEscape(org) + "/" + url.PathEscape(name)
-	if err := c.get(ctx, "/api/models/"+repoPath+"/revision/"+url.PathEscape(rev)+"?blobs=true", &meta); err != nil {
+	if err := c.get(ctx, "/api/models/"+repoPath+"/revision/"+url.PathEscape(rev)+"?blobs=true", maxHFMeta,
+		func(r io.Reader) error { return json.NewDecoder(r).Decode(&meta) }); err != nil {
 		return HFWeights{}, err
 	}
 	if meta.Private || meta.SHA == "" {
@@ -168,10 +298,13 @@ func (c *HFChecker) checkRepo(ctx context.Context, spec string) (HFWeights, erro
 	}
 	shas := map[string]string{}
 	var all []string
-	hasIndex := false
+	hasIndex, indexSHA, indexSize := false, "", int64(0)
 	for _, s := range meta.Siblings {
 		if s.Name == "model.safetensors.index.json" {
 			hasIndex = true
+			if s.LFS != nil {
+				indexSHA, indexSize = s.LFS.SHA256, s.LFS.Size
+			}
 		}
 		if isWeightFile(s.Name) {
 			all = append(all, s.Name)
@@ -182,19 +315,22 @@ func (c *HFChecker) checkRepo(ctx context.Context, spec string) (HFWeights, erro
 	}
 	files := all
 	if hasIndex {
-		var idx struct {
-			WeightMap map[string]string `json:"weight_map"`
+		// Not /raw/: for a large index that is only a pointer to it.
+		err := tooLarge(maxHFIndex)
+		if indexSize <= maxHFIndex {
+			err = c.get(ctx, "/"+repoPath+"/resolve/"+url.PathEscape(meta.SHA)+"/model.safetensors.index.json", maxHFIndex, func(r io.Reader) (err error) {
+				h := sha256.New()
+				if files, err = indexFiles(io.TeeReader(r, h), shas); err != nil {
+					return err
+				}
+				if got := hex.EncodeToString(h.Sum(nil)); indexSHA != "" && got != indexSHA {
+					return fmt.Errorf("its sha256 is %s, the repo metadata says %s", got, indexSHA)
+				}
+				return nil
+			})
 		}
-		if err := c.get(ctx, "/"+repoPath+"/raw/"+url.PathEscape(meta.SHA)+"/model.safetensors.index.json", &idx); err != nil {
+		if err != nil {
 			return HFWeights{}, fmt.Errorf("model.safetensors.index.json: %w", err)
-		}
-		set := map[string]bool{}
-		for _, f := range idx.WeightMap {
-			set[f] = true
-		}
-		files = nil
-		for f := range set {
-			files = append(files, f)
 		}
 	}
 	if len(files) == 0 {
