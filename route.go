@@ -94,7 +94,7 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 		names = []string{model}
 	}
 	var out []string
-	needPay := false
+	needPay, down := false, false
 	for _, n := range names {
 		ms := g.sp().Models[n]
 		if ms == nil {
@@ -113,9 +113,16 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 			needPay = true
 			continue
 		}
+		if g.hosts.down(n) {
+			down = true
+			continue
+		}
 		out = append(out, n)
 	}
 	if len(out) == 0 {
+		if down {
+			return nil, fmt.Errorf("%s: %w", model, errHostDown)
+		}
 		if needPay {
 			return nil, errNeedsBalance
 		}
@@ -165,6 +172,9 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 	}
 	return out, nil
 }
+
+// errHostDown: every host that could serve the request is known not to answer.
+var errHostDown = errors.New("its host is offline or does not answer right now; retry in a few minutes, nothing was charged")
 
 var errNeedsBalance = errors.New("this model is not covered by free tokens; prepay to use it: POST /billing/invoice {\"usd\": 5, \"chain\": \"ethereum\"}")
 

@@ -75,6 +75,7 @@ type Gateway struct {
 	stakers        *Stakers // nil: no offer for stakers
 	wallets        *Wallets // nil: no offer for wallets
 	probes         *Probes
+	hosts          hostBook // whether each offer's host answers the pool
 	proxy          *httputil.ReverseProxy
 	client         *http.Client
 
@@ -562,6 +563,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if cerr != nil {
 		if errors.Is(cerr, errNeedsBalance) {
 			apiError(w, r, http.StatusPaymentRequired, "quota", cerr.Error())
+		} else if errors.Is(cerr, errHostDown) {
+			w.Header().Set("Retry-After", "60")
+			apiError(w, r, http.StatusServiceUnavailable, "upstream", cerr.Error())
 		} else {
 			apiError(w, r, http.StatusBadRequest, "invalid", cerr.Error())
 		}
@@ -741,6 +745,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			in = min(in, inBound) // a token is at least a byte, images aside
 			m.cached = min(m.cached, in)
 		}
+		if m.text.n > 0 {
+			g.hosts.answered(served, time.Now())
+		}
 		total := in + out
 		free := min(total, reserved)
 		if !paid {
@@ -822,6 +829,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			}
 			if resp.StatusCode/100 != 2 {
 				// errors carry no usage and are not charged
+				if resp.StatusCode/100 == 5 || resp.StatusCode == 403 || resp.StatusCode == 404 {
+					g.hosts.failed(cand)
+				}
 				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 				resp.Body.Close()
 				if st, nb, ok := friendlyUpstreamError(r, resp.StatusCode, raw, meta.Model); ok {
@@ -1028,8 +1038,8 @@ func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
 	usable, sp := probed, g.sp()
 	if sp != nil {
 		std := map[string]bool{}
-		for name := range sp.Models {
-			if usable == nil || usable[name] {
+		for name, ms := range sp.Models {
+			if (ms.NetModel == "" || ms.NetModel == name) && g.listed(name, ms, probed) { // offers: addRoutes
 				std[name] = true
 			}
 		}
@@ -1056,7 +1066,7 @@ func (g *Gateway) models(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := filterModels(b, usable, g.listedTEE)
 	if err == nil && sp != nil && len(sp.Routes) > 0 {
-		out, err = addRoutes(out, b, sp, probed)
+		out, err = addRoutes(out, b, sp, func(name string, ms *ModelSpec) bool { return g.listed(name, ms, probed) })
 	}
 	if err == nil {
 		out, err = g.addPricing(out)

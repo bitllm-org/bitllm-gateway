@@ -32,6 +32,14 @@ What it does:
   (`https://data.bitllm.org/network.json`) is `ok` or `busy`. The probe file
   is cached for 2 minutes. If it cannot be fetched, the upstream list is
   served unfiltered and the fetch is retried after 30 seconds.
+- Goes by its own node instead for a model bound to one host, as every offer is:
+  a host may serve the pool and turn strangers, the public probe included, away.
+  The model is listed when that host answered a buyer, or a request of the
+  gateway's own, in the last 90 minutes. It is neither listed nor routed to after
+  two of the gateway's own requests in a row failed, or when the network no
+  longer shows the host serving it. The gateway asks (at most 16 output tokens,
+  not in the work log) after 30 minutes without an answer, sooner after a failure,
+  at most 100 times a day per offer and 1000 in all.
 - Keeps `tee/` models off the gateway, both in the list and in requests (400).
   The gateway's own node does the sealing, so the gateway would see the
   plaintext anyway (see the design doc).

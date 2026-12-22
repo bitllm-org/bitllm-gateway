@@ -30,8 +30,11 @@ user, so your free daily quota would stop it. Restart your node with
     --paid-peer <pool_node>
 
 where `pool_node` is in `GET https://api.bitllm.org/providers`. Its requests then skip your free
-limits and go first in the queue; your free users are served as before. The pool never sends you
-free requests. (Needs BitLLM v0.8.22 or newer: `bitllm --version`, then `bitllm update`.)
+limits and go first in the queue; your free users are served as before. The pool sends you no
+buyer's free requests. When no buyer asked for 30 minutes it sends one short unpaid request of its own
+(at most 16 output tokens) to see that you still answer, and stops listing you while you do not.
+You may also serve the pool alone (`--allow <pool_node>`): bitllm.org's public probe then shows
+your model as failed, and the pool lists it all the same. (Needs BitLLM v0.8.22 or newer: `bitllm --version`, then `bitllm update`.)
 Keep all the flags the node already had, and put the new one in its service file too, or it is lost
 at the next restart.
 

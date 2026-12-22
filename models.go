@@ -135,8 +135,8 @@ func filterModels(body []byte, usable map[string]bool, allowTEE func(string) boo
 // providers) as a model, shaped like the first of its providers that is
 // listed, so OpenAI and Anthropic clients read it like any other. full is the
 // node's own list: a provider's offer is named model@node here, while the
-// network, and the public probe, know it by the plain model name.
-func addRoutes(body, full []byte, sp *PoolSpec, probed map[string]bool) ([]byte, error) {
+// network knows it by the plain model name.
+func addRoutes(body, full []byte, sp *PoolSpec, listed func(string, *ModelSpec) bool) ([]byte, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, err
@@ -174,7 +174,7 @@ func addRoutes(body, full []byte, sp *PoolSpec, probed map[string]bool) ([]byte,
 	for _, name := range names {
 		for _, c := range sp.Routes[name] {
 			raw, ok := byID[c]
-			if ms := sp.Models[c]; !ok && ms != nil && ms.NetModel != "" && (probed == nil || probed[ms.NetModel]) {
+			if ms := sp.Models[c]; !ok && ms != nil && ms.NetModel != "" && listed(c, ms) {
 				raw, ok = network[ms.NetModel]
 			}
 			if !ok {

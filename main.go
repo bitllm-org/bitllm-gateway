@@ -267,6 +267,7 @@ func serve(args []string) error {
 	if *specF != "" {
 		go g.watchSpec(ctx, *specF, 5*time.Second)
 	}
+	go g.watchHosts(ctx)
 	if *payTo != "" {
 		var cs []ChainCfg
 		known := defaultChains

@@ -256,7 +256,7 @@ func TestOfferedModelListed(t *testing.T) {
 		t.Fatalf("unexpected models: %s", body)
 	}
 	var full = []byte(`{"data":[{"id":"broken"},{"id":"good"}]}`)
-	out, err := addRoutes([]byte(`{"data":[{"id":"good"}]}`), full, f.gw.sp(), map[string]bool{"good": true})
+	out, err := addRoutes([]byte(`{"data":[{"id":"good"}]}`), full, f.gw.sp(), func(_ string, ms *ModelSpec) bool { return ms.NetModel == "good" })
 	if err != nil || strings.Contains(string(out), "broken") {
 		t.Fatalf("a model the probe shows failed is listed: %s %v", out, err)
 	}
