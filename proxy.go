@@ -149,6 +149,7 @@ func NewGateway(cfg Config, auth Authenticator, usage *Usage, probes *Probes) *G
 				h.Set("X-Bitllm-Ask-Peer", p)
 			}
 			for _, k := range []string{"Authorization", "X-Api-Key", "Origin", "Referer", "Cookie",
+				"Accept-Encoding", // the transport asks for gzip itself and undoes it, so the meter sees text
 				"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-Ip"} {
 				h.Del(k)
 			}
@@ -705,6 +706,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 
+	tools := offersTools(body)
 	var m *meter
 	var provider string
 	served := cands[0]
@@ -723,6 +725,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		m.Close() // idempotent; makes sure the tail is parsed
 		in, out, estimated := m.tokens()
+		said := TokenPair{m.in, m.out}
 		if paid { // the serving node reports usage: hold it to what it could be
 			if outCap > 0 {
 				out = min(out, outCap) // it was not allowed to write more
@@ -730,7 +733,11 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			// A token takes at least a byte on the wire: a provider cannot
 			// claim more output than it sent (a 2-byte answer reporting a
 			// billion tokens would otherwise take the whole hold).
-			out = min(out, m.bytes)
+			out = min(out, m.bytes, m.text.limit())
+			if said.Out > out || m.text.n == 0 && out > hiddenPerAnswer {
+				logger.Warn("output count does not fit the answer", "provider", provider, "model", served, "key", k.ID,
+					"reported_out", said.Out, "out", out, "text_bytes", m.text.n, "bytes", m.bytes)
+			}
 			in = min(in, inBound) // a token is at least a byte, images aside
 			m.cached = min(m.cached, in)
 		}
@@ -750,7 +757,10 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
 		if total > 0 {
 			wk := Work{TS: start.UTC(), Key: k.ID, Model: served, Provider: provider, In: in, Cached: min(m.cached, in), Out: out,
-				Estimated: estimated, Stream: meta.Stream, Canceled: rec.Canceled, ETHGwei: ethGwei, ETHMicros: ethMicros}
+				Estimated: estimated, Stream: meta.Stream, Canceled: rec.Canceled, ETHGwei: ethGwei, ETHMicros: ethMicros, TextBytes: m.text.n}
+			if m.reported {
+				wk.Reported = &said
+			}
 			if paid && g.billing != nil {
 				wk.Charged = &charged
 			}
@@ -833,6 +843,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 			m = newMeter(resp.Body, sse, nil)
 			m.bodyIn = est
+			m.text.tools = tools
 			resp.Body = m
 			return nil
 		}
