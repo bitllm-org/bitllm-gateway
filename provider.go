@@ -434,38 +434,8 @@ func (g *Gateway) serveProviders(w http.ResponseWriter, r *http.Request) {
 
 // serves asks the pool's node whether the network shows node serving model.
 func (g *Gateway) serves(model, node string) bool {
-	u := *g.cfg.Upstream
-	u.Path = strings.TrimSuffix(u.Path, "/") + "/v1/models"
-	u.RawQuery = "peers=1"
-	req, _ := http.NewRequest("GET", u.String(), nil)
-	if g.cfg.UpstreamKey != "" {
-		req.Header.Set("Authorization", "Bearer "+g.cfg.UpstreamKey)
-	}
-	c := &http.Client{Timeout: 10 * time.Second}
-	resp, err := c.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	var doc struct {
-		Data []struct {
-			ID    string   `json:"id"`
-			Peers []string `json:"peers"`
-		} `json:"data"`
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&doc) != nil {
-		return false
-	}
-	for _, m := range doc.Data {
-		if m.ID == model {
-			for _, p := range m.Peers {
-				if p == node {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	m, err := g.serving(context.Background())
+	return err == nil && m[offerName(model, node)]
 }
 
 // refreshSpec rebuilds the served spec from the operator's spec and offers.
