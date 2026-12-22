@@ -39,6 +39,15 @@ type Work struct {
 	// Charged: what the buyer was charged in micro-USD, ETH part included.
 	// A provider is never paid more than it (nil on lines from before).
 	Charged *int64 `json:"charged_micros,omitempty"`
+	// Reported is what the node said, before In and Out were held to what they
+	// can be, and TextBytes how much text the answer had.
+	Reported  *TokenPair `json:"reported,omitempty"`
+	TextBytes int64      `json:"text_bytes,omitempty"`
+}
+
+type TokenPair struct {
+	In  int64 `json:"in"`
+	Out int64 `json:"out"`
 }
 
 // measure fills the timing fields from a finished meter.

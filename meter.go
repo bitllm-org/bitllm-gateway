@@ -32,8 +32,9 @@ type usageDoc struct {
 }
 
 const (
-	maxSSELine  = 1 << 20  // longer lines are skipped, not buffered
+	maxSSELine  = 8 << 20  // the most the node passes on; longer lines are skipped, not buffered
 	maxJSONBody = 32 << 20 // non-streamed bodies past this are estimated
+	maxReported = 1 << 32  // tokens
 )
 
 // meter reads a response body as it passes to the client and picks out the
@@ -56,6 +57,7 @@ type meter struct {
 
 	firstToken time.Time // first SSE chunk that carries generated text
 	textChunks int64     // SSE chunks that carry generated text: at least one token each
+	text       textBytes // how much the model wrote, whatever the node reports
 	bodyIn     int64     // input estimate from the request size, for answers that report no usage
 	lastByte   time.Time
 	now        func() time.Time
@@ -129,6 +131,9 @@ func (m *meter) sseLine(l []byte) {
 			m.firstToken = m.now()
 		}
 	}
+	if ok {
+		m.text.add(data)
+	}
 	if !ok || !bytes.Contains(data, []byte(`"usage"`)) {
 		return // cheap filter: most chunks are content deltas
 	}
@@ -154,18 +159,24 @@ func (m *meter) take(u *usageFields) {
 		return
 	}
 	m.reported = true
+	cached := int64(0)
+	if u.PromptDetails != nil {
+		cached = u.PromptDetails.CachedTokens
+	}
+	// A count no answer has would overflow the sums below and the day's totals.
+	for _, n := range []*int64{&u.PromptTokens, &u.CompletionTokens, &u.InputTokens, &u.OutputTokens, &u.CacheCreation, &u.CacheRead, &cached} {
+		*n = min(max(*n, 0), maxReported)
+	}
 	// Some servers (oMLX) send the same counts under both APIs' names.
 	m.in = max(m.in, u.PromptTokens, u.InputTokens+u.CacheCreation+u.CacheRead)
 	m.out = max(m.out, u.CompletionTokens, u.OutputTokens)
-	m.cached = max(m.cached, u.CacheRead)
-	if u.PromptDetails != nil {
-		m.cached = max(m.cached, u.PromptDetails.CachedTokens)
-	}
+	m.cached = max(m.cached, u.CacheRead, cached)
 }
 
 func (m *meter) finish() {
 	if !m.sse && len(m.whole) > 0 {
 		m.parse(m.whole)
+		m.text.add(m.whole)
 		m.whole = nil
 	}
 	if m.sse && len(m.line) > 0 && !m.skip {
