@@ -134,9 +134,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "   Sent automatically, usually within an hour, USDC as USDC and ETH as ETH; a promise of this pool,\n   not a contract guarantee.\n\n")
 	}
 	fmt.Fprintf(&b, "Selling tokens: any BitLLM host can join by itself, no contract: https://github.com/bitllm-org/bitllm-gateway/blob/main/PROVIDERS.md\n\n")
-	fmt.Fprintf(&b, "Privacy: this gateway and the host that answers can read your requests. The gateway logs only\n")
-	fmt.Fprintf(&b, "metadata (key id, model, token counts, timing), never prompts or answers. For privacy or volume,\n")
-	fmt.Fprintf(&b, "run your own node: https://bitllm.org\n")
+	b.WriteString(g.privacyText())
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	fmt.Fprint(w, b.String())
 }

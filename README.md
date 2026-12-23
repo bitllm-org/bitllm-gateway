@@ -49,7 +49,9 @@ What it does:
   disconnects.
 - Logs one JSON line per request with metadata only: time, key id, method,
   path, model, stream, status, input/output tokens, whether they were
-  estimated, cancelled, latency. Prompts and completions are never logged.
+  estimated, cancelled, latency. Prompts and completions are never logged here.
+  At api.bitllm.org an abuse check beside the pool's own server does read some
+  prompts, from paid keys too, and keeps notes and excerpts: see `privacy.go`.
 - Adds to each provider in `/v1/models` the public Hugging Face repo of its
   weights at a commit (`weights`) and their `weights_sha256`. Anyone can
   download that commit and compare with `bitllm hash-model DIR`. That proves

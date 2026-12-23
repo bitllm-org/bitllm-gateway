@@ -213,7 +213,7 @@ func errorBody(r *http.Request, kind, msg string) []byte {
 	var body any
 	if anthropicShape(r) {
 		t := map[string]string{
-			"auth": "authentication_error", "quota": "rate_limit_error", "balance": "billing_error", "concurrency": "rate_limit_error",
+			"auth": "authentication_error", "quota": "rate_limit_error", "balance": "billing_error", "signup": "rate_limit_error", "concurrency": "rate_limit_error",
 			"invalid": "invalid_request_error", "not_found": "not_found_error", "upstream": "api_error",
 		}[kind]
 		body = map[string]any{"type": "error", "error": map[string]string{"type": t, "message": msg}}
@@ -222,6 +222,7 @@ func errorBody(r *http.Request, kind, msg string) []byte {
 			"auth":        {"invalid_request_error", "invalid_api_key"},
 			"quota":       {"insufficient_quota", "daily_token_cap"},
 			"balance":     {"insufficient_quota", "insufficient_balance"},
+			"signup":      {"rate_limit_error", "signup_limit"},
 			"concurrency": {"rate_limit_error", "concurrency_limit"},
 			"invalid":     {"invalid_request_error", ""},
 			"not_found":   {"invalid_request_error", "not_found"},
