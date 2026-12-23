@@ -806,7 +806,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		fwd := rewriteForProvider(body, net)
 		if ms := sp.model(cand); ms != nil && !ms.PassThrough && peerID != "" && slices.Contains(sp.Trusted, peerID) {
-			fwd = g.tagKey(fwd, r.URL.Path, k.ID)
+			fwd = g.tagKey(fwd, r.URL.Path, k.ID, !paid && ms.Free)
 		}
 		r.Header.Del("X-Bitllm-Ask-Peer-Gw")
 		if peerID != "" {
@@ -889,9 +889,11 @@ func (g *Gateway) cacheSalt(key string) string {
 
 // tagKey tells the abuse check on the pool's own node which key sent a
 // request, in the field each API has for that. Whatever the buyer put there is
-// replaced. The tag carries a MAC, so nobody else who reaches the node can put
+// replaced. Only a request that runs on free tokens alone gets the tag, and the
+// check reads nothing without it: a key with a balance may be charged, so its
+// requests are not marked, also where free tokens turn out to cover them. The tag carries a MAC, so nobody else who reaches the node can put
 // a request in another key's name. A partner's node never gets it.
-func (g *Gateway) tagKey(body []byte, path, key string) []byte {
+func (g *Gateway) tagKey(body []byte, path, key string, free bool) []byte {
 	var mac func(string) string
 	switch {
 	case g.stakers != nil:
@@ -901,8 +903,11 @@ func (g *Gateway) tagKey(body []byte, path, key string) []byte {
 	default:
 		return body
 	}
-	tag := key + "." + mac("guard:"+key)
 	body = dropFields(body, "user", "metadata")
+	if !free {
+		return body
+	}
+	tag := key + "." + mac("guard-free:"+key)
 	var m map[string]json.RawMessage
 	if json.Unmarshal(body, &m) != nil {
 		return body
