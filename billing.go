@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,8 +43,10 @@ type Billing struct {
 	// this (micro-USD), so what anyone can lose if the pool disappears is
 	// bounded. 0 = no cap.
 	MaxBalance int64
-	client     *http.Client
-	now        func() time.Time
+	// KeysPath: keys.json, to hold refunds of keys that leaked ("" = hold none).
+	KeysPath string
+	client   *http.Client
+	now      func() time.Time
 
 	mu     sync.Mutex
 	st     billingState
@@ -149,6 +152,14 @@ type Refund struct {
 	// so the pool never pays a refund's gas itself.
 	Fee        int64   `json:"fee,omitempty"`
 	MaxGasGwei float64 `json:"max_gas_gwei,omitempty"`
+	// ByPerson: made through the admin API, to an address a person checked.
+	ByPerson bool `json:"by_person,omitempty"`
+	// Held: set only in the admin list. The key was ended as leaked after it
+	// asked, so the address may be a thief's: settle does not send it.
+	Held bool `json:"held,omitempty"`
+	// Sending: set only in the admin list. settle's journal has a transfer for
+	// it that went out or may have, so it can no longer be stopped.
+	Sending string `json:"sending,omitempty"`
 }
 
 // Gas a refund's transfer may use: a USDC transfer, a plain ETH transfer.
@@ -894,8 +905,17 @@ func (b *Billing) Watch(ctx context.Context, every time.Duration) {
 func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 	k, ok := g.authenticate(r)
 	if !ok {
-		apiError(w, r, http.StatusUnauthorized, "auth", "missing or invalid API key")
-		return
+		// An ended key may see its balance and ask for it back, nothing else.
+		k = g.ended(r)
+		own := r.Method == "GET" && r.URL.Path == "/billing" || r.Method == "POST" && r.URL.Path == "/billing/refund"
+		if k == nil || !own || g.billing == nil {
+			g.refuseKey(w, r, "missing or invalid API key")
+			return
+		}
+		if !k.SelfRefund() {
+			apiError(w, r, http.StatusForbidden, "auth", "this key was ended and may not be in its owner's hands, so a person handles its balance: open an issue at https://github.com/bitllm-org/bitllm-gateway/issues with the key id "+k.ID+", never the key itself")
+			return
+		}
 	}
 	if g.billing == nil {
 		apiError(w, r, http.StatusNotFound, "not_found", "this gateway takes no payments")
@@ -971,6 +991,10 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 		out["price_usd_per_m"] = map[string]float64{"in": b.PriceIn, "cached_in": b.PriceCached, "out": b.PriceOut}
 		out["chains"] = chains
 		out["note"] = "Requests are priced in USD and paid from USDC first, then from ETH at the Chainlink ETH/USD price of that moment."
+		if !k.Active() {
+			out["ended"] = true
+			out["note"] = "This key was ended. Its unused balance can be asked back: POST /billing/refund. Do not pay an open invoice now; a payment already sent is still credited once the chain confirms it, and can then be asked back too."
+		}
 		json.NewEncoder(w).Encode(out)
 	default:
 		apiError(w, r, http.StatusNotFound, "not_found", "GET /billing or POST /billing/invoice")
@@ -984,6 +1008,10 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 // wallet, not the buyer. What requests in flight hold, and what the key
 // owes, stays behind.
 func (b *Billing) RequestRefund(key, chain, address string) ([]*Refund, error) {
+	return b.requestRefund(key, chain, address, false)
+}
+
+func (b *Billing) requestRefund(key, chain, address string, byPerson bool) ([]*Refund, error) {
 	address = strings.ToLower(strings.TrimSpace(address))
 	if len(address) != 42 || !strings.HasPrefix(address, "0x") {
 		return nil, fmt.Errorf("address must be a 0x... EVM address of your own wallet (not an exchange deposit address unless it accepts USDC and ETH on that chain)")
@@ -1039,7 +1067,7 @@ func (b *Billing) RequestRefund(key, chain, address string) ([]*Refund, error) {
 		if fee >= u {
 			short = append(short, fmt.Sprintf("$%.2f of USDC is less than its transfer's network fee now ($%.2f)", float64(u)/1e6, float64(fee)/1e6))
 		} else {
-			out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Address: address, Units: u - fee, Fee: fee, MaxGasGwei: capGwei, Asked: b.now()})
+			out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Address: address, Units: u - fee, Fee: fee, MaxGasGwei: capGwei, Asked: b.now(), ByPerson: byPerson})
 			b.st.Balances[key] -= u
 		}
 	}
@@ -1048,7 +1076,7 @@ func (b *Billing) RequestRefund(key, chain, address string) ([]*Refund, error) {
 		if fee >= e {
 			short = append(short, fmt.Sprintf("%s ETH is less than its transfer's network fee now (%s ETH)", fmtETH(e), fmtETH(fee)))
 		} else {
-			out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Currency: curETH, Address: address, Units: e - fee, Fee: fee, MaxGasGwei: capGwei, Asked: b.now()})
+			out = append(out, &Refund{ID: randomHex(8), Key: key, Chain: chain, Currency: curETH, Address: address, Units: e - fee, Fee: fee, MaxGasGwei: capGwei, Asked: b.now(), ByPerson: byPerson})
 			b.st.ETH[key] -= e
 		}
 	}
@@ -1070,6 +1098,49 @@ func (b *Billing) RequestRefund(key, chain, address string) ([]*Refund, error) {
 		logger.Warn("refund requested", "key", key, "currency", rf.Currency, "units", rf.Units, "chain", chain, "to", address)
 	}
 	return out, nil
+}
+
+// CancelRefund puts a refund that was not sent back on its key's balance, fee
+// included. The journal lock keeps settle from starting it meanwhile.
+func (b *Billing) CancelRefund(id string) error {
+	dir := filepath.Dir(b.path)
+	unlock, err := lockJournal(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	j, err := readJournal(dir)
+	if err != nil {
+		return err
+	}
+	if e, ok := j["refund:"+id]; ok && e.Stage != "failed" {
+		return fmt.Errorf("refund %s went out or may have (%s %s): it cannot be cancelled", id, e.Stage, e.Tx)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, rf := range b.st.Refunds {
+		if rf.ID != id {
+			continue
+		}
+		if rf.PaidTx != "" {
+			return fmt.Errorf("refund %s already paid by %s", id, rf.PaidTx)
+		}
+		bal := b.st.Balances
+		if rf.Currency == curETH {
+			bal = b.st.ETH
+		}
+		old := b.st.Refunds
+		bal[rf.Key] += rf.Units + rf.Fee
+		b.st.Refunds = append(append([]*Refund(nil), old[:i]...), old[i+1:]...)
+		if err := b.saveErrLocked(); err != nil {
+			bal[rf.Key] -= rf.Units + rf.Fee
+			b.st.Refunds = old
+			return fmt.Errorf("could not save, nothing was changed; try again")
+		}
+		logger.Warn("refund cancelled", "id", id, "key", rf.Key)
+		return nil
+	}
+	return fmt.Errorf("no refund %s", id)
 }
 
 // MarkRefundPaid records the transaction that paid a refund.
@@ -1158,8 +1229,62 @@ func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.H
 			}
 		}
 		b.mu.Unlock()
+		j, err := readJournal(filepath.Dir(b.path))
+		if err != nil {
+			http.Error(w, "cannot read the settle journal: "+err.Error(), 500)
+			return
+		}
+		held := func(string) bool { return false }
+		if b.KeysPath != "" && len(open) > 0 {
+			held = refundHolds(b.KeysPath)
+		}
+		for i, rf := range open {
+			if e, ok := j["refund:"+rf.ID]; ok && e.Stage != "failed" {
+				open[i].Sending = strings.TrimSpace(e.Stage + " " + e.Tx)
+			} else {
+				open[i].Held = !rf.ByPerson && held(rf.Key)
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(open)
+	})
+	mux.HandleFunc("POST /admin/refunds/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "Content-Type: application/json", 415)
+			return
+		}
+		var req struct{ ID string }
+		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || req.ID == "" {
+			http.Error(w, `send {"id": "..."}`, 400)
+			return
+		}
+		if err := b.CancelRefund(req.ID); err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		fmt.Fprintln(w, "cancelled; the amount and its network fee are back on the key's balance")
+	})
+	mux.HandleFunc("POST /admin/refunds", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "Content-Type: application/json", 415)
+			return
+		}
+		var req struct{ Key, Chain, Address string }
+		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || req.Key == "" {
+			http.Error(w, `send {"key": "k_...", "chain": "ethereum", "address": "0x..."}`, 400)
+			return
+		}
+		if !keyExists(req.Key) {
+			http.Error(w, "no key "+req.Key, 404)
+			return
+		}
+		rfs, err := b.requestRefund(req.Key, req.Chain, req.Address, true)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(rfs)
 	})
 	mux.HandleFunc("POST /admin/refunds/paid", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
@@ -1188,7 +1313,7 @@ func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.H
 			return
 		}
 		if !keyExists(req.Key) {
-			http.Error(w, "no active key "+req.Key, 404)
+			http.Error(w, "no key "+req.Key, 404)
 			return
 		}
 		units, err := b.Assign(req.Tx, req.Key)

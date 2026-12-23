@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -158,22 +159,75 @@ func readJournal(data string) (map[string]journalEntry, error) {
 		var e journalEntry
 		if json.Unmarshal(sc.Bytes(), &e) == nil {
 			last[e.Kind+":"+e.ID] = e
+		} else if len(sc.Bytes()) > 0 {
+			logger.Error("settle journal: a line cannot be read; look at it before paying anything by hand", "bytes", len(sc.Bytes()))
 		}
 	}
 	return last, sc.Err()
 }
 
 func appendJournal(data string, e journalEntry) error {
-	f, err := os.OpenFile(journalPath(data), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(journalPath(data), os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	b, _ := json.Marshal(e)
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	b = append(b, '\n')
+	// After a line cut short (full disk, power loss) start a new one, or this
+	// one could not be read either and the transfer would look never started.
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if n := st.Size(); n > 0 {
+		end := make([]byte, 1)
+		if _, err := f.ReadAt(end, n-1); err != nil {
+			return err
+		}
+		if end[0] != '\n' {
+			b = append([]byte{'\n'}, b...)
+		}
+	}
+	if _, err := f.Write(b); err != nil {
 		return err
 	}
 	return f.Sync()
+}
+
+// lockJournal keeps "is this refund still to be sent" and the journal line
+// that starts it together, against CancelRefund in the gateway.
+func lockJournal(data string) (unlock func(), err error) {
+	f, err := os.OpenFile(journalPath(data)+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { f.Close() }, nil // closing drops the lock
+}
+
+// startRefund writes the intent line if the refund is still to be sent. The
+// run's list may be minutes old: each transfer waits for its receipt, and
+// meanwhile a key can be reported leaked or a refund cancelled or paid by hand.
+func (c *settleCfg) startRefund(id string) (bool, error) {
+	unlock, err := lockJournal(c.data)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	var open []Refund
+	if err := c.adminDo("GET", "/admin/refunds", nil, &open); err != nil {
+		return false, err
+	}
+	for _, rf := range open {
+		if rf.ID == id && !rf.Held && rf.Sending == "" {
+			return true, appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "intent", At: time.Now().UTC()})
+		}
+	}
+	return false, nil
 }
 
 // gasOK: enough native coin on the chain to send a few transfers.
@@ -413,6 +467,10 @@ func settleRefunds(c *settleCfg) error {
 			logger.Error("refund in flight with no confirmed result; not resending", "id", rf.ID, "stage", e.Stage, "tx", e.Tx)
 			continue
 		}
+		if rf.Held {
+			logger.Warn("refund held: its key was ended as leaked, or with no reason on file; a person must cancel it and refund the owner", "id", rf.ID, "key", rf.Key)
+			continue
+		}
 		if ok, why := c.refundGasOK(chain, rf); !ok && !c.dryRun {
 			logger.Warn("refund waits for gas", "id", rf.ID, "why", why)
 			continue
@@ -421,8 +479,11 @@ func settleRefunds(c *settleCfg) error {
 			logger.Info("dry run: would refund", "id", rf.ID, "currency", rf.Currency, "units", rf.Units, "to", rf.Address, "chain", rf.Chain)
 			continue
 		}
-		if err := appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "intent", At: time.Now().UTC()}); err != nil {
+		if ok, err := c.startRefund(rf.ID); err != nil {
 			return err
+		} else if !ok {
+			logger.Warn("refund changed since this run began, not sent", "id", rf.ID)
+			continue
 		}
 		tx, out, err := c.transfer(chain, rf.Address, rf.Units, rf.Currency == curETH)
 		if !out {

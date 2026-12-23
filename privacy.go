@@ -46,8 +46,8 @@ func (g *Gateway) privacyText() string {
 	}
 	if model != "" {
 		s += checkText(model) +
-			"It can suspend or end the key. If money was added since, a suspended key can still ask for its balance\n" +
-			"back; an ended key cannot. The check does not act on other keys.\n\n"
+			"It can suspend or end the key. Money on it can still be asked back. The check does not act on other\n" +
+			"keys.\n\n"
 	}
 	s += "Any seller can report abuse by a key that used its machine. That suspends the key, paid or not, for an\n" +
 		"hour; a report from our own machines can end it.\n\n" +

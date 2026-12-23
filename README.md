@@ -91,7 +91,7 @@ requests count against the same concurrency and token limits.
 ## Admin CLI
 
     bitllm-gateway key create -owner WHO [-label TEXT]   # prints the key once
-    bitllm-gateway key revoke ID                         # live within ~1s, no restart
+    bitllm-gateway key revoke -why abuse|closed|leaked ID   # live within ~1s, no restart
     bitllm-gateway key list                              # with today's usage
     bitllm-gateway usage [-days N]                       # tokens per key per UTC day
 
@@ -357,9 +357,30 @@ single key was active in the 15 minutes before.
 - `POST /billing/refund {"address": "0x...", "chain": "ethereum"}` moves a key's unused balance (not
   held by requests in flight) into a refund to an address the buyer names: paying back to the
   address a top-up came from would often reach an exchange hot wallet. Each currency comes back as
-  itself. The hourly `settle -refunds` run pays it from the pool wallet (below); by hand it is
+  itself. A revoked key can still do this and `GET /billing`, nothing else, when its `revoked_why`
+  is `abuse` (what the abuse checks write) or `closed`; `leaked`, or no reason on file, needs a person
+  (below). `POST /admin/assign` works for revoked keys. The hourly `settle -refunds` run pays refunds
+  from the pool wallet (below); by hand it is
   `GET /admin/refunds`, then `POST /admin/refunds/paid {"id","tx"}`. This is a promise, not a
   contract guarantee; the contract escrow (x402 batch-settlement) is the plan once there are paying users.
+
+### Refunding a leaked key
+
+`key revoke -why leaked ID` stops whoever has the key from asking for its balance, and holds refunds it
+asked for (`"held": true` in `GET /admin/refunds`). `leaked` cannot be changed back. The key itself proves
+nothing here: ask for a signature from the wallet that paid the top-up, or from the wallet or staker
+address the key was given to. Then, on the admin listener:
+
+1. `POST /admin/refunds/cancel {"id"}` for each held refund puts it back on the balance. One with
+   `"sending"` went out or may have, so it cannot be cancelled. Check its transaction (without one, the pool
+   wallet's history). Only if it certainly did not pay and can no longer land, add
+   `{"kind":"refund","id":"...","stage":"failed"}` as a line to `settle-journal.jsonl`, then cancel it. Do not
+   pay the owner before that is certain.
+2. `POST /admin/refunds {"key","chain","address"}` refunds the balance to the owner; settle pays it. To send
+   any refund by hand instead, stop `bitllm-settle-refunds.timer` until it is marked paid.
+
+A binary from before 2026-12-23 knows none of this and would pay held refunds. Before going back to one,
+stop `bitllm-settle-refunds.timer` and cancel them.
 
 ### Settling with no person involved
 
