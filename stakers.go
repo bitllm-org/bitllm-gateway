@@ -450,7 +450,8 @@ signs), or a direct transfer of 0.1 ETH or more between them, in either directio
 
 Not private. %[7]s
 %[6]sThe gateway's own records hold no prompts or answers. Your address is in
-the key file only as a keyed hash; checking a transaction or a contract wallet asks public Ethereum nodes.
+the key file only as a keyed hash; checking a transaction sends its hash, and checking
+a contract wallet sends that wallet's address, to public Ethereum nodes.
 Do not send secrets. More: %[4]s
 Attacking systems you do not own, fraud and malware suspend the key for an hour, then for good.
 Sexual content involving minors, and taking real people's data, end it at once.
