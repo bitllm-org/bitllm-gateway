@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -87,7 +88,11 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 	if last, ok := s.byIP[ipKey]; ok && now.Sub(last) < 24*time.Hour {
 		s.mu.Unlock()
 		w.Header().Set("Retry-After", "3600")
-		apiError(w, r, http.StatusTooManyRequests, "quota", "one key per address per day; keep the one you have, and prepay to go past its free allowance")
+		use := "prepay to go past its free allowance"
+		if _, daily := g.limits(&Key{}); daily <= 0 {
+			use = "see " + baseURL(r) + " for what makes it work"
+		}
+		apiError(w, r, http.StatusTooManyRequests, "quota", "one key per address per day; keep the one you have, and "+use)
 		return
 	}
 	s.byIP[ipKey] = now
@@ -108,11 +113,14 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, daily := g.limits(k)
+	after := "Past the free allowance, prepay in USDC or ETH: POST /billing/invoice with this key."
+	if daily <= 0 {
+		after = "But " + g.noFreeTokens(r)
+	}
 	resp := map[string]any{
 		"key": tok, "id": k.ID,
 		"free_tokens_per_day": daily,
-		"note": "Shown once: keep it. Use it as an OpenAI or Anthropic API key with this gateway as the base URL. " +
-			"Past the free allowance, prepay in USDC or ETH: POST /billing/invoice with this key.",
+		"note":                "Shown once: keep it. Use it as an OpenAI or Anthropic API key with this gateway as the base URL. " + after,
 	}
 	if g.billing != nil {
 		resp["billing"] = "/billing"
@@ -120,6 +128,42 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(resp)
+}
+
+// noFreeTokens tells the holder of a key with no daily allowance and no
+// balance what makes it work.
+func (g *Gateway) noFreeTokens(r *http.Request) string {
+	msg := "this key has no free tokens and no balance"
+	if bl := g.billing; bl != nil {
+		chain, cur := "ethereum", "USDC"
+		if _, ok := bl.chains[chain]; !ok {
+			for n := range bl.chains {
+				chain = n
+			}
+		}
+		if _, ok := bl.ethChain(); ok {
+			cur = "USDC or ETH"
+		}
+		msg += fmt.Sprintf(`. Prepay in %s to use it: POST /billing/invoice {"usd": 5, "chain": "%s", "currency": "USDC"} with this key, then send the amount it returns. Steps: %s`, cur, chain, baseURL(r))
+	}
+	if offer := g.walletOffer(); offer != "" {
+		msg += ". " + offer
+	}
+	return msg
+}
+
+// walletOffer says who gets free tokens, "" when there is no such offer.
+func (g *Gateway) walletOffer() string {
+	w := g.wallets
+	if w == nil || w.ended() != "" {
+		return ""
+	}
+	var rules []string
+	for _, n := range w.chainNames() {
+		rules = append(rules, w.chains[n].rule())
+	}
+	return fmt.Sprintf("Free instead: a wallet that held %s can get its own key with %d free tokens per UTC day for %s, while the pool's shared daily limit lasts: https://bitllm.org/free/",
+		strings.Join(rules, ", or "), w.Daily, w.Model)
 }
 
 // freePool caps the free tokens all keys together use per UTC day, so that

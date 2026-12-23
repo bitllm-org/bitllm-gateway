@@ -7,13 +7,18 @@ import (
 	"strings"
 )
 
+// baseURL is this gateway's address as the caller reached it.
+func baseURL(r *http.Request) string {
+	if r.TLS == nil && strings.HasPrefix(r.Host, "127.0.0.1") {
+		return "http://" + r.Host
+	}
+	return "https://" + r.Host
+}
+
 // serveIndex is the plain-text page at /: how to use this gateway, for a
 // person or an agent reading it.
 func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
-	base := "https://" + r.Host
-	if r.TLS == nil && strings.HasPrefix(r.Host, "127.0.0.1") {
-		base = "http://" + r.Host
-	}
+	base := baseURL(r)
 	var models []string
 	if g.sp() != nil {
 		for name := range g.sp().Models {
@@ -21,13 +26,21 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Strings(models)
 	}
+	_, daily := g.limits(&Key{}) // what a new key gets
 	var b strings.Builder
 	fmt.Fprintf(&b, "BitLLM pool gateway\n===================\n\n")
 	fmt.Fprintf(&b, "Open-weight models served by independent hardware on the BitLLM network (https://bitllm.org).\n")
-	fmt.Fprintf(&b, "OpenAI- and Anthropic-compatible. No account, no email: get a key, pay in USDC or ETH if you need more.\n")
+	pay, past := "pay in USDC or ETH if you need more", " past the free allowance"
+	if daily <= 0 {
+		pay, past = "prepay in crypto to use it", ""
+		if g.billing == nil {
+			pay = "ask its operator for an allowance"
+		}
+	}
+	fmt.Fprintf(&b, "OpenAI- and Anthropic-compatible. No account, no email: get a key, %s.\n", pay)
 	fmt.Fprintf(&b, "Compare before you buy, no key needed: GET https://api.bitllm.org/v1/models (prices, providers), and speed and uptime per model at https://bitllm.org.\n\n")
 	if len(models) > 0 {
-		fmt.Fprintf(&b, "Models (USD per million tokens past the free allowance: input / cached input / output):\n")
+		fmt.Fprintf(&b, "Models (USD per million tokens%s: input / cached input / output):\n", past)
 		for _, name := range models {
 			p := g.sellPrice(name)
 			line := fmt.Sprintf("  %s  $%g / $%g / $%g", name, p.In, p.Cached, p.Out)
@@ -66,7 +79,11 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprintf(&b, "  %s  (%s)\n", n, strings.Join(parts, ", "))
 			}
 		}
-		fmt.Fprintln(&b, "\nFree tokens apply to the pool's own hardware only; partner models need a prepaid balance.")
+		if daily > 0 {
+			fmt.Fprintln(&b, "\nFree tokens apply to the pool's own hardware only; partner models need a prepaid balance.")
+		} else if g.billing != nil {
+			fmt.Fprintln(&b, "\nEvery model needs a prepaid balance, unless your key has free tokens (step 1).")
+		}
 		fmt.Fprintln(&b, "Check the weights: GET /v1/models gives each provider's Hugging Face repo at a commit and its weights_sha256;")
 		fmt.Fprintln(&b, "download that commit and compare `bitllm hash-model DIR`. That proves what the repo holds, not what a host runs:")
 		fmt.Fprintln(&b, "a BitLLM node with --audit spot-checks answers against those weights. A tee/ model's attestation proves the TEE")
@@ -74,9 +91,22 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(&b)
 	}
 	fmt.Fprintf(&b, "1. Get a key (one per address per day, shown once):\n\n    curl -X POST %s/keys\n\n", base)
-	_, daily := g.limits(&Key{})
-	fmt.Fprintf(&b, "   Each key has %d free tokens per UTC day.\n\n", daily)
-	fmt.Fprintf(&b, "2. Use it.\n\n   Claude Code:\n    ANTHROPIC_BASE_URL=%s ANTHROPIC_AUTH_TOKEN=<key> ANTHROPIC_MODEL=<model> claude\n\n", base)
+	use, prepay := "Use it", "Prepay for more"
+	if daily > 0 {
+		fmt.Fprintf(&b, "   Each key has %d free tokens per UTC day.\n\n", daily)
+	} else {
+		fmt.Fprintf(&b, "   This key has no free tokens")
+		if g.billing != nil {
+			fmt.Fprintf(&b, ": it answers once it has a prepaid balance (step 3)")
+			use, prepay = "Use it, once it has a balance", "Prepay"
+		}
+		fmt.Fprintln(&b, ".")
+		if offer := g.walletOffer(); offer != "" {
+			fmt.Fprintf(&b, "   %s\n   (for agents: GET %s/wallets)\n", offer, base)
+		}
+		fmt.Fprintln(&b)
+	}
+	fmt.Fprintf(&b, "2. %s.\n\n   Claude Code:\n    ANTHROPIC_BASE_URL=%s ANTHROPIC_AUTH_TOKEN=<key> ANTHROPIC_MODEL=<model> claude\n\n", use, base)
 	fmt.Fprintf(&b, "   OpenAI clients: base URL %s/v1, API key <key>.\n\n", base)
 	if bl := g.billing; bl != nil {
 		chains := make([]string, 0, len(bl.chains))
@@ -88,7 +118,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		if _, ok := bl.ethChain(); ok {
 			cur = "USDC or ETH"
 		}
-		fmt.Fprintf(&b, "3. Prepay for more (%s on %s; the pool keeps %g%% of each top-up as its fee,\n   token prices are the providers' own):\n\n", cur, strings.Join(chains, ", "), bl.TopupFee*100)
+		fmt.Fprintf(&b, "3. %s (%s on %s; the pool keeps %g%% of each top-up as its fee,\n   token prices are the providers' own):\n\n", prepay, cur, strings.Join(chains, ", "), bl.TopupFee*100)
 		fmt.Fprintf(&b, "    curl -H \"Authorization: Bearer <key>\" -d '{\"usd\":10,\"chain\":\"ethereum\",\"currency\":\"USDC\"}' %s/billing/invoice\n\n", base)
 		fmt.Fprintf(&b, "   Send exactly the amount it returns, in one plain transfer, from any wallet or exchange. It is credited\n")
 		fmt.Fprintf(&b, "   after the chain confirms it. Balance: GET %s/billing with the key.\n", base)

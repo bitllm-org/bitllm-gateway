@@ -213,7 +213,7 @@ func errorBody(r *http.Request, kind, msg string) []byte {
 	var body any
 	if anthropicShape(r) {
 		t := map[string]string{
-			"auth": "authentication_error", "quota": "rate_limit_error", "concurrency": "rate_limit_error",
+			"auth": "authentication_error", "quota": "rate_limit_error", "balance": "billing_error", "concurrency": "rate_limit_error",
 			"invalid": "invalid_request_error", "not_found": "not_found_error", "upstream": "api_error",
 		}[kind]
 		body = map[string]any{"type": "error", "error": map[string]string{"type": t, "message": msg}}
@@ -221,6 +221,7 @@ func errorBody(r *http.Request, kind, msg string) []byte {
 		tc := map[string][2]string{ // OpenAI error type, code
 			"auth":        {"invalid_request_error", "invalid_api_key"},
 			"quota":       {"insufficient_quota", "daily_token_cap"},
+			"balance":     {"insufficient_quota", "insufficient_balance"},
 			"concurrency": {"rate_limit_error", "concurrency_limit"},
 			"invalid":     {"invalid_request_error", ""},
 			"not_found":   {"invalid_request_error", "not_found"},
@@ -561,7 +562,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// preferences. Free tokens only go to the pool's own hardware.
 	cands, cerr := g.candidates(meta.Model, meta.Provider, !paid)
 	if cerr != nil {
-		if errors.Is(cerr, errNeedsBalance) {
+		if errors.Is(cerr, errNeedsBalance) && daily <= 0 {
+			apiError(w, r, http.StatusPaymentRequired, "balance", g.noFreeTokens(r))
+		} else if errors.Is(cerr, errNeedsBalance) {
 			apiError(w, r, http.StatusPaymentRequired, "quota", cerr.Error())
 		} else if errors.Is(cerr, errHostDown) {
 			w.Header().Set("Retry-After", "60")
@@ -626,6 +629,12 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	var why string
 	if freeOK {
 		freeLeft, allowedOut, reserved, why = g.admitFree(k.ID, ip, daily, est, outCap, paid)
+	}
+	if !paid && reserved == 0 && daily <= 0 {
+		// Nothing resets at midnight for this key, so no 429 and no Retry-After:
+		// clients would retry a request that cannot succeed.
+		apiError(w, r, http.StatusPaymentRequired, "balance", g.noFreeTokens(r))
+		return
 	}
 	if !paid && reserved == 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(secondsToUTCMidnight()))

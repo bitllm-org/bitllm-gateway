@@ -192,7 +192,7 @@ func TestStakerClaimAndUse(t *testing.T) {
 	}
 	_, plain, _ := CreateKey(r.s.keysPath, "anon", "")
 	r.reread()
-	if c := r.chat(plain, "ring"); c != 429 {
+	if c := r.chat(plain, "ring"); c != 402 {
 		t.Errorf("an ordinary key got free tokens: %d", c)
 	}
 	// The address is nowhere on disk but in the public snapshot.
@@ -289,7 +289,7 @@ func TestStakerBanAndEnd(t *testing.T) {
 	r.now = r.s.Until.Add(-time.Hour)
 	key, _ = r.claim(12)
 	r.reread()
-	if c := r.chat(key, "ring"); c != 429 {
+	if c := r.chat(key, "ring"); c != 402 {
 		t.Errorf("free after the end: %d", c)
 	}
 	b, _ := signAs(12, "")
