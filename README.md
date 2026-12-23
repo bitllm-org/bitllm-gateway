@@ -372,8 +372,12 @@ nothing here: ask for a signature from the wallet that paid the top-up, or from 
 address the key was given to. Then, on the admin listener:
 
 1. `POST /admin/refunds/cancel {"id"}` for each held refund puts it back on the balance. One with
-   `"sending"` went out or may have: it cannot be cancelled, and must not be paid again.
-2. `POST /admin/refunds {"key","chain","address"}` refunds the balance to the owner; settle pays it.
+   `"sending"` went out or may have, so it cannot be cancelled. Check its transaction (without one, the pool
+   wallet's history). Only if it certainly did not pay and can no longer land, add
+   `{"kind":"refund","id":"...","stage":"failed"}` as a line to `settle-journal.jsonl`, then cancel it. Do not
+   pay the owner before that is certain.
+2. `POST /admin/refunds {"key","chain","address"}` refunds the balance to the owner; settle pays it. To send
+   any refund by hand instead, stop `bitllm-settle-refunds.timer` until it is marked paid.
 
 A binary from before 2026-12-23 knows none of this and would pay held refunds. Before going back to one,
 stop `bitllm-settle-refunds.timer` and cancel them.

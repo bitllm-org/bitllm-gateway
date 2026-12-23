@@ -305,7 +305,7 @@ func RevokeKey(path, id, why string) error {
 				if !k.Active() && k.RevokedWhy == why {
 					return fmt.Errorf("%s is already revoked (%s)", id, why)
 				}
-				if k.RevokedWhy == whyLeaked {
+				if !k.Active() && k.RevokedWhy == whyLeaked && why != whyLeaked {
 					// Reopening it would send held refunds to whoever has the key.
 					return fmt.Errorf("%s was revoked as leaked, which cannot be changed; refund its owner through the admin API", id)
 				}

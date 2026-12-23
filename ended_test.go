@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -302,5 +303,21 @@ func TestRefundChangedDuringSettle(t *testing.T) {
 	}
 	if b.CancelRefund(open[0].ID) == nil {
 		t.Fatal("cancelled a transfer that may land")
+	}
+}
+
+// A journal line cut short does not swallow the one after it.
+func TestJournalAfterACutLine(t *testing.T) {
+	dir := t.TempDir()
+	appendJournal(dir, journalEntry{Kind: "refund", ID: "a", Stage: "sent"})
+	f, _ := os.OpenFile(journalPath(dir), os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString(`{"kind":"refund","id":"b","sta`)
+	f.Close()
+	if err := appendJournal(dir, journalEntry{Kind: "refund", ID: "c", Stage: "intent"}); err != nil {
+		t.Fatal(err)
+	}
+	j, err := readJournal(dir)
+	if err != nil || len(j) != 2 || j["refund:c"].Stage != "intent" {
+		t.Fatalf("%v %+v", err, j)
 	}
 }

@@ -159,19 +159,37 @@ func readJournal(data string) (map[string]journalEntry, error) {
 		var e journalEntry
 		if json.Unmarshal(sc.Bytes(), &e) == nil {
 			last[e.Kind+":"+e.ID] = e
+		} else if len(sc.Bytes()) > 0 {
+			logger.Error("settle journal: a line cannot be read; look at it before paying anything by hand", "bytes", len(sc.Bytes()))
 		}
 	}
 	return last, sc.Err()
 }
 
 func appendJournal(data string, e journalEntry) error {
-	f, err := os.OpenFile(journalPath(data), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(journalPath(data), os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	b, _ := json.Marshal(e)
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	b = append(b, '\n')
+	// After a line cut short (full disk, power loss) start a new one, or this
+	// one could not be read either and the transfer would look never started.
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if n := st.Size(); n > 0 {
+		end := make([]byte, 1)
+		if _, err := f.ReadAt(end, n-1); err != nil {
+			return err
+		}
+		if end[0] != '\n' {
+			b = append([]byte{'\n'}, b...)
+		}
+	}
+	if _, err := f.Write(b); err != nil {
 		return err
 	}
 	return f.Sync()
