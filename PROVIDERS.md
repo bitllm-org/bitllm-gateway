@@ -105,11 +105,11 @@ report the request, signed by your node:
       -category <fraud_malware|attack_real_target|credential_abuse|minor_sexual|data_theft|other> \
       -reason "<one line>"
 
-The key that used your node at that time is suspended for an hour (revoked the second time, and at
-once for minor_sexual and data_theft). If several of the pool's keys used your node in that
+The key that used your node at that time is suspended for an hour. Only a report from the pool's own
+nodes can revoke it. If several of the pool's keys used your node in that
 window, none is suspended. At most 20 reports per node per day.
 
 ## What the pool sees
 
-The gateway sees request text (it logs only metadata). Buyers see your brand, not your node id.
+The gateway sees request text and logs only metadata; an abuse check reads requests to the pool's own model. Buyers see your brand, not your node id.
 You see requests from the pool's node, not who the buyer is.

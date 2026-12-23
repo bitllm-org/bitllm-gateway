@@ -10,7 +10,7 @@ import (
 
 // Work is one served request as the pool saw it: which provider (node) did
 // it, how many tokens, and how fast, measured here and not taken from the
-// provider. It is what a provider is paid from. No key, no prompt, no text.
+// provider. It is what a provider is paid from. No prompt, no text.
 type Work struct {
 	TS        time.Time `json:"ts"`
 	Key       string    `json:"key,omitempty"` // key id (not the token), to find who sent what the guard flagged

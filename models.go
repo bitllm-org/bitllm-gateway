@@ -238,6 +238,9 @@ func (g *Gateway) addPricing(body []byte) ([]byte, error) {
 			pr := map[string]any{"name": name, "price_usd_per_m": p}
 			if ms.Free {
 				pr["free_tokens"] = true
+				if who := g.freeTokensFor(); who != "" {
+					pr["free_tokens_for"] = who
+				}
 				free = true
 			}
 			// What a buyer needs to check the weights: the public repo at a
@@ -266,6 +269,9 @@ func (g *Gateway) addPricing(body []byte) ([]byte, error) {
 		m["pricing"] = map[string]string{"prompt": perToken(best.In), "completion": perToken(best.Out),
 			"input_cache_read": perToken(best.Cached)}
 		m["free_tokens"] = free
+		if who := g.freeTokensFor(); free && who != "" {
+			m["free_tokens_for"] = who
+		}
 		m["providers"] = providers
 	}
 	raw, err := json.Marshal(data)

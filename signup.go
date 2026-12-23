@@ -87,12 +87,7 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 	if last, ok := s.byIP[ipKey]; ok && now.Sub(last) < 24*time.Hour {
 		s.mu.Unlock()
-		w.Header().Set("Retry-After", "3600")
-		use := "prepay to go past its free allowance"
-		if _, daily := g.limits(&Key{}); daily <= 0 {
-			use = "see " + baseURL(r) + " for what makes it work"
-		}
-		apiError(w, r, http.StatusTooManyRequests, "quota", "one key per address per day; keep the one you have, and "+use)
+		g.signupWait(w, r, 24*time.Hour-now.Sub(last))
 		return
 	}
 	s.byIP[ipKey] = now
