@@ -27,7 +27,9 @@ What it does:
 - Refuses over-limit requests with 429 and `Retry-After`, using the error shape
   of the endpoint: Anthropic `{"type":"error","error":{"type":"rate_limit_error",...}}`
   on `/v1/messages`, OpenAI `{"error":{"type":...,"code":"daily_token_cap"|"concurrency_limit"}}`
-  elsewhere. Anthropic shape is also used on `/v1/models` for Anthropic SDK callers.
+  elsewhere. A key with no daily allowance and no balance gets 402 without
+  `Retry-After` (`billing_error`, `insufficient_balance`): waiting does not help it.
+  Anthropic shape is also used on `/v1/models` for Anthropic SDK callers.
 - Filters `/v1/models` to models whose public probe
   (`https://data.bitllm.org/network.json`) is `ok` or `busy`. The probe file
   is cached for 2 minutes. If it cannot be fetched, the upstream list is
