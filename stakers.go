@@ -448,13 +448,14 @@ signs), or a direct transfer of 0.1 ETH or more between them, in either directio
 
    OpenAI clients: base URL %[4]s/v1, API key <key>.
 
-Not private: this gateway and the machine that answers can read your prompts and the answers.
-%[6]sThe gateway's own logs hold no prompts or answers. It stores your wallet address only as a keyed
-hash. Do not send secrets. More: %[4]s
+Not private. %[7]s
+%[6]sThe gateway's own records hold no prompts or answers. Your address is in
+the key file only as a keyed hash; checking a transaction or a contract wallet asks public Ethereum nodes.
+Do not send secrets. More: %[4]s
 Attacking systems you do not own, fraud and malware suspend the key for an hour, then for good.
 Sexual content involving minors, and taking real people's data, end it at once.
 A minipool or EigenPod cannot sign, but the wallet that paid its deposit can.
-`, strconv.FormatInt(s.Daily, 10), until, s.Model, base, s.list.Taken.UTC().Format(time.DateOnly), checkText(s.Model))
+`, strconv.FormatInt(s.Daily, 10), until, s.Model, base, s.list.Taken.UTC().Format(time.DateOnly), checkText(s.Model), whoReads)
 }
 
 // --- snapshot ---

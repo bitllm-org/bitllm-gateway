@@ -436,12 +436,13 @@ transaction: the only thing needed is one signed text message. A hot wallet is f
 
    OpenAI clients: base URL %[5]s/v1, API key <key>.
 
-Not private: this gateway and the machine that answers can read your prompts and the answers.
-%[6]sThe gateway's own logs hold no prompts or answers. It stores your wallet address only as a keyed
-hash. Do not send secrets. More: %[5]s
+Not private. %[7]s
+%[6]sThe gateway's own records hold no prompts or answers. To check its balance your
+wallet address is sent to public Ethereum nodes; the key file has it only as a keyed hash.
+Do not send secrets. More: %[5]s
 Attacking systems you do not own, fraud and malware suspend the key for an hour, then for good.
 Sexual content involving minors, and taking real people's data, end it at once.
-`, w.Daily, w.Concurrent, w.Model, strings.Join(rules, "\n"), base, checkText(w.Model))
+`, w.Daily, w.Concurrent, w.Model, strings.Join(rules, "\n"), base, checkText(w.Model), whoReads)
 }
 
 // --- Ethereum ---

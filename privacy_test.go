@@ -10,7 +10,6 @@ import (
 
 func TestPrivacyTexts(t *testing.T) {
 	r, f := zeroDaily(t)
-	r.g.cfg.ClientIPHeader = "CF-Connecting-IP"
 	get := func(p string) string {
 		_, body := f.do("GET", p, "", nil)
 		if strings.Contains(body, "%!") {
@@ -20,8 +19,8 @@ func TestPrivacyTexts(t *testing.T) {
 	}
 	for _, p := range []string{"/", "/wallets", "/stakers"} {
 		page := get(p)
-		for _, want := range []string{"from paid and free keys alike", "keeps a verdict with a sentence",
-			"excerpt of the conversation", "not deleted automatically", "Do not send secrets"} {
+		for _, want := range []string{"from paid and free keys alike", "a sentence on what it was about",
+			"26,000 characters", "not deleted automatically", "Cloudflare", "most of your requests", "Do not send secrets"} {
 			if !strings.Contains(page, want) {
 				t.Errorf("%s misses %q", p, want)
 			}
@@ -30,7 +29,7 @@ func TestPrivacyTexts(t *testing.T) {
 			t.Errorf("%s has the old claim", p)
 		}
 	}
-	if home := get("/"); !strings.Contains(home, "Cloudflare") || !strings.Contains(home, "this gateway can") {
+	if home := get("/"); !strings.Contains(home, "even one with money on it") || !strings.Contains(home, "Any seller can report") {
 		t.Errorf("home: %s", home)
 	}
 	// Without the offers nothing tags requests for the check.

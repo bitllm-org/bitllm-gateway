@@ -11,25 +11,26 @@ import (
 // pool's own machines too (the abuse check beside its server), which this code
 // does not contain: when that check or what it keeps changes, change them.
 
+const whoReads = "This gateway, the host that answers and Cloudflare, which carries the connection, can read your\nprompts and the answers."
+
 // checkText is about the automatic abuse check on model.
 func checkText(model string) string {
-	return fmt.Sprintf(`An automatic check on our own hardware reads some of the requests to
-%s for abuse, from paid and free keys alike.
-Each time it keeps a verdict with a sentence on what the request was about. When it finds abuse it
-also keeps an excerpt of the conversation. Both stay on the operator's machine, where the operator
-can read them, and are not deleted automatically.
+	return fmt.Sprintf(`An automatic check on our own hardware reads requests to
+%s for abuse, from paid and free keys alike: normally a
+key's first request, then at most one every two minutes. That can be most of your requests, and each
+request carries the conversation so far. Each time it keeps the key id, the time, a verdict, hosts
+named in the request and a sentence on what it was about. When it finds abuse it also keeps an
+excerpt, up to 26,000 characters of the conversation, tool calls and tool results included. All this
+stays on the operator's machine, where the operator can read it, and is not deleted automatically.
 `, model)
 }
 
 // privacyText is the privacy part of the usage page.
 func (g *Gateway) privacyText() string {
-	s := "Privacy: your requests are not private here.\n\n"
-	s += "This gateway and the host that answers can read your prompts and the answers.\n"
-	if g.cfg.ClientIPHeader == "CF-Connecting-IP" {
-		s += "So can Cloudflare, which carries the connection to this gateway.\n"
-	}
-	s += "Other sellers run their own machines: what they keep is up to them. With a tee/ model your messages\n" +
-		"are sealed between this gateway and the host's TEE: the host cannot read them, this gateway can.\n\n"
+	s := "Privacy: your requests are not private here.\n\n" + whoReads + "\n" +
+		"Other sellers run their own machines: what they keep is up to them. With a tee/ model your messages\n" +
+		"are sealed between this gateway and the host's TEE: the host sees only tool names and definitions,\n" +
+		"but this gateway and Cloudflare still see everything.\n\n"
 	model := ""
 	if g.wallets != nil {
 		model = g.wallets.Model
@@ -37,10 +38,15 @@ func (g *Gateway) privacyText() string {
 		model = g.stakers.Model
 	}
 	if model != "" {
-		s += checkText(model) + "It can suspend or end a free key, not a paid one.\n\n"
+		s += checkText(model) +
+			"It can suspend or end a key given to an Ethereum wallet or staker, even one with money on it.\n" +
+			"It does not act on other keys.\n\n"
 	}
-	s += "The gateway's own records hold no prompts or answers, only metadata: key id, model, token counts, timing,\n" +
-		"price, and a hash of your network address.\n\n" +
+	s += "Any seller can report abuse by a key that used its machine. That suspends the key, paid or not, for an\n" +
+		"hour; a report from our own machines can end it.\n\n" +
+		"The gateway's own records hold no prompts or answers. They hold key id, model, host, token counts,\n" +
+		"timing, price, payments and refund addresses, why a key was suspended, and a hash of your network\n" +
+		"address, from which someone with the file could work out the address. Most are kept with no end date.\n\n" +
 		"Do not send secrets. To leave this gateway out, run your own node, and pick a tee/ model if the host\n" +
 		"must not read your messages: https://bitllm.org/docs/#privacy\n"
 	return s

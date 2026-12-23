@@ -42,9 +42,8 @@ What it does:
   longer shows the host serving it. The gateway asks (at most 16 output tokens,
   not in the work log) after 30 minutes without an answer, sooner after a failure,
   at most 100 times a day per offer and 1000 in all.
-- Keeps `tee/` models off the gateway, both in the list and in requests (400).
-  The gateway's own node does the sealing, so the gateway would see the
-  plaintext anyway (see the design doc).
+- Refuses `tee/` models (400) unless the pool spec lists them. The gateway's own
+  node does the sealing, so the gateway sees the plaintext either way.
 - Streams without buffering and stops the upstream request when the client
   disconnects.
 - Logs one JSON line per request with metadata only: time, key id, method,
@@ -52,6 +51,9 @@ What it does:
   estimated, cancelled, latency. Prompts and completions are never logged here.
   At api.bitllm.org an abuse check beside the pool's own server does read some
   prompts, from paid keys too, and keeps notes and excerpts: see `privacy.go`.
+- `POST /keys` a second time within a day gets 429 `signup_limit`, with the time left
+  in `Retry-After`. In `/v1/models`, `free_tokens_for` says whose keys `free_tokens`
+  is for, where new keys have no allowance.
 - Adds to each provider in `/v1/models` the public Hugging Face repo of its
   weights at a commit (`weights`) and their `weights_sha256`. Anyone can
   download that commit and compare with `bitllm hash-model DIR`. That proves
@@ -189,7 +191,7 @@ read their requests. For privacy or volume, they should run their own node.
 The gateway is also the first BitLLM pool (design: `bitllm-plan/design-summary-2026-12-17.md`).
 Each answered request adds one line to `work.jsonl` in the data directory: model, the provider node
 (from the node's `X-Bitllm-Peer` header), tokens, and speed measured here, never taken from the
-provider (time to first token and tokens per second, for streams). No key, prompt or text.
+provider (time to first token and tokens per second, for streams). It has the key id, no prompt and no text.
 
     bitllm-gateway payouts -spec pool.json              # what is owed now
     bitllm-gateway payouts -spec pool.json -commit      # after paying it: record it
