@@ -1043,7 +1043,8 @@ func (g *Gateway) admitFree(key, ip string, daily, est, outCap int64, paid bool)
 	}
 	left = max(0, left)
 	if paid {
-		reserved = min(left, est+max(outCap, 0))
+		reserved = min(left, est)
+		reserved += min(left-reserved, max(outCap, 0))
 	} else {
 		allowedOut = left - est
 		if allowedOut < g.cfg.MinFreeOutput {
