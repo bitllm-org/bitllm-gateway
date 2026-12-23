@@ -90,3 +90,17 @@ func TestModelsSayWhoseTokensAreFree(t *testing.T) {
 		}
 	}
 }
+
+func TestModelsSayWhoReadsSealedText(t *testing.T) {
+	r, _ := zeroDaily(t)
+	r.g.setSpec(&PoolSpec{Models: map[string]*ModelSpec{"ring": {Free: true}, "tee/x": {Verify: "tee"}}})
+	raw, err := r.g.addPricing([]byte(`{"data":[{"id":"ring"},{"id":"tee/x","privacy":"tee-e2ee"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d struct{ Data []map[string]any }
+	json.Unmarshal(raw, &d)
+	if d.Data[0]["privacy_note"] != nil || d.Data[1]["privacy"] != "tee-e2ee" || !strings.Contains(d.Data[1]["privacy_note"].(string), "this gateway") {
+		t.Errorf("%s", raw)
+	}
+}

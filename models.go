@@ -268,6 +268,9 @@ func (g *Gateway) addPricing(body []byte) ([]byte, error) {
 		m["price_usd_per_m"] = best
 		m["pricing"] = map[string]string{"prompt": perToken(best.In), "completion": perToken(best.Out),
 			"input_cache_read": perToken(best.Cached)}
+		if teeModel(id) { // the node's "privacy" is true from one's own node only
+			m["privacy_note"] = "sealed to the host's TEE by this gateway: this gateway and Cloudflare still see the text"
+		}
 		m["free_tokens"] = free
 		if who := g.freeTokensFor(); free && who != "" {
 			m["free_tokens_for"] = who
