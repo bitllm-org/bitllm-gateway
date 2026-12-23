@@ -406,7 +406,7 @@ func (b *Billing) Flush() {
 func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*Invoice, error) {
 	c, ok := b.chains[chain]
 	if !ok {
-		return nil, fmt.Errorf("unknown chain %q", chain)
+		return nil, fmt.Errorf("unknown chain %q: send \"chain\": \"ethereum\" or another chain listed by GET /billing", chain)
 	}
 	currency = strings.ToUpper(strings.TrimSpace(currency))
 	if currency == "" || currency == c.Symbol {
@@ -913,7 +913,7 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !k.SelfRefund() {
-			apiError(w, r, http.StatusForbidden, "auth", "this key was ended and may not be in its owner's hands, so a person handles its balance: open an issue at https://github.com/bitllm-org/bitllm-gateway/issues with the key id "+k.ID+", never the key itself")
+			apiError(w, r, http.StatusForbidden, "auth", endedByPerson(k))
 			return
 		}
 	}
@@ -976,12 +976,28 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 				open = append(open, v)
 			}
 		}
+		refunds := []map[string]any{}
+		for _, rf := range b.st.Refunds {
+			if rf.Key != k.ID {
+				continue
+			}
+			v := map[string]any{"id": rf.ID, "chain": rf.Chain, "to": rf.Address, "asked": rf.Asked, "status": "waiting to be sent, usually within an hour"}
+			if rf.Currency == curETH {
+				v["eth"], v["eth_network_fee"] = fmtETH(rf.Units), fmtETH(rf.Fee)
+			} else {
+				v["usd"], v["usd_network_fee"] = float64(rf.Units)/1e6, float64(rf.Fee)/1e6
+			}
+			if rf.PaidTx != "" {
+				v["status"], v["tx"] = "sent", rf.PaidTx
+			}
+			refunds = append(refunds, v)
+		}
 		b.mu.Unlock()
 		chains := []string{}
 		for n := range b.chains {
 			chains = append(chains, n)
 		}
-		out := map[string]any{"balance_usd": float64(bal) / 1e6, "usdc": float64(usdc) / 1e6, "invoices": open, "currencies": []string{"USDC"}}
+		out := map[string]any{"balance_usd": float64(bal) / 1e6, "usdc": float64(usdc) / 1e6, "invoices": open, "refunds": refunds, "currencies": []string{"USDC"}}
 		if _, ok := b.ethChain(); ok {
 			out["currencies"], out["eth"] = []string{"USDC", curETH}, fmtETH(eth)
 			if p, ok := b.ethUSD(); ok {
@@ -1021,7 +1037,7 @@ func (b *Billing) requestRefund(key, chain, address string, byPerson bool) ([]*R
 	}
 	c, ok := b.chains[chain]
 	if !ok {
-		return nil, fmt.Errorf("unknown chain %q", chain)
+		return nil, fmt.Errorf("unknown chain %q: send \"chain\": \"ethereum\" or another chain listed by GET /billing", chain)
 	}
 	// Nothing to refund: answer before reading gas, so a key cannot make the
 	// gateway hammer the public RPCs (and get its IP rate-limited there).

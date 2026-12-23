@@ -288,9 +288,18 @@ func (g *Gateway) ended(r *http.Request) *Key {
 	return nil
 }
 
+// endedByPerson is what the holder of a key learns whose balance a person
+// handles: the key may be in a thief's hands.
+func endedByPerson(k *Key) string {
+	return "this key was ended and cannot be used. It may not be in its owner's hands, so a person sends the balance to the owner: open an issue at https://github.com/bitllm-org/bitllm-gateway/issues with the key id " + k.ID + ", never the key itself. You will be asked to sign a message with the wallet that paid or claimed the key"
+}
+
 // refuseKey answers a request without a working key.
 func (g *Gateway) refuseKey(w http.ResponseWriter, r *http.Request, msg string) {
-	if k := g.ended(r); k != nil && k.SelfRefund() && g.billing != nil {
+	if k := g.ended(r); k == nil || g.billing == nil {
+	} else if !k.SelfRefund() {
+		msg = endedByPerson(k)
+	} else {
 		msg = "this key was ended and cannot be used. Money you prepaid and did not use can still be asked back with it: GET /billing, then POST /billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"ethereum\"}"
 	}
 	apiError(w, r, http.StatusUnauthorized, "auth", msg)
