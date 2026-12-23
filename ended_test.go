@@ -63,6 +63,9 @@ func TestEndedKeyGetsItsMoneyBackOnce(t *testing.T) {
 		if resp, body = f.do("POST", "/billing/refund", refundBody, f.bearer()); resp.StatusCode != 200 {
 			t.Fatalf("%s: refund %d %s", why, resp.StatusCode, body)
 		}
+		if _, body = f.do("GET", "/billing", "", f.bearer()); !strings.Contains(body, `"status":"waiting to be sent`) || !strings.Contains(body, b.st.Refunds[0].ID) {
+			t.Fatalf("%s: the refund cannot be followed: %s", why, body)
+		}
 		if resp, body = f.do("POST", "/billing/refund", refundBody, f.xkey()); resp.StatusCode != 400 || !strings.Contains(body, "nothing to refund") {
 			t.Fatalf("%s: second refund %d %s", why, resp.StatusCode, body)
 		}
@@ -108,8 +111,8 @@ func TestLeakedKeyCannotTakeTheMoney(t *testing.T) {
 		if resp, body := f.do("GET", "/billing", "", f.bearer()); resp.StatusCode != 403 || strings.Contains(body, "balance_usd") {
 			t.Errorf("%q: billing %d %s", why, resp.StatusCode, body)
 		}
-		if resp, _ := f.do("POST", chatURL, oaBody, f.bearer()); resp.StatusCode != 401 {
-			t.Errorf("%q: model %d", why, resp.StatusCode)
+		if resp, body := f.do("POST", chatURL, oaBody, f.bearer()); resp.StatusCode != 401 || !strings.Contains(body, "sign a message") {
+			t.Errorf("%q: model %d %s", why, resp.StatusCode, body)
 		}
 		if len(b.st.Refunds) != 0 || b.Balance(f.keyID) != 7_000_000 {
 			t.Errorf("%q: money moved", why)

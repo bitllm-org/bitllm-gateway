@@ -131,6 +131,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small.\n", bl.MaxBalance/1e6)
 		}
 		fmt.Fprintf(&b, "   Unused balance back: POST %s/billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"ethereum\"}.\n", base)
+		fmt.Fprintf(&b, "   At least $%.2f of USDC or %s ETH; the transfer's network fee is taken from it. GET %s/billing shows its progress.\n", float64(minUnits)/1e6, strings.TrimRight(fmtETH(minGwei), "0"), base)
 		fmt.Fprintf(&b, "   This works for a suspended or ended key too, unless it was ended because it leaked or was stolen,\n   or the reason is not on file: then a person sends the balance to its owner.\n")
 		fmt.Fprintf(&b, "   Sent automatically, usually within an hour, USDC as USDC and ETH as ETH; a promise of this pool,\n   not a contract guarantee.\n\n")
 	}

@@ -352,6 +352,9 @@ func TestRefundFlow(t *testing.T) {
 	if err := b.MarkRefundPaid(open[0].ID, "0xpaid"); err != nil {
 		t.Fatal(err)
 	}
+	if _, body := f.do("GET", "/billing", "", f.bearer()); !strings.Contains(body, `"status":"sent"`) || !strings.Contains(body, `"tx":"0xpaid"`) {
+		t.Fatalf("a paid refund: %s", body)
+	}
 	if err := b.MarkRefundPaid(open[0].ID, "0xagain"); err == nil {
 		t.Fatal("paid twice")
 	}
