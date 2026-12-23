@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -101,4 +103,68 @@ func TestGuardBridgeNamedKey(t *testing.T) {
 	if got := b.handle(v); got != "revoked:"+good.ID {
 		t.Errorf("a red line during a suspension: %q", got)
 	}
+}
+
+// Old verdicts are deleted by replacing the file: none is handled twice, none
+// new is missed.
+func TestVerdictTailSurvivesPruning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "verdicts.jsonl")
+	t0 := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	line := func(i int) string { // two a second, so times alone cannot tell them apart
+		return fmt.Sprintf(`{"ts":%q,"key":"k_%d"}`+"\n", t0.Add(time.Duration(i/2)*time.Second).Format(time.RFC3339), i)
+	}
+	lines := func(from, to int) (s string) {
+		for i := from; i < to; i++ {
+			s += line(i)
+		}
+		return s
+	}
+	replace := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(path+".new", []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".new", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add := func(s string) {
+		f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		f.WriteString(s)
+		f.Close()
+	}
+	replace(lines(0, 10))
+	tail := &verdictTail{path: path}
+	tail.start()
+	want := func(step string, from, to int) {
+		t.Helper()
+		got := []string{}
+		for _, v := range tail.next() {
+			got = append(got, v.Key)
+		}
+		exp := []string{}
+		for i := from; i < to; i++ {
+			exp = append(exp, fmt.Sprintf("k_%d", i))
+		}
+		if fmt.Sprint(got) != fmt.Sprint(exp) {
+			t.Errorf("%s: %v, want %v", step, got, exp)
+		}
+	}
+	want("at the start", 0, 0)
+	add(lines(10, 12) + line(12)[:9])
+	want("appended, the last line half written", 10, 12)
+	add(line(12)[9:])
+	want("the rest of it", 12, 13)
+	replace(lines(5, 13))
+	want("pruned", 0, 0)
+	replace(lines(6, 15))
+	want("pruned with new ones, same second", 13, 15)
+	replace(lines(6, 15) + strings.Repeat(line(15), 1) + lines(16, 90))
+	want("replaced by a longer file", 15, 90)
+	replace(lines(95, 97))
+	want("its place deleted", 95, 97)
+	replace("")
+	want("emptied", 0, 0)
+	add(lines(100, 101))
+	want("after emptying", 100, 101)
 }

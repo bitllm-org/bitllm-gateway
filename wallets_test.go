@@ -368,7 +368,7 @@ func TestWalletKeysAreTaggedForTheGuard(t *testing.T) {
 	}
 	var m map[string]any
 	json.Unmarshal([]byte(f.up.lastBody), &m)
-	if m["user"] != f.keyID+"."+w.mac("guard:"+f.keyID) {
+	if m["user"] != f.keyID+"."+w.mac("guard-free:"+f.keyID) {
 		t.Errorf("tag %v", m["user"])
 	}
 	salt, _ := os.ReadFile(filepath.Join(dir, "stakers.salt"))

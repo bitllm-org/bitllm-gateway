@@ -561,7 +561,7 @@ func TestKeyTagReachesOurNodeOnly(t *testing.T) {
 	f := newFixture(t, Config{}, nil)
 	f.gw.stakers = &Stakers{salt: make([]byte, 32)}
 	f.gw.setSpec(&PoolSpec{Trusted: []string{"OURS"}, Models: map[string]*ModelSpec{"good": {Free: true, NetModel: "good", Peer: "OURS"}}})
-	tag := f.keyID + "." + f.gw.stakers.mac("guard:"+f.keyID)
+	tag := f.keyID + "." + f.gw.stakers.mac("guard-free:"+f.keyID)
 	sent := func(path, extra string) map[string]any {
 		t.Helper()
 		resp, out := f.do("POST", path, `{"model":"good","max_tokens":8,"messages":[{"role":"user","content":"hi"}]`+extra+`}`, f.bearer())
@@ -578,6 +578,26 @@ func TestKeyTagReachesOurNodeOnly(t *testing.T) {
 	if m := sent("/v1/messages", `,"user":"k_victim.ff","metadata":{"user_id":"k_victim.ff"}`); m["user"] != nil || fmt.Sprint(m["metadata"]) != "map[user_id:"+tag+"]" {
 		t.Errorf("messages: %v", m)
 	}
+	// With a balance the key may pay: nothing marks the request, though free
+	// tokens would cover it, and a tag the buyer sends does not get through.
+	b, _ := newTestBilling(t, f.dir)
+	f.gw.billing = b
+	b.mu.Lock()
+	b.st.Balances[f.keyID] = 5_000_000
+	b.mu.Unlock()
+	for _, path := range []string{chatURL, "/v1/messages"} {
+		if m := sent(path, `,"user":"`+tag+`","metadata":{"user_id":"`+tag+`"}`); m["user"] != nil || m["metadata"] != nil || strings.Contains(f.up.lastBody, f.keyID) {
+			t.Errorf("%s: a paying key's request is marked: %v", path, m)
+		}
+	}
+	// Spent: free tokens again, marked again.
+	b.mu.Lock()
+	b.st.Balances[f.keyID] = 0
+	b.mu.Unlock()
+	if m := sent(chatURL, ""); m["user"] != tag {
+		t.Errorf("a free request is not marked: %v", m)
+	}
+	f.gw.billing = nil
 	f.gw.setSpec(&PoolSpec{Trusted: []string{"OURS"}, Models: map[string]*ModelSpec{"good": {Free: true, NetModel: "good", Peer: "THEIRS"}}})
 	if m := sent(chatURL, `,"user":"mine"`); m["user"] != "mine" {
 		t.Errorf("a partner's node got the tag: %v", m["user"])

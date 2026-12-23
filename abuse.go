@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -130,10 +130,8 @@ func (b *GuardBridge) key(id string) *Key {
 
 // Run follows the verdict file from its current end, like tail -F.
 func (b *GuardBridge) Run(ctx context.Context) {
-	var off int64
-	if st, err := os.Stat(b.Verdicts); err == nil {
-		off = st.Size()
-	}
+	f := &verdictTail{path: b.Verdicts}
+	f.start()
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	for {
@@ -142,27 +140,88 @@ func (b *GuardBridge) Run(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		f, err := os.Open(b.Verdicts)
-		if err != nil {
-			continue
+		for _, v := range f.next() {
+			b.handle(v)
 		}
-		st, _ := f.Stat()
-		if st.Size() < off { // rotated or truncated
-			off = 0
-		}
-		f.Seek(off, io.SeekStart)
-		r := bufio.NewReader(f)
-		for {
-			line, err := r.ReadBytes('\n')
-			if err != nil { // a partial last line waits for the next round
-				break
-			}
-			off += int64(len(line))
-			var v guardVerdict
-			if json.Unmarshal(line, &v) == nil {
-				b.handle(v)
-			}
-		}
-		f.Close()
 	}
+}
+
+// verdictTail reads what is appended to a verdict file. Old verdicts are
+// deleted by writing the file anew, so when it is replaced or shorter the tail
+// finds its place again: handling a verdict twice would punish a key twice.
+type verdictTail struct {
+	path string
+	info os.FileInfo // the file off belongs to
+	off  int64
+	last []byte    // the last line passed
+	ts   time.Time // the newest verdict passed
+}
+
+// start passes everything already in the file.
+func (t *verdictTail) start() {
+	raw, err := os.ReadFile(t.path)
+	if err != nil {
+		return
+	}
+	t.info, _ = os.Stat(t.path)
+	t.take(raw)
+}
+
+// take passes the whole lines of raw and returns their verdicts.
+func (t *verdictTail) take(raw []byte) (out []guardVerdict) {
+	for {
+		i := bytes.IndexByte(raw, '\n')
+		if i < 0 { // a partial last line waits for the next round
+			return out
+		}
+		line := raw[:i+1]
+		raw = raw[i+1:]
+		t.off += int64(len(line))
+		t.last = bytes.Clone(line)
+		var v guardVerdict
+		if json.Unmarshal(line, &v) == nil {
+			if v.TS.After(t.ts) {
+				t.ts = v.TS
+			}
+			out = append(out, v)
+		}
+	}
+}
+
+func (t *verdictTail) next() []guardVerdict {
+	f, err := os.Open(t.path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	if t.info == nil || os.SameFile(t.info, st) && st.Size() >= t.off {
+		t.info = st
+		f.Seek(t.off, io.SeekStart)
+		raw, err := io.ReadAll(f)
+		if err != nil {
+			return nil
+		}
+		return t.take(raw)
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil
+	}
+	t.info, t.off = st, 0
+	if i := bytes.LastIndex(raw, t.last); len(t.last) > 0 && i >= 0 && (i == 0 || raw[i-1] == '\n') {
+		t.off = int64(i + len(t.last))
+		return t.take(raw[t.off:])
+	}
+	// Its place was deleted too: what is newer than all it passed is new.
+	seen, out := t.ts, []guardVerdict(nil)
+	for _, v := range t.take(raw) {
+		if v.TS.After(seen) {
+			out = append(out, v)
+		}
+	}
+	return out
 }
