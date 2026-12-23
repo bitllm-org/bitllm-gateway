@@ -90,7 +90,7 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "3600")
 		use := "prepay to go past its free allowance"
 		if _, daily := g.limits(&Key{}); daily <= 0 {
-			use = "prepay to use it"
+			use = "see " + baseURL(r) + " for what makes it work"
 		}
 		apiError(w, r, http.StatusTooManyRequests, "quota", "one key per address per day; keep the one you have, and "+use)
 		return
@@ -134,8 +134,17 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 // balance what makes it work.
 func (g *Gateway) noFreeTokens(r *http.Request) string {
 	msg := "this key has no free tokens and no balance"
-	if g.billing != nil {
-		msg += `. Prepay in USDC or ETH to use it: POST /billing/invoice {"usd": 5, "chain": "ethereum", "currency": "USDC"} with this key, then send the amount it returns. Steps: ` + baseURL(r)
+	if bl := g.billing; bl != nil {
+		chain, cur := "ethereum", "USDC"
+		if _, ok := bl.chains[chain]; !ok {
+			for n := range bl.chains {
+				chain = n
+			}
+		}
+		if _, ok := bl.ethChain(); ok {
+			cur = "USDC or ETH"
+		}
+		msg += fmt.Sprintf(`. Prepay in %s to use it: POST /billing/invoice {"usd": 5, "chain": "%s", "currency": "USDC"} with this key, then send the amount it returns. Steps: %s`, cur, chain, baseURL(r))
 	}
 	if offer := g.walletOffer(); offer != "" {
 		msg += ". " + offer

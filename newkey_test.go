@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,6 +46,22 @@ func TestNewKeyWithoutAllowance(t *testing.T) {
 	resp, body = f.do("POST", msgURL, oa, f.xkey())
 	if resp.StatusCode != 402 || anthropicError(t, body) != "billing_error" {
 		t.Errorf("anthropic: %d %s", resp.StatusCode, body)
+	}
+
+	// A partner's model gives the same answer to such a key.
+	resp, body = f.do("POST", chatURL, `{"model":"partner","max_tokens":8}`, f.bearer())
+	if _, code := openAIError(t, body); resp.StatusCode != 402 || code != "insufficient_balance" || !strings.Contains(body, "bitllm.org/free") {
+		t.Errorf("partner: %d %s", resp.StatusCode, body)
+	}
+
+	// The invoice request it names is one this gateway accepts.
+	_, body = f.do("POST", chatURL, oa, f.bearer())
+	var e struct{ Error struct{ Message string } }
+	json.Unmarshal([]byte(body), &e)
+	msg := e.Error.Message
+	inv := msg[strings.Index(msg, "{") : strings.Index(msg, "}")+1]
+	if resp, body = f.do("POST", "/billing/invoice", inv, f.bearer()); resp.StatusCode/100 != 2 {
+		t.Errorf("invoice %s: %d %s", inv, resp.StatusCode, body)
 	}
 
 	// The offer is not advertised once it ended, or where there is none.
@@ -107,6 +124,16 @@ func TestTextsWithoutAllowance(t *testing.T) {
 	if resp, body = f.do("POST", "/keys", "", nil); resp.StatusCode != 429 || strings.Contains(body, "free allowance") {
 		t.Errorf("second signup: %d %s", resp.StatusCode, body)
 	}
+
+	// Without billing nothing says to prepay.
+	bl := r.g.billing
+	r.g.billing = nil
+	_, page = f.do("GET", "/", "", nil)
+	_, body = f.do("POST", chatURL, `{"model":"ring"}`, f.bearer())
+	if s := strings.ToLower(page + body); strings.Contains(s, "prepa") || strings.Contains(s, "step 3") {
+		t.Errorf("no billing: %s %s", page, body)
+	}
+	r.g.billing = bl
 
 	// With an allowance the texts stay as they were.
 	r.g.cfg.DailyTokens = 1000

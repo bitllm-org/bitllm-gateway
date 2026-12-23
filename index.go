@@ -32,7 +32,10 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, "Open-weight models served by independent hardware on the BitLLM network (https://bitllm.org).\n")
 	pay, past := "pay in USDC or ETH if you need more", " past the free allowance"
 	if daily <= 0 {
-		pay, past = "prepay in USDC or ETH", ""
+		pay, past = "prepay in crypto to use it", ""
+		if g.billing == nil {
+			pay = "ask its operator for an allowance"
+		}
 	}
 	fmt.Fprintf(&b, "OpenAI- and Anthropic-compatible. No account, no email: get a key, %s.\n", pay)
 	fmt.Fprintf(&b, "Compare before you buy, no key needed: GET https://api.bitllm.org/v1/models (prices, providers), and speed and uptime per model at https://bitllm.org.\n\n")
@@ -78,7 +81,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		if daily > 0 {
 			fmt.Fprintln(&b, "\nFree tokens apply to the pool's own hardware only; partner models need a prepaid balance.")
-		} else {
+		} else if g.billing != nil {
 			fmt.Fprintln(&b, "\nEvery model needs a prepaid balance, unless your key has free tokens (step 1).")
 		}
 		fmt.Fprintln(&b, "Check the weights: GET /v1/models gives each provider's Hugging Face repo at a commit and its weights_sha256;")
@@ -92,12 +95,16 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 	if daily > 0 {
 		fmt.Fprintf(&b, "   Each key has %d free tokens per UTC day.\n\n", daily)
 	} else {
-		fmt.Fprintf(&b, "   This key has no free tokens: it answers once it has a prepaid balance (step 3).\n")
+		fmt.Fprintf(&b, "   This key has no free tokens")
+		if g.billing != nil {
+			fmt.Fprintf(&b, ": it answers once it has a prepaid balance (step 3)")
+			use, prepay = "Use it, once it has a balance", "Prepay"
+		}
+		fmt.Fprintln(&b, ".")
 		if offer := g.walletOffer(); offer != "" {
 			fmt.Fprintf(&b, "   %s\n   (for agents: GET %s/wallets)\n", offer, base)
 		}
 		fmt.Fprintln(&b)
-		use, prepay = "Use it, once it has a balance", "Prepay"
 	}
 	fmt.Fprintf(&b, "2. %s.\n\n   Claude Code:\n    ANTHROPIC_BASE_URL=%s ANTHROPIC_AUTH_TOKEN=<key> ANTHROPIC_MODEL=<model> claude\n\n", use, base)
 	fmt.Fprintf(&b, "   OpenAI clients: base URL %s/v1, API key <key>.\n\n", base)

@@ -562,7 +562,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// preferences. Free tokens only go to the pool's own hardware.
 	cands, cerr := g.candidates(meta.Model, meta.Provider, !paid)
 	if cerr != nil {
-		if errors.Is(cerr, errNeedsBalance) {
+		if errors.Is(cerr, errNeedsBalance) && daily <= 0 {
+			apiError(w, r, http.StatusPaymentRequired, "balance", g.noFreeTokens(r))
+		} else if errors.Is(cerr, errNeedsBalance) {
 			apiError(w, r, http.StatusPaymentRequired, "quota", cerr.Error())
 		} else if errors.Is(cerr, errHostDown) {
 			w.Header().Set("Retry-After", "60")
