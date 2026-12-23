@@ -241,6 +241,7 @@ const (
 	maxOpenPerKey  = 3              // unpaid, until 2 h + 48 h after they were made
 	maxOpenInvoice = 100_000        // a memory guard only: tails are unique per amount, so a crowd of free keys (3 open each) cannot fill it
 	minUnits       = 500_000        // transfers under $0.50 are ignored and leave no record (dust)
+	maxUnits       = 1e15           // more than anybody sends ($1 billion, or 1 million ETH in gwei): the RPC is wrong
 	maxWindow      = 2000
 	maxTail        = 9999 // unique tail, at most $0.009999
 	transferSig    = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -713,7 +714,7 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 			continue
 		}
 		v, ok := new(big.Int).SetString(strings.TrimPrefix(l.Data, "0x"), 16)
-		if !ok || !v.IsInt64() || v.Int64() < minUnits || b.st.Seen[c.Name+":"+l.TxHash+":"+l.LogIndex] {
+		if !ok || !v.IsInt64() || v.Int64() < minUnits || v.Int64() > maxUnits || b.st.Seen[c.Name+":"+l.TxHash+":"+l.LogIndex] {
 			continue
 		}
 		kept = append(kept, l)

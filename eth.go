@@ -350,7 +350,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 	var res []checked
 	for _, f := range got {
 		v, ok := new(big.Int).SetString(strings.TrimPrefix(f.t.Value, "0x"), 16)
-		if !ok || v.Cmp(big.NewInt(minGwei*1e9)) < 0 {
+		if !ok || v.Cmp(big.NewInt(minGwei*1e9)) < 0 || v.Cmp(new(big.Int).Mul(big.NewInt(maxUnits), big.NewInt(1e9))) > 0 {
 			continue
 		}
 		res = append(res, checked{f, b.ethConfirmed(ctx, c, f.t)})
