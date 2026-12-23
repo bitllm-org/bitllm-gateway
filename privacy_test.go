@@ -29,7 +29,7 @@ func TestPrivacyTexts(t *testing.T) {
 			t.Errorf("%s has the old claim", p)
 		}
 	}
-	if home := get("/"); !strings.Contains(home, "an ended key cannot") || !strings.Contains(home, "Any seller can report") {
+	if home := get("/"); !strings.Contains(home, "Money on it can still be asked back") || !strings.Contains(home, "Any seller can report") {
 		t.Errorf("home: %s", home)
 	}
 	// Without the offers nothing tags requests for the check.
