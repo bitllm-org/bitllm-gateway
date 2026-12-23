@@ -15,14 +15,19 @@ const whoReads = "This gateway, the host that answers and Cloudflare, which carr
 
 // checkText is about the automatic abuse check on model.
 func checkText(model string) string {
-	return fmt.Sprintf(`An automatic check on our own hardware reads requests to
-%s for abuse, from paid and free keys alike: normally a
-key's first request, then at most one every two minutes. That can be most of your requests, and each
-request carries the conversation so far. Each time it keeps the key id, the time, a verdict, hosts
-named in the request and a sentence on what it was about. When it finds abuse it also keeps an
-excerpt: up to 26,000 characters of the conversation, the start of the system prompt, tool calls and
-tool results included. All this stays on the operator's machine, where the operator can read it, and is
-not deleted automatically.
+	return fmt.Sprintf(`An automatic check on our own hardware reads some requests to
+%s for abuse: only requests that run on the free
+tokens of an Ethereum wallet or staker. While a key has a balance, none of its requests are read or
+kept by the check. Of a key on free tokens it normally reads the first request, then at most one every
+two minutes. That can be most of your requests, and each request carries the conversation so far, also
+the turns you paid for if your balance ran out in the middle.
+Each time it keeps the key id, the time, a verdict, hosts named in the request and a sentence on what it
+was about. When it finds abuse it also keeps an excerpt: up to 26,000 characters of the conversation, the
+start of the system prompt, tool calls and tool results included. All this stays on the operator's
+machine, where the operator can read it, and is deleted after 30 days; snapshots of its disk can hold it
+for about five weeks more. Two things last longer: when a key is suspended or ended, that and a sentence
+on why are kept with no end date; and system logs from before 23 December 2026, when paid requests were
+checked too, hold a sentence on some requests until they are overwritten, so far after about 80 days.
 `, model)
 }
 
@@ -41,8 +46,8 @@ func (g *Gateway) privacyText() string {
 	}
 	if model != "" {
 		s += checkText(model) +
-			"It can suspend or end a key given to an Ethereum wallet or staker, even one with money on it.\n" +
-			"A suspended key can still ask for its balance back; an ended key cannot. The check does not act on other keys.\n\n"
+			"It can suspend or end the key. If money was added since, a suspended key can still ask for its balance\n" +
+			"back; an ended key cannot. The check does not act on other keys.\n\n"
 	}
 	s += "Any seller can report abuse by a key that used its machine. That suspends the key, paid or not, for an\n" +
 		"hour; a report from our own machines can end it.\n\n" +

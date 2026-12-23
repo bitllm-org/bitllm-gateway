@@ -49,8 +49,10 @@ What it does:
 - Logs one JSON line per request with metadata only: time, key id, method,
   path, model, stream, status, input/output tokens, whether they were
   estimated, cancelled, latency. Prompts and completions are never logged here.
-  At api.bitllm.org an abuse check beside the pool's own server does read
-  requests to the pool's own model, often most of them, from paid keys too, and keeps notes and excerpts: see `privacy.go`.
+  At api.bitllm.org an abuse check beside the pool's own server reads requests to the
+  pool's own model that run on a wallet's or staker's free tokens, often most of them, and keeps
+  notes and excerpts for 30 days. The gateway marks those requests for it (`tagKey`); requests of a
+  key with a balance are not marked and not read: see `privacy.go`.
 - `POST /keys` a second time within a day gets 429 `signup_limit`, with the time left
   in `Retry-After`. In `/v1/models`, `free_tokens_for` says whose keys `free_tokens`
   is for, where new keys have no allowance.
