@@ -27,6 +27,9 @@ type Key struct {
 	Label   string    `json:"label,omitempty"`
 	Created time.Time `json:"created"`
 	Revoked time.Time `json:"revoked,omitzero"`
+	// RevokedWhy: one of the why constants. It decides who may ask for the
+	// balance of a revoked key; empty (keys revoked before 2026-12-23) = a person.
+	RevokedWhy string `json:"revoked_why,omitempty"`
 	// Suspended: refused until this time, with Reason shown to the caller.
 	// Strikes counts suspensions; the guard bridge revokes on the second.
 	Suspended time.Time `json:"suspended,omitzero"`
@@ -47,6 +50,20 @@ type Key struct {
 
 func (k *Key) Active() bool { return k.Revoked.IsZero() }
 
+// Why a key was revoked. Ending a key does not take the money its holder
+// prepaid, so the key can still ask it back; but a leaked key may be in a
+// thief's hands, so there a person sends the balance to its owner.
+const (
+	whyAbuse  = "abuse"  // by the abuse checks or a trusted node's report, or by hand
+	whyClosed = "closed" // no longer wanted
+	whyLeaked = "leaked" // its owner says it leaked or was stolen
+)
+
+// SelfRefund: whoever has this revoked key may ask for its balance.
+func (k *Key) SelfRefund() bool {
+	return !k.Active() && (k.RevokedWhy == whyAbuse || k.RevokedWhy == whyClosed)
+}
+
 const tokenPrefix = "sk-bitllm-"
 
 func hashToken(tok string) string {
@@ -63,6 +80,8 @@ type keyFile struct {
 // Owner "github:<login>" and needs no change here.
 type Authenticator interface {
 	Lookup(token string) (*Key, bool)
+	// LookupEnded finds a revoked key, for its balance only.
+	LookupEnded(token string) (*Key, bool)
 }
 
 // KeyStore keeps keys in a JSON file. The admin CLI (and later the sign-up
@@ -113,6 +132,22 @@ func (s *KeyStore) reload(force bool) error {
 }
 
 func (s *KeyStore) Lookup(token string) (*Key, bool) {
+	k, ok := s.find(token)
+	if !ok || !k.Active() {
+		return nil, false
+	}
+	return k, true
+}
+
+func (s *KeyStore) LookupEnded(token string) (*Key, bool) {
+	k, ok := s.find(token)
+	if !ok || k.Active() {
+		return nil, false
+	}
+	return k, true
+}
+
+func (s *KeyStore) find(token string) (*Key, bool) {
 	if token == "" {
 		return nil, false
 	}
@@ -131,10 +166,7 @@ func (s *KeyStore) Lookup(token string) (*Key, bool) {
 			k, ok = s.byHash[hashToken(token)]
 		}
 	}
-	if !ok || !k.Active() {
-		return nil, false
-	}
-	return k, true
+	return k, ok
 }
 
 func readKeyFile(path string) (*keyFile, error) {
@@ -262,14 +294,21 @@ func newKey(raw []byte, owner, label string) (*Key, string) {
 	}, tok
 }
 
-func RevokeKey(path, id string) error {
+// RevokeKey ends a key for good, or corrects why an ended one was ended.
+func RevokeKey(path, id, why string) error {
+	if why != whyAbuse && why != whyClosed && why != whyLeaked {
+		return fmt.Errorf("say why the key is revoked: %s, %s or %s", whyAbuse, whyClosed, whyLeaked)
+	}
 	return editKeys(path, func(kf *keyFile) error {
 		for _, k := range kf.Keys {
 			if k.ID == id {
-				if !k.Active() {
-					return fmt.Errorf("%s is already revoked", id)
+				if !k.Active() && k.RevokedWhy == why {
+					return fmt.Errorf("%s is already revoked (%s)", id, why)
 				}
-				k.Revoked = time.Now().UTC().Truncate(time.Second)
+				if k.Active() {
+					k.Revoked = time.Now().UTC().Truncate(time.Second)
+				}
+				k.RevokedWhy = why
 				return nil
 			}
 		}
@@ -290,7 +329,7 @@ func SuspendKey(path, id string, d time.Duration, reason string, revoke bool) (i
 				k.Reason = reason
 				if revoke {
 					if k.Active() {
-						k.Revoked = now
+						k.Revoked, k.RevokedWhy = now, whyAbuse
 					}
 					return nil
 				}
@@ -416,4 +455,20 @@ func (u *Usage) Snapshot() map[string]map[string]Counts {
 		}
 	}
 	return out
+}
+
+// holdRefunds: refunds this key asked for itself must wait for a person,
+// because it was ended for a reason that leaves its holder in doubt. When the
+// key file cannot be read, they wait too.
+func holdRefunds(path, id string) bool {
+	kf, err := readKeyFile(path)
+	if err != nil {
+		return true
+	}
+	for _, k := range kf.Keys {
+		if k.ID == id {
+			return !k.Active() && !k.SelfRefund()
+		}
+	}
+	return false
 }

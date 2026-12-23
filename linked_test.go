@@ -208,7 +208,7 @@ func TestLinkedWalletClaims(t *testing.T) {
 		t.Errorf("the linked wallet took it back: %d", c)
 	}
 	// A ban holds for every way in.
-	if err := RevokeKey(r.s.keysPath, id.(string)); err != nil {
+	if err := RevokeKey(r.s.keysPath, id.(string), whyAbuse); err != nil {
 		t.Fatal(err)
 	}
 	if c, _ := r.claimVia(cold, txn(2), 14); c != 403 {

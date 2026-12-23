@@ -273,7 +273,7 @@ func TestStakerClaimRefusals(t *testing.T) {
 func TestStakerBanAndEnd(t *testing.T) {
 	r := newStakerRig(t, 11, 12)
 	key, id := r.claim(11)
-	if err := RevokeKey(r.s.keysPath, id); err != nil {
+	if err := RevokeKey(r.s.keysPath, id, whyAbuse); err != nil {
 		t.Fatal(err)
 	}
 	r.now = r.now.Add(time.Minute)

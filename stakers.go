@@ -456,6 +456,7 @@ Do not send secrets. More: %[4]s
 Attacking systems you do not own, fraud and malware suspend the key for an hour the first time and
 end it the second time.
 Sexual content involving minors, and taking real people's data, end it at once.
+Money you prepaid and did not use can still be asked back with an ended key.
 A minipool or EigenPod cannot sign, but the wallet that paid its deposit can.
 `, strconv.FormatInt(s.Daily, 10), until, s.Model, base, s.list.Taken.UTC().Format(time.DateOnly), checkText(s.Model), whoReads)
 }

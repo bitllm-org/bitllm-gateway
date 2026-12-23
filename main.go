@@ -52,7 +52,8 @@ func defaultDataDir() string {
 const usageText = `usage:
   bitllm-gateway serve   [flags]          run the proxy
   bitllm-gateway key create -owner WHO [-label TEXT]
-  bitllm-gateway key revoke ID
+  bitllm-gateway key revoke -why abuse|closed|leaked ID   (leaked: whoever has the key cannot ask for its
+                                           balance; run again on an ended key to correct why)
   bitllm-gateway key list
   bitllm-gateway usage   [-days N]        tokens per key per day
   bitllm-gateway provider -model M -in X -out Y [-brand B]   (a provider's agent: offer a model, signed by the node key)
@@ -297,6 +298,7 @@ func serve(args []string) error {
 		}
 		b.TopupFee = *topupFee
 		b.MaxBalance = int64(*maxBal * 1e6)
+		b.HoldRefunds = func(id string) bool { return holdRefunds(filepath.Join(*data, "keys.json"), id) }
 		g.billing = b
 		every := 30 * time.Second
 		if v := os.Getenv("BITLLM_GW_SCAN_EVERY"); v != "" {
@@ -314,7 +316,7 @@ func serve(args []string) error {
 						return false
 					}
 					for _, k := range kf.Keys {
-						if k.ID == id && k.Active() {
+						if k.ID == id { // ended ones too: a payment may still belong to them
 							return true
 						}
 					}
@@ -385,6 +387,7 @@ func keyCmd(args []string) error {
 	data := fs.String("data", defaultDataDir(), "data directory")
 	owner := fs.String("owner", "", "who the key belongs to (e.g. github:octocat)")
 	label := fs.String("label", "", "free-text note")
+	why := fs.String("why", "", "revoke: abuse or closed (the key can still ask for its unused balance back) or leaked (it cannot: a person refunds the owner)")
 	fs.Parse(args[1:])
 	path := filepath.Join(*data, "keys.json")
 	switch args[0] {
@@ -401,10 +404,13 @@ func keyCmd(args []string) error {
 		if fs.NArg() != 1 {
 			return errors.New("key revoke needs the key id")
 		}
-		if err := RevokeKey(path, fs.Arg(0)); err != nil {
+		if err := RevokeKey(path, fs.Arg(0), *why); err != nil {
 			return err
 		}
-		fmt.Println("revoked", fs.Arg(0))
+		fmt.Println("revoked", fs.Arg(0)+":", *why)
+		if *why == whyLeaked {
+			fmt.Println("Refunds this key asked for and that are not paid yet are now held. See them with GET /admin/refunds on the\nadmin listener; refund the owner's balance with POST /admin/refunds (README, \"Balance cap and refunds\").")
+		}
 	case "list":
 		kf, err := readKeyFile(path)
 		if err != nil {
@@ -419,7 +425,7 @@ func keyCmd(args []string) error {
 		for _, k := range kf.Keys {
 			st := "active"
 			if !k.Active() {
-				st = "revoked " + k.Revoked.Format(time.DateOnly)
+				st = strings.TrimSpace("revoked " + k.Revoked.Format(time.DateOnly) + " " + k.RevokedWhy)
 			}
 			c := today[k.ID]
 			fmt.Fprintf(tw, "%s\t%s…\t%s\t%s\t%s\t%s\t%d\t%d\n", k.ID, k.Prefix, k.Owner, k.Label,

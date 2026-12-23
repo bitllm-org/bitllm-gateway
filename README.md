@@ -91,7 +91,7 @@ requests count against the same concurrency and token limits.
 ## Admin CLI
 
     bitllm-gateway key create -owner WHO [-label TEXT]   # prints the key once
-    bitllm-gateway key revoke ID                         # live within ~1s, no restart
+    bitllm-gateway key revoke -why abuse|closed|leaked ID   # live within ~1s, no restart
     bitllm-gateway key list                              # with today's usage
     bitllm-gateway usage [-days N]                       # tokens per key per UTC day
 
@@ -357,7 +357,12 @@ single key was active in the 15 minutes before.
 - `POST /billing/refund {"address": "0x...", "chain": "ethereum"}` moves a key's unused balance (not
   held by requests in flight) into a refund to an address the buyer names: paying back to the
   address a top-up came from would often reach an exchange hot wallet. Each currency comes back as
-  itself. The hourly `settle -refunds` run pays it from the pool wallet (below); by hand it is
+  itself. A revoked key can still do this and `GET /billing`, nothing else, when its `revoked_why`
+  is `abuse` (what the abuse checks write) or `closed`. After `key revoke -why leaked ID`, or with no
+  reason on file, it cannot, and refunds it asked for that are not paid yet are held (`"held": true`
+  in `GET /admin/refunds`): a person pays the owner and marks them paid, and refunds what is left with
+  `POST /admin/refunds {"key","chain","address"}`, which settle then pays. `POST /admin/assign` works
+  for revoked keys. The hourly `settle -refunds` run pays it from the pool wallet (below); by hand it is
   `GET /admin/refunds`, then `POST /admin/refunds/paid {"id","tx"}`. This is a promise, not a
   contract guarantee; the contract escrow (x402 batch-settlement) is the plan once there are paying users.
 

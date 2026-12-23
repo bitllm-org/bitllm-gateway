@@ -221,7 +221,7 @@ func TestWalletOneKeyPerAddress(t *testing.T) {
 		t.Errorf("another wallet's signature: %d", code)
 	}
 	// A revoked key stays revoked.
-	RevokeKey(r.s.keysPath, first["id"].(string))
+	RevokeKey(r.s.keysPath, first["id"].(string), whyAbuse)
 	r.now = r.now.Add(time.Minute)
 	if code, _ := r.wclaim(21); code != 403 {
 		t.Errorf("a banned address got a key: %d", code)

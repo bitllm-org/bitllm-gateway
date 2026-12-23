@@ -278,6 +278,24 @@ func (g *Gateway) authenticate(r *http.Request) (*Key, bool) {
 	return nil, false
 }
 
+// ended is the revoked key a request carries, nil if none.
+func (g *Gateway) ended(r *http.Request) *Key {
+	for _, tok := range []string{bearer(r), strings.TrimSpace(r.Header.Get("x-api-key"))} {
+		if k, ok := g.auth.LookupEnded(tok); ok {
+			return k
+		}
+	}
+	return nil
+}
+
+// refuseKey answers a request without a working key.
+func (g *Gateway) refuseKey(w http.ResponseWriter, r *http.Request, msg string) {
+	if k := g.ended(r); k != nil && k.SelfRefund() && g.billing != nil {
+		msg = "this key was ended and cannot be used. Money you prepaid and did not use can still be asked back with it: GET /billing, then POST /billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"ethereum\"}"
+	}
+	apiError(w, r, http.StatusUnauthorized, "auth", msg)
+}
+
 // chargePaid bills the part of a request that went past the free daily cap.
 // It returns what of it was paid in ETH (gwei, and micro-USD at the time).
 // chargePaid charges what a request used beyond its free tokens, at most
@@ -467,7 +485,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	k, ok := g.authenticate(r)
 	if !ok {
-		apiError(w, r, http.StatusUnauthorized, "auth", "missing or invalid API key: send it as Authorization: Bearer <key> or x-api-key: <key>")
+		g.refuseKey(w, r, "missing or invalid API key: send it as Authorization: Bearer <key> or x-api-key: <key>")
 		return
 	}
 	rec.KeyID = k.ID

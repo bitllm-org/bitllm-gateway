@@ -319,7 +319,7 @@ func TestAuth(t *testing.T) {
 	}
 
 	// Revocation is picked up from the file without a restart.
-	if err := RevokeKey(filepath.Join(f.dir, "keys.json"), f.keyID); err != nil {
+	if err := RevokeKey(filepath.Join(f.dir, "keys.json"), f.keyID, whyAbuse); err != nil {
 		t.Fatal(err)
 	}
 	f.gw.auth.(*KeyStore).checked = time.Time{}

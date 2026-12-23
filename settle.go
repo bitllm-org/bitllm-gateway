@@ -413,6 +413,10 @@ func settleRefunds(c *settleCfg) error {
 			logger.Error("refund in flight with no confirmed result; not resending", "id", rf.ID, "stage", e.Stage, "tx", e.Tx)
 			continue
 		}
+		if rf.Held {
+			logger.Warn("refund held: its key was ended as leaked after asking; a person must pay the owner and mark it paid", "id", rf.ID, "key", rf.Key)
+			continue
+		}
 		if ok, why := c.refundGasOK(chain, rf); !ok && !c.dryRun {
 			logger.Warn("refund waits for gas", "id", rf.ID, "why", why)
 			continue
