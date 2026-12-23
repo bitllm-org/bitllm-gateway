@@ -440,7 +440,8 @@ Not private. %[7]s
 %[6]sThe gateway's own records hold no prompts or answers. To check its balance your
 wallet address is sent to public Ethereum nodes; the key file has it only as a keyed hash.
 Do not send secrets. More: %[5]s
-Attacking systems you do not own, fraud and malware suspend the key for an hour, then for good.
+Attacking systems you do not own, fraud and malware suspend the key for an hour the first time and
+end it the second time.
 Sexual content involving minors, and taking real people's data, end it at once.
 `, w.Daily, w.Concurrent, w.Model, strings.Join(rules, "\n"), base, checkText(w.Model), whoReads)
 }

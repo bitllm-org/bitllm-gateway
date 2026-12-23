@@ -21,7 +21,8 @@ key's first request, then at most one every two minutes. That can be most of you
 request carries the conversation so far. Each time it keeps the key id, the time, a verdict, hosts
 named in the request and a sentence on what it was about. When it finds abuse it also keeps an
 excerpt: up to 26,000 characters of the conversation, the start of the system prompt, tool calls and
-tool results included. All this stays on the operator's machine, where the operator can read it, and is not deleted automatically.
+tool results included. All this stays on the operator's machine, where the operator can read it, and is
+not deleted automatically.
 `, model)
 }
 
@@ -41,7 +42,7 @@ func (g *Gateway) privacyText() string {
 	if model != "" {
 		s += checkText(model) +
 			"It can suspend or end a key given to an Ethereum wallet or staker, even one with money on it.\n" +
-			"An ended key can no longer ask for its balance back itself. The check does not act on other keys.\n\n"
+			"A suspended key can still ask for its balance back; an ended key cannot. The check does not act on other keys.\n\n"
 	}
 	s += "Any seller can report abuse by a key that used its machine. That suspends the key, paid or not, for an\n" +
 		"hour; a report from our own machines can end it.\n\n" +

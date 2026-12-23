@@ -453,7 +453,8 @@ Not private. %[7]s
 the key file only as a keyed hash; checking a transaction sends its hash, and checking
 a contract wallet sends that wallet's address, to public Ethereum nodes.
 Do not send secrets. More: %[4]s
-Attacking systems you do not own, fraud and malware suspend the key for an hour, then for good.
+Attacking systems you do not own, fraud and malware suspend the key for an hour the first time and
+end it the second time.
 Sexual content involving minors, and taking real people's data, end it at once.
 A minipool or EigenPod cannot sign, but the wallet that paid its deposit can.
 `, strconv.FormatInt(s.Daily, 10), until, s.Model, base, s.list.Taken.UTC().Format(time.DateOnly), checkText(s.Model), whoReads)
