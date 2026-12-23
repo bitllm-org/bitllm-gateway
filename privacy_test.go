@@ -19,17 +19,17 @@ func TestPrivacyTexts(t *testing.T) {
 	}
 	for _, p := range []string{"/", "/wallets", "/stakers"} {
 		page := get(p)
-		for _, want := range []string{"from paid and free keys alike", "a sentence on what it was about",
-			"26,000 characters", "not deleted automatically", "Cloudflare", "most of your requests", "Do not send secrets"} {
+		for _, want := range []string{"only requests that run on the free tokens", "While a key has a balance, none of its requests are read", "a sentence on what it was about",
+			"26,000 characters", "deleted after 30 days", "kept with no end date", "system logs from before 23 December 2026", "Cloudflare", "most of your requests", "Do not send secrets"} {
 			if !strings.Contains(page, want) {
 				t.Errorf("%s misses %q", p, want)
 			}
 		}
-		if strings.Contains(page, "only when it finds some") {
+		if strings.Contains(page, "only when it finds some") || strings.Contains(page, "paid and free keys alike") || strings.Contains(page, "not deleted automatically") {
 			t.Errorf("%s has the old claim", p)
 		}
 	}
-	if home := get("/"); !strings.Contains(home, "even one with money on it") || !strings.Contains(home, "Any seller can report") {
+	if home := get("/"); !strings.Contains(home, "an ended key cannot") || !strings.Contains(home, "Any seller can report") {
 		t.Errorf("home: %s", home)
 	}
 	// Without the offers nothing tags requests for the check.
