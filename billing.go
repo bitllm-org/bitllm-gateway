@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,10 +43,10 @@ type Billing struct {
 	// this (micro-USD), so what anyone can lose if the pool disappears is
 	// bounded. 0 = no cap.
 	MaxBalance int64
-	// HoldRefunds: the key's own refund requests must not be sent (nil: none).
-	HoldRefunds func(key string) bool
-	client      *http.Client
-	now         func() time.Time
+	// KeysPath: keys.json, to hold refunds of keys that leaked ("" = hold none).
+	KeysPath string
+	client   *http.Client
+	now      func() time.Time
 
 	mu     sync.Mutex
 	st     billingState
@@ -156,6 +157,9 @@ type Refund struct {
 	// Held: set only in the admin list. The key was ended as leaked after it
 	// asked, so the address may be a thief's: settle does not send it.
 	Held bool `json:"held,omitempty"`
+	// Sending: set only in the admin list. settle's journal has a transfer for
+	// it that went out or may have, so it can no longer be stopped.
+	Sending string `json:"sending,omitempty"`
 }
 
 // Gas a refund's transfer may use: a USDC transfer, a plain ETH transfer.
@@ -1096,6 +1100,49 @@ func (b *Billing) requestRefund(key, chain, address string, byPerson bool) ([]*R
 	return out, nil
 }
 
+// CancelRefund puts a refund that was not sent back on its key's balance, fee
+// included. The journal lock keeps settle from starting it meanwhile.
+func (b *Billing) CancelRefund(id string) error {
+	dir := filepath.Dir(b.path)
+	unlock, err := lockJournal(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	j, err := readJournal(dir)
+	if err != nil {
+		return err
+	}
+	if e, ok := j["refund:"+id]; ok && e.Stage != "failed" {
+		return fmt.Errorf("refund %s went out or may have (%s %s): it cannot be cancelled", id, e.Stage, e.Tx)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, rf := range b.st.Refunds {
+		if rf.ID != id {
+			continue
+		}
+		if rf.PaidTx != "" {
+			return fmt.Errorf("refund %s already paid by %s", id, rf.PaidTx)
+		}
+		bal := b.st.Balances
+		if rf.Currency == curETH {
+			bal = b.st.ETH
+		}
+		old := b.st.Refunds
+		bal[rf.Key] += rf.Units + rf.Fee
+		b.st.Refunds = append(append([]*Refund(nil), old[:i]...), old[i+1:]...)
+		if err := b.saveErrLocked(); err != nil {
+			bal[rf.Key] -= rf.Units + rf.Fee
+			b.st.Refunds = old
+			return fmt.Errorf("could not save, nothing was changed; try again")
+		}
+		logger.Warn("refund cancelled", "id", id, "key", rf.Key)
+		return nil
+	}
+	return fmt.Errorf("no refund %s", id)
+}
+
 // MarkRefundPaid records the transaction that paid a refund.
 func (b *Billing) MarkRefundPaid(id, tx string) error {
 	b.mu.Lock()
@@ -1182,11 +1229,40 @@ func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.H
 			}
 		}
 		b.mu.Unlock()
+		j, err := readJournal(filepath.Dir(b.path))
+		if err != nil {
+			http.Error(w, "cannot read the settle journal: "+err.Error(), 500)
+			return
+		}
+		held := func(string) bool { return false }
+		if b.KeysPath != "" && len(open) > 0 {
+			held = refundHolds(b.KeysPath)
+		}
 		for i, rf := range open {
-			open[i].Held = !rf.ByPerson && b.HoldRefunds != nil && b.HoldRefunds(rf.Key)
+			if e, ok := j["refund:"+rf.ID]; ok && e.Stage != "failed" {
+				open[i].Sending = strings.TrimSpace(e.Stage + " " + e.Tx)
+			} else {
+				open[i].Held = !rf.ByPerson && held(rf.Key)
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(open)
+	})
+	mux.HandleFunc("POST /admin/refunds/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "Content-Type: application/json", 415)
+			return
+		}
+		var req struct{ ID string }
+		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || req.ID == "" {
+			http.Error(w, `send {"id": "..."}`, 400)
+			return
+		}
+		if err := b.CancelRefund(req.ID); err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		fmt.Fprintln(w, "cancelled; the amount and its network fee are back on the key's balance")
 	})
 	mux.HandleFunc("POST /admin/refunds", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {

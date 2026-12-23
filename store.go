@@ -305,6 +305,10 @@ func RevokeKey(path, id, why string) error {
 				if !k.Active() && k.RevokedWhy == why {
 					return fmt.Errorf("%s is already revoked (%s)", id, why)
 				}
+				if k.RevokedWhy == whyLeaked {
+					// Reopening it would send held refunds to whoever has the key.
+					return fmt.Errorf("%s was revoked as leaked, which cannot be changed; refund its owner through the admin API", id)
+				}
 				if k.Active() {
 					k.Revoked = time.Now().UTC().Truncate(time.Second)
 				}
@@ -457,18 +461,17 @@ func (u *Usage) Snapshot() map[string]map[string]Counts {
 	return out
 }
 
-// holdRefunds: refunds this key asked for itself must wait for a person,
-// because it was ended for a reason that leaves its holder in doubt. When the
-// key file cannot be read, they wait too.
-func holdRefunds(path, id string) bool {
-	kf, err := readKeyFile(path)
-	if err != nil {
-		return true
-	}
-	for _, k := range kf.Keys {
-		if k.ID == id {
-			return !k.Active() && !k.SelfRefund()
+// refundHolds reads the key file and tells for which keys refunds they asked
+// for themselves must wait for a person: ended for a reason that leaves the
+// holder in doubt, or not on file. When the file cannot be read, all wait.
+func refundHolds(path string) func(id string) bool {
+	pay := map[string]bool{}
+	if kf, err := readKeyFile(path); err != nil {
+		logger.Error("refunds held: cannot read keys", "err", err)
+	} else {
+		for _, k := range kf.Keys {
+			pay[k.ID] = k.Active() || k.SelfRefund()
 		}
 	}
-	return false
+	return func(id string) bool { return !pay[id] }
 }

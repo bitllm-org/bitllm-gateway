@@ -124,7 +124,7 @@ func stakerMessage(addr string, issued time.Time) string {
 		checksumAddress(addr), issued.UTC().Format(time.RFC3339))
 }
 
-var errStakerBanned = errors.New("the key of this address was revoked for abuse")
+var errStakerBanned = errors.New("the key of this address was ended, and it cannot get another")
 var errStakerTaken = errors.New("this address already has a key from another wallet: only that wallet, or the withdrawal address itself, can replace it")
 var errWalletUsed = errors.New("this wallet already has a key for another staker: a linked wallet can claim for one address")
 var errStakerReplay = errors.New("this message was already used: ask for a new one and sign that")
@@ -456,7 +456,7 @@ Do not send secrets. More: %[4]s
 Attacking systems you do not own, fraud and malware suspend the key for an hour the first time and
 end it the second time.
 Sexual content involving minors, and taking real people's data, end it at once.
-Money you prepaid and did not use can still be asked back with an ended key.
+Money you prepaid and did not use can still be asked back with an ended key, less the network fee.
 A minipool or EigenPod cannot sign, but the wallet that paid its deposit can.
 `, strconv.FormatInt(s.Daily, 10), until, s.Model, base, s.list.Taken.UTC().Format(time.DateOnly), checkText(s.Model), whoReads)
 }

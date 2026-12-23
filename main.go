@@ -298,7 +298,7 @@ func serve(args []string) error {
 		}
 		b.TopupFee = *topupFee
 		b.MaxBalance = int64(*maxBal * 1e6)
-		b.HoldRefunds = func(id string) bool { return holdRefunds(filepath.Join(*data, "keys.json"), id) }
+		b.KeysPath = filepath.Join(*data, "keys.json")
 		g.billing = b
 		every := 30 * time.Second
 		if v := os.Getenv("BITLLM_GW_SCAN_EVERY"); v != "" {
@@ -409,7 +409,7 @@ func keyCmd(args []string) error {
 		}
 		fmt.Println("revoked", fs.Arg(0)+":", *why)
 		if *why == whyLeaked {
-			fmt.Println("Refunds this key asked for and that are not paid yet are now held. See them with GET /admin/refunds on the\nadmin listener; refund the owner's balance with POST /admin/refunds (README, \"Balance cap and refunds\").")
+			fmt.Println("Refunds this key asked for that are not being sent yet are now held; a transfer already on its way cannot be\nstopped. To pay the owner: README, \"Refunding a leaked key\".")
 		}
 	case "list":
 		kf, err := readKeyFile(path)

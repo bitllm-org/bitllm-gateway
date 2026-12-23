@@ -443,7 +443,7 @@ Do not send secrets. More: %[5]s
 Attacking systems you do not own, fraud and malware suspend the key for an hour the first time and
 end it the second time.
 Sexual content involving minors, and taking real people's data, end it at once.
-Money you prepaid and did not use can still be asked back with an ended key.
+Money you prepaid and did not use can still be asked back with an ended key, less the network fee.
 `, w.Daily, w.Concurrent, w.Model, strings.Join(rules, "\n"), base, checkText(w.Model), whoReads)
 }
 

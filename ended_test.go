@@ -20,7 +20,7 @@ func endedFixture(t *testing.T, why string) (*fixture, *Billing) {
 	b, _ := newTestBilling(t, f.dir)
 	f.gw.billing = b
 	path := filepath.Join(f.dir, "keys.json")
-	b.HoldRefunds = func(id string) bool { return holdRefunds(path, id) }
+	b.KeysPath = path
 	b.mu.Lock()
 	b.st.Balances[f.keyID] = 7_000_000
 	b.mu.Unlock()
@@ -183,6 +183,9 @@ func TestRevokeWhy(t *testing.T) {
 		t.Fatalf("%v %+v", err, get())
 	}
 	SuspendKey(path, k.ID, 0, "fraud", true)
+	if RevokeKey(path, k.ID, whyAbuse) == nil {
+		t.Fatal("leaked was changed back")
+	}
 	if get().SelfRefund() {
 		t.Fatal("an abuse report opened a leaked key's balance")
 	}
@@ -194,7 +197,7 @@ func TestLeakedKeyPendingRefundIsHeld(t *testing.T) {
 	path := filepath.Join(c.data, "keys.json")
 	k, _, _ := CreateKey(path, "anon", "")
 	b, _ := newTestBilling(t, c.data)
-	b.HoldRefunds = func(id string) bool { return holdRefunds(path, id) }
+	b.KeysPath = path
 	b.mu.Lock()
 	b.st.Balances[k.ID] = 3_000_000
 	b.mu.Unlock()
@@ -231,5 +234,73 @@ func TestLeakedKeyPendingRefundIsHeld(t *testing.T) {
 	json.Unmarshal(rr.Body.Bytes(), &open)
 	if len(open) != 1 || !open[0].Held || open[0].Address == owner {
 		t.Fatalf("still open: %+v", open)
+	}
+	// Cancelled, it is back on the balance in full, once.
+	for i, want := range []bool{true, false} {
+		if err := c.adminDo("POST", "/admin/refunds/cancel", map[string]string{"id": open[0].ID}, nil); (err == nil) != want {
+			t.Fatalf("cancel %d: %v", i, err)
+		}
+	}
+	if got := b.Balance(k.ID); got != 3_000_000 {
+		t.Fatalf("balance %d after the cancel", got)
+	}
+	if err := b.CancelRefund(made[0].ID); err == nil {
+		t.Fatal("cancelled a refund that was sent")
+	}
+	if !refundHolds(filepath.Join(c.data, "gone.json"))(k.ID) {
+		t.Fatal("a missing key file releases refunds")
+	}
+}
+
+// Reported leaked, or cancelled, while settle is busy with an earlier refund:
+// not sent. One that may have gone out is shown as such and cannot be cancelled.
+func TestRefundChangedDuringSettle(t *testing.T) {
+	c, _ := settleFixture(t)
+	path := filepath.Join(c.data, "keys.json")
+	b, _ := newTestBilling(t, c.data)
+	b.KeysPath = path
+	var ids []string
+	for range 4 {
+		k, _, _ := CreateKey(path, "anon", "")
+		b.mu.Lock()
+		b.st.Balances[k.ID] = 3_000_000
+		b.mu.Unlock()
+		if _, err := b.RequestRefund(k.ID, "base", "0x"+strings.Repeat("ee", 20)); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, k.ID)
+	}
+	admin := httptest.NewServer(b.AdminHandler("tok", func(string) bool { return true }))
+	defer admin.Close()
+	c.admin, c.adminToken = admin.URL, "tok"
+	n := 0
+	c.sendFn = func(ChainCfg, string, int64, bool) (string, bool, error) {
+		if n++; n > 1 {
+			t.Error("sent a refund that was held, cancelled or paid meanwhile")
+		}
+		if err := RevokeKey(path, ids[1], whyLeaked); err != nil {
+			t.Error(err)
+		}
+		if err := b.CancelRefund(b.st.Refunds[2].ID); err != nil {
+			t.Error(err)
+		}
+		if err := b.MarkRefundPaid(b.st.Refunds[2].ID, "0xbyhand"); err != nil {
+			t.Error(err)
+		}
+		return "0x1", true, http.ErrHandlerTimeout // out, result unknown
+	}
+	if err := settleRefunds(c); err != nil || n != 1 {
+		t.Fatalf("%d sent, %v", n, err)
+	}
+	RevokeKey(path, ids[0], whyLeaked)
+	var open []Refund
+	if err := c.adminDo("GET", "/admin/refunds", nil, &open); err != nil || len(open) != 2 {
+		t.Fatalf("%v %+v", err, open)
+	}
+	if open[0].Held || open[0].Sending != "broadcast 0x1" || !open[1].Held {
+		t.Fatalf("%+v", open)
+	}
+	if b.CancelRefund(open[0].ID) == nil {
+		t.Fatal("cancelled a transfer that may land")
 	}
 }

@@ -358,13 +358,25 @@ single key was active in the 15 minutes before.
   held by requests in flight) into a refund to an address the buyer names: paying back to the
   address a top-up came from would often reach an exchange hot wallet. Each currency comes back as
   itself. A revoked key can still do this and `GET /billing`, nothing else, when its `revoked_why`
-  is `abuse` (what the abuse checks write) or `closed`. After `key revoke -why leaked ID`, or with no
-  reason on file, it cannot, and refunds it asked for that are not paid yet are held (`"held": true`
-  in `GET /admin/refunds`): a person pays the owner and marks them paid, and refunds what is left with
-  `POST /admin/refunds {"key","chain","address"}`, which settle then pays. `POST /admin/assign` works
-  for revoked keys. The hourly `settle -refunds` run pays it from the pool wallet (below); by hand it is
+  is `abuse` (what the abuse checks write) or `closed`; `leaked`, or no reason on file, needs a person
+  (below). `POST /admin/assign` works for revoked keys. The hourly `settle -refunds` run pays refunds
+  from the pool wallet (below); by hand it is
   `GET /admin/refunds`, then `POST /admin/refunds/paid {"id","tx"}`. This is a promise, not a
   contract guarantee; the contract escrow (x402 batch-settlement) is the plan once there are paying users.
+
+### Refunding a leaked key
+
+`key revoke -why leaked ID` stops whoever has the key from asking for its balance, and holds refunds it
+asked for (`"held": true` in `GET /admin/refunds`). `leaked` cannot be changed back. The key itself proves
+nothing here: ask for a signature from the wallet that paid the top-up, or from the wallet or staker
+address the key was given to. Then, on the admin listener:
+
+1. `POST /admin/refunds/cancel {"id"}` for each held refund puts it back on the balance. One with
+   `"sending"` went out or may have: it cannot be cancelled, and must not be paid again.
+2. `POST /admin/refunds {"key","chain","address"}` refunds the balance to the owner; settle pays it.
+
+A binary from before 2026-12-23 knows none of this and would pay held refunds. Before going back to one,
+stop `bitllm-settle-refunds.timer` and cancel them.
 
 ### Settling with no person involved
 
