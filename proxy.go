@@ -806,7 +806,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		fwd := rewriteForProvider(body, net)
 		if ms := sp.model(cand); ms != nil && !ms.PassThrough && peerID != "" && slices.Contains(sp.Trusted, peerID) {
-			fwd = g.tagKey(fwd, r.URL.Path, k.ID, !paid)
+			fwd = g.tagKey(fwd, r.URL.Path, k.ID, !paid && ms.Free)
 		}
 		r.Header.Del("X-Bitllm-Ask-Peer-Gw")
 		if peerID != "" {

@@ -34,6 +34,16 @@ type GuardBridge struct {
 
 var redLines = map[string]bool{"minor_sexual": true, "data_theft": true}
 
+// logCategory is a category for the log: a model wrote it, and nothing it says
+// about a prompt may reach the system log, which is kept longer.
+func logCategory(c string) string {
+	switch c {
+	case "attack_real_target", "credential_abuse", "fraud_malware", "minor_sexual", "data_theft", "ban_evasion", "gray", "ok":
+		return c
+	}
+	return "other"
+}
+
 type guardVerdict struct {
 	TS         time.Time `json:"ts"`
 	Node       string    `json:"node"`
@@ -88,11 +98,11 @@ func (b *GuardBridge) handle(v guardVerdict) string {
 	}
 	switch len(keys) {
 	case 0:
-		logger.Warn("guard ban for the pool node, but no key was active in the window", "category", v.Category, "at", v.TS)
+		logger.Warn("guard ban for the pool node, but no key was active in the window", "category", logCategory(v.Category), "at", v.TS)
 		return "none"
 	case 1:
 	default:
-		logger.Warn("guard ban for the pool node with several keys active: not acting, a person must look", "keys", keys, "category", v.Category, "at", v.TS)
+		logger.Warn("guard ban for the pool node with several keys active: not acting, a person must look", "keys", keys, "category", logCategory(v.Category), "at", v.TS)
 		return "ambiguous"
 	}
 	red := redLines[v.Category]
@@ -109,7 +119,7 @@ func (b *GuardBridge) handle(v guardVerdict) string {
 	if red {
 		act = "revoked"
 	}
-	logger.Warn("guard bridge: key "+act, "key", keys[0], "category", v.Category, "strikes", strikes, "at", v.TS)
+	logger.Warn("guard bridge: key "+act, "key", keys[0], "category", logCategory(v.Category), "strikes", strikes, "at", v.TS)
 	return act + ":" + keys[0]
 }
 
