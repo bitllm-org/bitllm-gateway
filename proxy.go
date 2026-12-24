@@ -335,6 +335,20 @@ func (g *Gateway) trustedNode(node string) bool {
 	return sp != nil && slices.Contains(sp.Trusted, node)
 }
 
+// poolWeights is OfferBook.PoolWeights, from the spec in force like trustedNode.
+func (g *Gateway) poolWeights(model string) (hashes []string) {
+	sp := g.sp()
+	if sp == nil {
+		return nil
+	}
+	for _, n := range sp.under(model) {
+		if ms := sp.Models[n]; ms != nil && !strings.Contains(n, "@") { // else an offer: the book has those
+			hashes = append(hashes, ms.WeightsSHA256)
+		}
+	}
+	return hashes
+}
+
 // sp is the spec in force (nil: every model the node offers).
 func (g *Gateway) sp() *PoolSpec { return g.specPtr.Load() }
 

@@ -112,11 +112,11 @@ func (n *hostNet) buy(model string) int {
 
 func offered(offers ...*Offer) *PoolSpec {
 	return withOffers(&PoolSpec{Trusted: []string{"RING"}, Models: map[string]*ModelSpec{
-		"ds": {Free: true, NetModel: "ds", Peer: "RING", Brand: "ring", Sell: Price{In: 1, Out: 1}}}}, offers)
+		"ds": {Free: true, NetModel: "ds", Peer: "RING", WeightsSHA256: "h", Brand: "ring", Sell: Price{In: 1, Out: 1}}}}, offers)
 }
 
 func offer(model, node string) *Offer {
-	return &Offer{Model: model, Node: node, Brand: node, Price: Price{In: 1, Out: 1}}
+	return &Offer{Model: model, Node: node, Brand: node, Price: Price{In: 1, Out: 1}, Checked: &HFWeights{Hash: "h"}}
 }
 
 const allFailed = `{"models":[{"id":"glm","probe":{"state":"failed"}},{"id":"ds","probe":{"state":"failed"}}]}`

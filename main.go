@@ -229,7 +229,7 @@ func serve(args []string) error {
 		return err
 	}
 	g.offers = ob
-	ob.Trusted = g.trustedNode
+	ob.Trusted, ob.PoolWeights = g.trustedNode, g.poolWeights
 	if *specF != "" {
 		spec, err := LoadSpec(*specF)
 		if err != nil {

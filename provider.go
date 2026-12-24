@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -163,6 +164,9 @@ type OfferBook struct {
 	// Trusted reports whether a node is the pool's own hardware (the
 	// spec's trusted_providers); only those may use a "BitLLM" brand.
 	Trusted func(node string) bool
+	// PoolWeights is the weights hash of each model the operator's spec
+	// itself has under a name ("": the spec does not say).
+	PoolWeights func(model string) []string
 }
 
 // brandKey is a brand as buyers match it: letter case and anything but
@@ -200,6 +204,35 @@ func (ob *OfferBook) brandTakenLocked(o *Offer) error {
 		return fmt.Errorf("the brand %q is already used by another node; pick your own", o.Brand)
 	}
 	return nil
+}
+
+// weightsDifferLocked: a model name stands for one set of weights, so a buyer
+// gets the same model whoever answers. The first active offer of a name, or the
+// operator's spec, sets which.
+func (ob *OfferBook) weightsDifferLocked(o *Offer) error {
+	var have []string
+	if ob.PoolWeights != nil {
+		have = ob.PoolWeights(o.Model)
+	}
+	for _, x := range ob.m {
+		if x.Model == o.Model && x.Node != o.Node && !x.Withdraw {
+			have = append(have, x.hash())
+		}
+	}
+	for _, h := range have {
+		if h == "" || h != o.hash() {
+			return fmt.Errorf("%s is already offered here with other weights (sha256 %.12s, yours %.12s); serve yours under a name of its own, such as <your org>/<model>, and offer that", o.Model, cmp.Or(h, "unknown"), o.hash())
+		}
+	}
+	return nil
+}
+
+// hash is the hash of the weights the offer names, "" when it was not resolved.
+func (o *Offer) hash() string {
+	if o.Checked == nil {
+		return ""
+	}
+	return o.Checked.Hash
 }
 
 func OpenOfferBook(path string) (*OfferBook, error) {
@@ -301,6 +334,9 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 		if err := ob.brandTakenLocked(o); err != nil {
 			return err
 		}
+		if err := ob.weightsDifferLocked(o); err != nil {
+			return err
+		}
 	}
 	name := offerName(o.Model, o.Node)
 	old := ob.m[name]
@@ -329,7 +365,10 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 // spec plus every accepted offer, listed as its own model (passed through
 // at the provider's price, never free) and added to a route under the
 // network model's name, so a buyer asking for that model gets the best
-// provider. How an offer is trusted follows from what can be checked.
+// provider. A route has one set of weights: an offer with others than the
+// operator's stays out of it, and when offers differ among themselves the route
+// is empty, so the buyer gets an error and not a guess. How an offer is trusted
+// follows from what can be checked.
 func withOffers(base *PoolSpec, offers []*Offer) *PoolSpec {
 	if base == nil {
 		base = &PoolSpec{}
@@ -343,6 +382,15 @@ func withOffers(base *PoolSpec, offers []*Offer) *PoolSpec {
 	for k, v := range base.Routes {
 		sp.Routes[k] = append([]string(nil), v...)
 	}
+	differ := map[string]bool{} // names whose offers do not all have the same weights
+	first := map[string]string{}
+	for _, o := range offers {
+		if h, ok := first[o.Model]; ok && (h == "" || h != o.hash()) {
+			differ[o.Model] = true
+		} else {
+			first[o.Model] = o.hash()
+		}
+	}
 	for _, o := range offers {
 		name := offerName(o.Model, o.Node)
 		ms := &ModelSpec{NetModel: o.Model, Peer: o.Node, Sell: o.Price, PassThrough: true, Brand: o.Brand}
@@ -350,8 +398,7 @@ func withOffers(base *PoolSpec, offers []*Offer) *PoolSpec {
 			ms.HF, ms.WeightsSHA256 = o.Checked.String(), o.Checked.Hash
 		}
 		std := base.Models[o.Model]
-		sameWeights := std != nil && !std.PassThrough &&
-			(std.WeightsSHA256 == "" || (o.Checked != nil && o.Checked.Hash == std.WeightsSHA256))
+		sameWeights := std != nil && !std.PassThrough && o.hash() != "" && o.hash() == std.WeightsSHA256
 		switch {
 		case teeModel(o.Model):
 			ms.Verify = "tee"
@@ -364,13 +411,31 @@ func withOffers(base *PoolSpec, offers []*Offer) *PoolSpec {
 			ms.HoldbackDays = &hd
 		}
 		sp.Models[name] = ms
-		route := sp.Routes[o.Model]
-		if route == nil && base.Models[o.Model] != nil {
-			route = []string{o.Model}
+		own := base.under(o.Model)
+		if sp.Routes[o.Model] == nil {
+			sp.Routes[o.Model] = append([]string{}, own...)
 		}
-		sp.Routes[o.Model] = append(route, name)
+		joins := len(own) > 0 || !differ[o.Model]
+		for _, n := range own {
+			joins = joins && o.hash() != "" && o.hash() == base.Models[n].WeightsSHA256
+		}
+		if joins {
+			sp.Routes[o.Model] = append(sp.Routes[o.Model], name)
+		}
 	}
 	return &sp
+}
+
+// under is what the spec has under a buyer-facing name: the models of its route,
+// or the model itself.
+func (s *PoolSpec) under(model string) []string {
+	if r := s.Routes[model]; r != nil {
+		return r
+	}
+	if s.Models[model] != nil {
+		return []string{model}
+	}
+	return nil
 }
 
 // ---- HTTP: /providers ----

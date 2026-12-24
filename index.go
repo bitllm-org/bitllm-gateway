@@ -67,6 +67,9 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			}
 			sort.Strings(rn)
 			for _, n := range rn {
+				if len(g.sp().Routes[n]) == 0 {
+					continue
+				}
 				var parts []string
 				for _, c := range g.sp().Routes[n] {
 					br := c

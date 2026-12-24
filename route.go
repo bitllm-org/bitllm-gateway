@@ -93,6 +93,9 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 		}
 		names = []string{model}
 	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("providers offer %q with different weights, so the name alone does not say which you want: ask for one as model@node, GET /providers lists them", model)
+	}
 	var out []string
 	needPay, down := false, false
 	for _, n := range names {

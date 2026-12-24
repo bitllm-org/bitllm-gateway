@@ -65,7 +65,9 @@ fetch, gated repos included, are not listed. A public LoRA on public base weight
 
 The offer is signed with your node's own key (the node id is the public key), so nothing has to
 be registered. The pool lists it when the signature verifies, the offer is fresh (signed in the
-last 10 minutes), the network shows your node serving the model, and the weights repo is public. Re-run to change the price;
+last 10 minutes), the network shows your node serving the model, and the weights repo is public.
+One name stands for one set of weights: if the pool or another provider already offers the name with a
+different weights hash, yours is refused. Serve it under a name of its own (`<your org>/<model>`). Re-run to change the price;
 add `-withdraw` to leave (work already done is still paid, at the price it was sold at). `GET https://api.bitllm.org/providers` lists current offers.
 
 Buyers pay exactly your price per million tokens. The pool keeps 1% of their top-ups, never a

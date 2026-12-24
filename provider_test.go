@@ -35,6 +35,15 @@ func signedOffer(key ed25519.PrivateKey, model string, p Price, brand string, ts
 	return o
 }
 
+// fakeHash is the hash of the repo signedOffer names.
+func fakeHash(t *testing.T, g *Gateway) string {
+	w, err := g.hf.Check(t.Context(), "org/model@main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w.Hash
+}
+
 // A provider's agent lists itself with no person involved; buyers of the
 // model reach its node; its abuse report suspends the right key.
 func TestSelfServiceProvider(t *testing.T) {
@@ -47,7 +56,7 @@ func TestSelfServiceProvider(t *testing.T) {
 	f.gw.hf.Base = fakeHF(t).URL
 	wl, _ := OpenWorkLog(f.gw.workPath)
 	f.gw.work = wl
-	f.gw.setSpec(&PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true, Brand: "ring", Sell: Price{In: 1, Out: 2}}}})
+	f.gw.setSpec(&PoolSpec{Models: map[string]*ModelSpec{"good": {Free: true, Brand: "ring", Sell: Price{In: 1, Out: 2}, WeightsSHA256: fakeHash(t, f.gw)}}})
 
 	_, key, _ := ed25519.GenerateKey(nil)
 	node := nodeID(key.Public().(ed25519.PublicKey))
@@ -205,9 +214,9 @@ func TestOfferPayTo(t *testing.T) {
 // Trust follows what can be checked: the pool's standard weights are
 // spot-checked, unknown weights are paid on time alone, TEE at once.
 func TestOfferTrustTiers(t *testing.T) {
-	base := &PoolSpec{HoldbackDays: 14, Models: map[string]*ModelSpec{"std": {Free: true, Pay: map[string]Price{laneFast: {}, laneEconomy: {}}}}}
+	base := &PoolSpec{HoldbackDays: 14, Models: map[string]*ModelSpec{"std": {Free: true, WeightsSHA256: "s", Pay: map[string]Price{laneFast: {}, laneEconomy: {}}}}}
 	sp := withOffers(base, []*Offer{
-		{Node: "A", Model: "std", Price: Price{Out: 1}},
+		{Node: "A", Model: "std", Price: Price{Out: 1}, Checked: &HFWeights{Hash: "s"}},
 		{Node: "B", Model: "own-weights", Price: Price{Out: 1}},
 		{Node: "C", Model: "tee/x", Price: Price{Out: 1}},
 	})
@@ -260,4 +269,8 @@ func TestOfferedModelListed(t *testing.T) {
 	if err != nil || strings.Contains(string(out), "broken") {
 		t.Fatalf("a model the probe shows failed is listed: %s %v", out, err)
 	}
+}
+
+func signAgain(key ed25519.PrivateKey, o *Offer) string {
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(key, o.Message()))
 }
