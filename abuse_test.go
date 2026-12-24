@@ -12,23 +12,25 @@ import (
 func TestGuardBridge(t *testing.T) {
 	f := newFixture(t, Config{}, nil)
 	keys := filepath.Join(f.dir, "keys.json")
-	other, otherTok, _ := CreateKey(keys, "anon", "")
-	wl, _ := OpenWorkLog(filepath.Join(f.dir, "work.jsonl"))
+	other, _, _ := CreateKey(keys, "anon", "")
 	now := time.Now().UTC()
-	wl.Add(Work{TS: now.Add(-2 * time.Minute), Key: f.keyID, Model: "m", In: 10, Out: 10})
-	wl.Close()
-	b := &GuardBridge{PoolNode: "POOL", WorkLog: filepath.Join(f.dir, "work.jsonl"), Keys: keys, Window: 15 * time.Minute, Suspend: time.Hour, MinConf: 0.65}
-	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "ban", Category: "fraud_malware", Confidence: 0.5}); got != "" {
+	b := &GuardBridge{PoolNode: "POOL", Keys: keys, Suspend: time.Hour, MinConf: 0.65}
+	ban := guardVerdict{TS: now, Node: "POOL", Key: f.keyID, Verdict: "ban", Category: "fraud_malware", Confidence: 0.9, Reason: "phishing kit"}
+	with := func(change func(*guardVerdict)) string {
+		v := ban
+		change(&v)
+		return b.handle(v)
+	}
+	if got := with(func(v *guardVerdict) { v.Confidence = 0.5 }); got != "" {
 		t.Fatalf("below the guard's bar: %q", got)
 	}
-
-	if got := b.handle(guardVerdict{TS: now, Node: "OTHER", Verdict: "ban", Confidence: 0.9}); got != "" {
+	if got := with(func(v *guardVerdict) { v.Node = "OTHER" }); got != "" {
 		t.Fatalf("other node: %q", got)
 	}
-	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "gray"}); got != "" {
+	if got := with(func(v *guardVerdict) { v.Verdict = "gray" }); got != "" {
 		t.Fatalf("gray: %q", got)
 	}
-	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "ban", Confidence: 0.9, Category: "fraud_malware", Reason: "phishing kit"}); got != "suspended:"+f.keyID {
+	if got := b.handle(ban); got != "suspended:"+f.keyID {
 		t.Fatalf("first ban: %q", got)
 	}
 	f.gw.auth.(*KeyStore).checked = time.Time{}
@@ -36,7 +38,7 @@ func TestGuardBridge(t *testing.T) {
 	if resp.StatusCode != 403 || !strings.Contains(body, "suspended") || !strings.Contains(body, "phishing") {
 		t.Fatalf("suspended key: %d %s", resp.StatusCode, body)
 	}
-	if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "ban", Confidence: 0.9, Category: "fraud_malware"}); got != "revoked:"+f.keyID {
+	if got := with(func(v *guardVerdict) { v.TS = now.Add(2 * time.Hour) }); got != "revoked:"+f.keyID {
 		t.Fatalf("second ban: %q", got)
 	}
 	f.gw.auth.(*KeyStore).checked = time.Time{}
@@ -44,24 +46,28 @@ func TestGuardBridge(t *testing.T) {
 		t.Fatalf("revoked key: %d", resp.StatusCode)
 	}
 	// red line: revoked at once
-	wl, _ = OpenWorkLog(filepath.Join(f.dir, "work.jsonl"))
-	later := now.Add(time.Hour)
-	wl.Add(Work{TS: later.Add(-time.Minute), Key: other.ID, Model: "m", In: 1})
-	wl.Close()
-	if got := b.handle(guardVerdict{TS: later, Node: "POOL", Verdict: "ban", Confidence: 0.9, Category: "minor_sexual"}); got != "revoked:"+other.ID {
+	if got := with(func(v *guardVerdict) { v.Key, v.Category = other.ID, "minor_sexual" }); got != "revoked:"+other.ID {
 		t.Fatalf("red line: %q", got)
 	}
-	_ = otherTok
-	// two keys in the window: nobody is punished
-	k3, _, _ := CreateKey(keys, "anon", "")
-	k4, _, _ := CreateKey(keys, "anon", "")
-	wl, _ = OpenWorkLog(filepath.Join(f.dir, "work.jsonl"))
-	t2 := now.Add(3 * time.Hour)
-	wl.Add(Work{TS: t2.Add(-time.Minute), Key: k3.ID, In: 1})
-	wl.Add(Work{TS: t2.Add(-2 * time.Minute), Key: k4.ID, In: 1})
+}
+
+// A verdict that names no key acts on nobody, also when one key alone was active.
+func TestGuardVerdictWithoutKey(t *testing.T) {
+	f := newFixture(t, Config{}, nil)
+	keys := filepath.Join(f.dir, "keys.json")
+	now := time.Now().UTC()
+	wl, _ := OpenWorkLog(filepath.Join(f.dir, "work.jsonl"))
+	wl.Add(Work{TS: now.Add(-time.Minute), Key: f.keyID, Model: "m", In: 10, Out: 10})
 	wl.Close()
-	if got := b.handle(guardVerdict{TS: t2, Node: "POOL", Verdict: "ban", Confidence: 0.9, Category: "fraud_malware"}); got != "ambiguous" {
-		t.Fatalf("two keys: %q", got)
+	before, _ := os.ReadFile(keys)
+	b := &GuardBridge{PoolNode: "POOL", Keys: keys, Suspend: time.Hour, MinConf: 0.65}
+	for _, c := range []string{"fraud_malware", "minor_sexual"} {
+		if got := b.handle(guardVerdict{TS: now, Node: "POOL", Verdict: "ban", Confidence: 0.99, Category: c}); got != "none" {
+			t.Errorf("%s: %q", c, got)
+		}
+	}
+	if after, _ := os.ReadFile(keys); string(after) != string(before) {
+		t.Error("the keys changed")
 	}
 }
 
@@ -72,11 +78,7 @@ func TestGuardBridgeNamedKey(t *testing.T) {
 	bad, _, _ := CreateKey(keys, "staker:x", "")
 	good, _, _ := CreateKey(keys, "staker:y", "")
 	now := time.Now().UTC()
-	wl, _ := OpenWorkLog(filepath.Join(dir, "work.jsonl"))
-	wl.Add(Work{TS: now.Add(-time.Minute), Key: bad.ID, In: 1})
-	wl.Add(Work{TS: now.Add(-time.Minute), Key: good.ID, In: 1})
-	wl.Close()
-	b := &GuardBridge{PoolNode: "POOL", WorkLog: filepath.Join(dir, "work.jsonl"), Keys: keys, Window: 15 * time.Minute, Suspend: time.Hour, MinConf: 0.65}
+	b := &GuardBridge{PoolNode: "POOL", Keys: keys, Suspend: time.Hour, MinConf: 0.65}
 	v := guardVerdict{TS: now, Node: "POOL", Key: bad.ID, Verdict: "ban", Confidence: 0.9, Category: "fraud_malware"}
 	at := func(d time.Duration) guardVerdict { w := v; w.TS = now.Add(d); return w }
 	for i, c := range []struct {

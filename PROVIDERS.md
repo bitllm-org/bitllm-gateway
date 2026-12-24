@@ -100,16 +100,17 @@ over to the next week.
 
 ## 5. Abuse
 
-You keep your own content rules and may refuse any request. To have a buyer's key suspended,
-report the request, signed by your node:
+You keep your own content rules and may refuse any request. To stop getting a buyer's requests,
+report one of them, signed by your node:
 
     bitllm-gateway provider -report -at <request start, RFC 3339> \
       -category <fraud_malware|attack_real_target|credential_abuse|minor_sexual|data_theft|other> \
       -reason "<one line>"
 
-The key that used your node at that time is suspended for an hour. Only a report from the pool's own
-nodes can revoke it. If several of the pool's keys used your node in that
-window, none is suspended. At most 20 reports per node per day.
+The pool then sends your node no more requests of the key that used it at that time, for any of your
+models. The key keeps working with other providers: only a report from the pool's own nodes suspends or
+ends a key. If several of the pool's keys used your node within two minutes of that time, nothing is
+done. At most 20 reports per node per day.
 
 ## What the pool sees
 

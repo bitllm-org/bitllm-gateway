@@ -45,7 +45,7 @@ func fakeHash(t *testing.T, g *Gateway) string {
 }
 
 // A provider's agent lists itself with no person involved; buyers of the
-// model reach its node; its abuse report suspends the right key.
+// model reach its node; its abuse report keeps the right key away from it.
 func TestSelfServiceProvider(t *testing.T) {
 	f := newFixture(t, Config{}, nil)
 	b, _ := newTestBilling(t, f.dir)
@@ -125,7 +125,7 @@ func TestSelfServiceProvider(t *testing.T) {
 	if !found {
 		t.Fatalf("no work line for the offer: %+v", ws)
 	}
-	// acme's signed report suspends the key that used its node
+	// acme's signed report keeps the key that used its node away from it
 	for i := range ws { // the fake node does not send X-Bitllm-Peer: attribute by hand
 		ws[i].Provider = node
 	}
@@ -139,17 +139,8 @@ func TestSelfServiceProvider(t *testing.T) {
 	rp.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, rp.Message()))
 	js, _ := json.Marshal(rp)
 	resp, body := f.do("POST", "/providers/report", string(js), nil)
-	if resp.StatusCode != 200 || !strings.Contains(body, "suspended") {
+	if resp.StatusCode != 200 || !strings.Contains(body, "no longer go to your node") {
 		t.Fatalf("report: %d %s", resp.StatusCode, body)
-	}
-	// a red-line report from a node that is not the pool's own suspends,
-	// it does not revoke: a report carries no evidence
-	rp = &AbuseReport{Node: node, At: ws[0].TS.Unix(), Category: "minor_sexual", Reason: "x", TS: time.Now().Unix()}
-	rp.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(key, rp.Message()))
-	js, _ = json.Marshal(rp)
-	resp, body = f.do("POST", "/providers/report", string(js), nil)
-	if resp.StatusCode != 200 || !strings.Contains(body, "suspended") || strings.Contains(body, "revoked") {
-		t.Fatalf("untrusted red-line report: %d %s", resp.StatusCode, body)
 	}
 	// withdraw
 	w := signedOffer(key, "good", Price{}, "acme", time.Now().Add(time.Second))

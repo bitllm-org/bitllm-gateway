@@ -49,10 +49,12 @@ func (g *Gateway) privacyText() string {
 			"It can suspend or end the key. Money on it can still be asked back. The check does not act on other\n" +
 			"keys.\n\n"
 	}
-	s += "Any seller can report abuse by a key that used its machine. That suspends the key, paid or not, for an\n" +
-		"hour; a report from our own machines can end it.\n\n" +
+	s += "Any seller can report abuse by a key that used its machine. That key's requests, paid or not, then no\n" +
+		"longer go to that machine; nothing else changes for the key. A report from our own machines suspends the\n" +
+		"key for an hour, or ends it.\n\n" +
 		"The gateway's own records hold no prompts or answers. They hold key id, model, host, token counts,\n" +
-		"timing, price, payments and refund addresses, why a key was suspended, and a hash of your network\n" +
+		"timing, price, payments and refund addresses, why a key was suspended, which sellers\n" +
+		"refuse it, and a hash of your network\n" +
 		"address, from which someone with the file could work out the address. Most are kept with no end date.\n\n" +
 		"Do not send secrets. To leave this gateway out, run your own node, and pick a tee/ model if the host\n" +
 		"must not read your messages: https://bitllm.org/docs/#privacy\n"

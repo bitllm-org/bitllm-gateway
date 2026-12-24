@@ -126,7 +126,7 @@ func serve(args []string) error {
 	ipHeader := fs.String("client-ip-header", "", "take the client IP from this header, e.g. CF-Connecting-IP behind a Cloudflare tunnel")
 	freePoolF := fs.Int64("free-pool", 0, "free tokens per UTC day for all keys together; 0 = no shared cap")
 	adminF := fs.String("admin", "127.0.0.1:8896", "admin listener (unmatched payments); never expose it through the tunnel")
-	guardF := fs.String("guard-verdicts", "", "the ring guard's verdicts.jsonl: suspend the key behind a ban of -pool-node")
+	guardF := fs.String("guard-verdicts", "", "the ring guard's verdicts.jsonl: suspend the key a ban of -pool-node names")
 	poolNode := fs.String("pool-node", "", "peer id of the node this gateway sends through (for -guard-verdicts, and shown to providers)")
 	specF := fs.String("spec", env("BITLLM_GW_SPEC", ""), "pool spec (see pool.example.json): offer only its standard models; empty = every model the node offers")
 	stakersF := fs.String("stakers", "", "snapshot written by 'bitllm-gateway stakers': give free tokens to the Ethereum stakers in it (GET /stakers); empty = off")
@@ -360,8 +360,8 @@ func serve(args []string) error {
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	if *guardF != "" && *poolNode != "" {
-		gb := &GuardBridge{Verdicts: *guardF, PoolNode: *poolNode, WorkLog: filepath.Join(*data, "work.jsonl"),
-			Keys: filepath.Join(*data, "keys.json"), Window: 15 * time.Minute, Suspend: time.Hour, MinConf: 0.65}
+		gb := &GuardBridge{Verdicts: *guardF, PoolNode: *poolNode,
+			Keys: filepath.Join(*data, "keys.json"), Suspend: time.Hour, MinConf: 0.65}
 		go gb.Run(ctx)
 		logger.Info("following guard verdicts", "file", *guardF, "pool_node", *poolNode)
 	}

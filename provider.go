@@ -531,10 +531,12 @@ func (a *AbuseReport) Message() []byte {
 	return fmt.Appendf(nil, "bitllm-pool-report v1\nnode=%s\nat=%d\ncategory=%s\nreason=%s\nts=%d\n", a.Node, a.At, a.Category, a.Reason, a.TS)
 }
 
-// handleReport suspends the key that sent the reported request: the one key
-// whose request this provider served around that time. Same rules as the
-// guard bridge. Several candidates: nothing happens, rather than punish the
-// wrong buyer.
+// handleReport acts on the key that sent the reported request: the one key whose
+// request this provider served around that time. A report from the pool's own
+// hardware suspends the key, by the guard bridge's rules. Anybody can run a
+// provider, and a report carries no evidence, so one from any other node only
+// keeps the key away from that node. Several candidates: nothing happens, rather
+// than act on the wrong buyer.
 func (g *Gateway) handleReport(a *AbuseReport, now time.Time) (string, error) {
 	if err := verifyNodeSig(a.Node, a.Message(), a.Sig); err != nil {
 		return "", err
@@ -568,23 +570,26 @@ func (g *Gateway) handleReport(a *AbuseReport, now time.Time) (string, error) {
 	case 1:
 	default:
 		logger.Warn("provider report matches several keys: not acting", "node", a.Node, "at", at)
-		return "several of this pool's keys used your node around that time; none was suspended", nil
+		return "several of this pool's keys used your node around that time, so nothing was done", nil
 	}
 	var key string
 	for k := range keys {
 		key = k
 	}
-	// A report carries no evidence, and anyone can run a provider node: only
-	// the pool's own hardware may get a paying key revoked. Other reports
-	// suspend it for an hour and leave the rest to a person.
-	trusted := g.trustedNode(a.Node)
-	red := redLines[a.Category] && trusted
+	if !g.trustedNode(a.Node) {
+		if err := RefuseKey(g.keysPath, key, a.Node); err != nil {
+			return "", err
+		}
+		logger.Warn("provider report: key kept from the node", "node", a.Node, "key", key, "category", a.Category)
+		return "requests of the key that sent it no longer go to your node", nil
+	}
+	red := redLines[a.Category]
 	reason := strings.TrimSpace("reported by provider: " + a.Category + ": " + a.Reason)
 	strikes, err := SuspendKey(g.keysPath, key, time.Hour, reason, red)
 	if err != nil {
 		return "", err
 	}
-	if !red && trusted && strikes >= 2 {
+	if !red && strikes >= 2 {
 		SuspendKey(g.keysPath, key, 0, reason, true)
 		red = true
 	}
