@@ -352,8 +352,14 @@ prints the block and the `-wallets-block-time` to show people.
 
 `-guard-verdicts FILE -pool-node ID` follows the verdicts of a checker that runs outside the
 gateway. A ban with a `key` suspends that key for an hour, and revokes it the second time (at once for
-sexual content involving minors and for stolen personal data). A ban without one is acted on only if a
-single key was active in the 15 minutes before.
+sexual content involving minors and for stolen personal data). A ban without one is only logged.
+
+`POST /providers/report` is a provider's signed report of a request it served. From one of
+`trusted_providers` it suspends or revokes the key by the same rules. From any other node it only stops
+sending that key's requests to that node (`refused_by` in `keys.json`, at most 50 nodes per key): no
+suspension, no strike. When no other provider fits the request, the buyer gets 403 `provider_refused`.
+A spec model without `peer` goes to any node that serves its name, so it cannot be kept from one.
+Reports are counted per node and per address (20 a day each) and for the pool (500 a day).
 
 ### Balance cap and refunds
 

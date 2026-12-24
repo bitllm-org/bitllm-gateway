@@ -29,7 +29,7 @@ unfixed weaknesses in code, tests, commits or pull requests.
 | `provider.go`, `hf.go` | signed offers and abuse reports from providers; checks their public weights |
 | `hosts.go`, `models.go` | which hosts answer; `/v1/models` with prices |
 | `stakers.go`, `linked.go`, `wallets.go`, `ethsig.go` | free tokens for Ethereum stakers and wallets; signature checks |
-| `abuse.go` | acts on verdicts of a check that runs outside this repository |
+| `abuse.go` | acts on verdicts of a check that runs outside this repository, when they name a key |
 | `index.go`, `privacy.go` | the plain-text page at `/` and what it says about privacy |
 
 ## Verify a change
@@ -95,6 +95,8 @@ A change that breaks one of these is not merged, even when the tests pass.
   A separate check outside this repository reads some requests that run on free tokens only; `tagKey` marks them.
   Never mark a request of a key with a balance. If this changes, `privacy.go`, `README.md` and
   `PROVIDERS.md` must change with it.
+- **A seller speaks for its own machine.** Its report keeps a key away from that machine and does nothing else to
+  the key. Only the pool's own nodes, or a verdict that names the key, may suspend or end one.
 - **Never silently swap the model.** The buyer gets the model they named or a clear error. Another
   provider may answer only for the same model. Do not add a fallback to a different one.
 - **Charge as reported, never more than reserved.** The serving node reports the tokens. The gateway holds

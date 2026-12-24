@@ -6,26 +6,21 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"sort"
 	"strings"
 	"time"
 )
 
 // The gateway never reads prompts. The ring's guard does (it judges what the
 // ring serves), but it sees every gateway user as one node: the pool node.
-// GuardBridge closes that gap: it follows the guard's verdicts, and when one
-// is a ban for the pool node it finds which key sent traffic in the window
-// before the verdict and suspends that key, by the guard's own rules: one
-// hour the first time, revoked the second time, revoked at once for the red
-// lines. When several keys were active it acts on none and logs them for a
-// person, rather than punish the wrong one. A verdict that names a key (from
-// the per-key guard, bitllm-pool-guard) acts on that key alone.
+// GuardBridge closes that gap: it follows the verdicts of a guard that knows the
+// key (bitllm-pool-guard), and when one is a ban it suspends that key, by the
+// guard's own rules: one hour the first time, revoked the second time, revoked at
+// once for the red lines. A verdict that names no key is logged for a person and
+// acts on nobody: who else was active then is no evidence.
 type GuardBridge struct {
-	Verdicts string        // guard verdicts.jsonl
-	PoolNode string        // the pool node's peer id
-	WorkLog  string        // work.jsonl, which carries key ids
-	Keys     string        // keys.json
-	Window   time.Duration // how far back a flagged session may reach
+	Verdicts string // guard verdicts.jsonl
+	PoolNode string // the pool node's peer id
+	Keys     string // keys.json
 	Suspend  time.Duration
 	// MinConf: the guard logs every judgment, but bans only at its CONF
 	// (0.65 in ~/bin/bitllm-guard on 2026-12-17). The bridge uses the same bar.
@@ -54,73 +49,40 @@ type guardVerdict struct {
 	Reason     string    `json:"reason"`
 }
 
-// keysActive returns the key ids with work in (at-window, at], most tokens first.
-func keysActive(workPath string, at time.Time, window time.Duration) ([]string, error) {
-	ws, err := ReadWork(workPath, at.Add(-window), at.Add(time.Second))
-	if err != nil {
-		return nil, err
-	}
-	tok := map[string]int64{}
-	for _, w := range ws {
-		if w.Key != "" {
-			tok[w.Key] += w.In + w.Out
-		}
-	}
-	out := make([]string, 0, len(tok))
-	for k := range tok {
-		out = append(out, k)
-	}
-	sort.Slice(out, func(i, j int) bool { return tok[out[i]] > tok[out[j]] })
-	return out, nil
-}
-
 // handle acts on one verdict line. It returns what it did, for logs and tests.
 func (b *GuardBridge) handle(v guardVerdict) string {
 	if v.Node != b.PoolNode || v.Verdict != "ban" || v.Confidence < b.MinConf || v.Category == "ban_evasion" {
 		return "" // ban_evasion matches an operator profile, which says nothing about one key of a shared node
 	}
-	var keys []string
-	var err error
-	if v.Key != "" {
-		if k := b.key(v.Key); k == nil || !k.Active() {
-			return "none"
-		} else if v.TS.Before(k.Suspended) && !redLines[v.Category] {
-			return "already" // the same offence, judged twice: not a second strike
-		}
-		keys = []string{v.Key}
-	} else if keys, err = keysActive(b.WorkLog, v.TS, b.Window); err != nil {
-		logger.Error("guard bridge: work log", "err", err)
-		return "error"
+	if v.Key == "" {
+		logger.Warn("guard ban for the pool node names no key: not acting, a person must look", "category", logCategory(v.Category), "at", v.TS)
+		return "none"
+	}
+	if k := b.key(v.Key); k == nil || !k.Active() {
+		return "none"
+	} else if v.TS.Before(k.Suspended) && !redLines[v.Category] {
+		return "already" // the same offence, judged twice: not a second strike
 	}
 	reason := strings.TrimSpace(v.Category + ": " + v.Reason)
 	if len(reason) > 200 {
 		reason = reason[:200]
 	}
-	switch len(keys) {
-	case 0:
-		logger.Warn("guard ban for the pool node, but no key was active in the window", "category", logCategory(v.Category), "at", v.TS)
-		return "none"
-	case 1:
-	default:
-		logger.Warn("guard ban for the pool node with several keys active: not acting, a person must look", "keys", keys, "category", logCategory(v.Category), "at", v.TS)
-		return "ambiguous"
-	}
 	red := redLines[v.Category]
-	strikes, err := SuspendKey(b.Keys, keys[0], b.Suspend, reason, red)
+	strikes, err := SuspendKey(b.Keys, v.Key, b.Suspend, reason, red)
 	if err != nil {
-		logger.Error("guard bridge: suspend", "key", keys[0], "err", err)
+		logger.Error("guard bridge: suspend", "key", v.Key, "err", err)
 		return "error"
 	}
 	if !red && strikes >= 2 {
-		SuspendKey(b.Keys, keys[0], 0, reason, true)
+		SuspendKey(b.Keys, v.Key, 0, reason, true)
 		red = true
 	}
 	act := "suspended"
 	if red {
 		act = "revoked"
 	}
-	logger.Warn("guard bridge: key "+act, "key", keys[0], "category", logCategory(v.Category), "strikes", strikes, "at", v.TS)
-	return act + ":" + keys[0]
+	logger.Warn("guard bridge: key "+act, "key", v.Key, "category", logCategory(v.Category), "strikes", strikes, "at", v.TS)
+	return act + ":" + v.Key
 }
 
 // key finds a key by id, nil if there is none.

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"syscall"
@@ -35,6 +36,9 @@ type Key struct {
 	Suspended time.Time `json:"suspended,omitzero"`
 	Reason    string    `json:"reason,omitempty"`
 	Strikes   int       `json:"strikes,omitempty"`
+	// RefusedBy: providers' nodes that reported this key. Its requests do not go
+	// to them; everything else works as before.
+	RefusedBy []string `json:"refused_by,omitempty"`
 	// Per-key overrides; 0 means the server default.
 	MaxConcurrent int   `json:"max_concurrent,omitempty"`
 	DailyTokens   int64 `json:"daily_tokens,omitempty"`
@@ -344,6 +348,29 @@ func SuspendKey(path, id string, d time.Duration, reason string, revoke bool) (i
 		return fmt.Errorf("no key %s", id)
 	})
 	return strikes, err
+}
+
+// maxRefusedBy bounds the nodes that can refuse one key.
+const maxRefusedBy = 50
+
+// RefuseKey keeps a key's requests from a provider's node, from now on.
+func RefuseKey(path, id, node string) error {
+	return editKeys(path, func(kf *keyFile) error {
+		for _, k := range kf.Keys {
+			if k.ID != id {
+				continue
+			}
+			if slices.Contains(k.RefusedBy, node) {
+				return nil
+			}
+			if len(k.RefusedBy) >= maxRefusedBy {
+				return fmt.Errorf("%d nodes refuse this key already, the most there can be: write to the pool's operator", maxRefusedBy)
+			}
+			k.RefusedBy = append(k.RefusedBy, node)
+			return nil
+		}
+		return fmt.Errorf("no key %s", id)
+	})
 }
 
 // --- usage ---

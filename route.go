@@ -22,6 +22,8 @@ type ProviderPrefs struct {
 		Prompt     float64 `json:"prompt"`     // USD per million input tokens
 		Completion float64 `json:"completion"` // USD per million output tokens
 	} `json:"max_price"`
+
+	refusedBy []string // not the buyer's: nodes that do not serve this key (Key.RefusedBy)
 }
 
 func (p ProviderPrefs) fallbacks() bool { return p.AllowFallbacks == nil || *p.AllowFallbacks }
@@ -97,7 +99,7 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 		return nil, fmt.Errorf("providers offer %q with different weights, so the name alone does not say which you want: ask for one as model@node, GET /providers lists them", model)
 	}
 	var out []string
-	needPay, down := false, false
+	needPay, down, refused := false, false, false
 	for _, n := range names {
 		ms := g.sp().Models[n]
 		if ms == nil {
@@ -111,6 +113,10 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 			if (mp.Prompt > 0 && sp.In > mp.Prompt) || (mp.Completion > 0 && sp.Out > mp.Completion) {
 				continue
 			}
+		}
+		if ms.Peer != "" && contains(p.refusedBy, ms.Peer) {
+			refused = true
+			continue
 		}
 		if freeOnly && !ms.Free {
 			needPay = true
@@ -128,6 +134,9 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 		}
 		if needPay {
 			return nil, errNeedsBalance
+		}
+		if refused {
+			return nil, fmt.Errorf("%s: %w", model, errRefused)
 		}
 		return nil, fmt.Errorf("no provider of %q matches the request's provider preferences (only, ignore, max_price)", model)
 	}
@@ -178,6 +187,9 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 
 // errHostDown: every host that could serve the request is known not to answer.
 var errHostDown = errors.New("its host is offline or does not answer right now; retry in a few minutes, nothing was charged")
+
+// errRefused: whoever else could serve the request has refused this key.
+var errRefused = errors.New("the provider of this model does not serve this key, and no other provider fits the request. The key still works with other providers: GET /v1/models. Nothing was charged")
 
 var errNeedsBalance = errors.New("this model is not covered by free tokens; prepay to use it: POST /billing/invoice {\"usd\": 5, \"chain\": \"ethereum\"}")
 

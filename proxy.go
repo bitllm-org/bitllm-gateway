@@ -214,7 +214,7 @@ func errorBody(r *http.Request, kind, msg string) []byte {
 	if anthropicShape(r) {
 		t := map[string]string{
 			"auth": "authentication_error", "quota": "rate_limit_error", "balance": "billing_error", "signup": "rate_limit_error", "concurrency": "rate_limit_error",
-			"invalid": "invalid_request_error", "not_found": "not_found_error", "upstream": "api_error",
+			"invalid": "invalid_request_error", "not_found": "not_found_error", "upstream": "api_error", "refused": "permission_error",
 		}[kind]
 		body = map[string]any{"type": "error", "error": map[string]string{"type": t, "message": msg}}
 	} else {
@@ -227,6 +227,7 @@ func errorBody(r *http.Request, kind, msg string) []byte {
 			"invalid":     {"invalid_request_error", ""},
 			"not_found":   {"invalid_request_error", "not_found"},
 			"upstream":    {"api_error", "upstream_unavailable"},
+			"refused":     {"invalid_request_error", "provider_refused"},
 		}[kind]
 		e := map[string]any{"message": msg, "type": tc[0], "param": nil, "code": nil}
 		if tc[1] != "" {
@@ -602,6 +603,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// Which network models may answer, best first: one per provider of the
 	// requested model, filtered and ordered by the buyer's "provider"
 	// preferences. Free tokens only go to the pool's own hardware.
+	meta.Provider.refusedBy = k.RefusedBy
 	cands, cerr := g.candidates(meta.Model, meta.Provider, !paid)
 	if cerr != nil {
 		if errors.Is(cerr, errNeedsBalance) && daily <= 0 {
@@ -611,6 +613,8 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		} else if errors.Is(cerr, errHostDown) {
 			w.Header().Set("Retry-After", "60")
 			apiError(w, r, http.StatusServiceUnavailable, "upstream", cerr.Error())
+		} else if errors.Is(cerr, errRefused) {
+			apiError(w, r, http.StatusForbidden, "refused", cerr.Error())
 		} else {
 			apiError(w, r, http.StatusBadRequest, "invalid", cerr.Error())
 		}
