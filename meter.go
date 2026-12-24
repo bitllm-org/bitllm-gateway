@@ -35,6 +35,10 @@ const (
 	maxSSELine  = 8 << 20  // the most the node passes on; longer lines are skipped, not buffered
 	maxJSONBody = 32 << 20 // non-streamed bodies past this are estimated
 	maxReported = 1 << 32  // tokens
+
+	// Text of a stream that was cut off, per token. Real answers have 1 to 5
+	// characters a token, so the buyer is not charged for more than came.
+	charsPerToken = 6
 )
 
 // meter reads a response body as it passes to the client and picks out the
@@ -58,6 +62,8 @@ type meter struct {
 	firstToken time.Time // first SSE chunk that carries generated text
 	textChunks int64     // SSE chunks that carry generated text: at least one token each
 	text       textBytes // how much the model wrote, whatever the node reports
+	seen       int64     // characters of text in the stream, as textBytes.add returns them
+	final      bool      // the output count of a whole answer came, not just an opening one
 	bodyIn     int64     // input estimate from the request size, for answers that report no usage
 	lastByte   time.Time
 	now        func() time.Time
@@ -132,7 +138,7 @@ func (m *meter) sseLine(l []byte) {
 		}
 	}
 	if ok {
-		m.text.add(data)
+		m.seen += m.text.add(data)
 	}
 	if !ok || !bytes.Contains(data, []byte(`"usage"`)) {
 		return // cheap filter: most chunks are content deltas
@@ -146,6 +152,7 @@ func (m *meter) parse(b []byte) {
 		return
 	}
 	m.take(d.Usage)
+	m.final = m.final || d.Usage != nil && max(d.Usage.CompletionTokens, d.Usage.OutputTokens) > 0
 	if d.Message != nil {
 		m.take(d.Message.Usage)
 	}
@@ -186,8 +193,9 @@ func (m *meter) finish() {
 
 // tokens returns what to charge. Reported usage is trusted, but never below
 // what was seen: a stream the client cut before its usage chunk (or one that
-// only carried Anthropic's opening output count) is charged at least one
-// token per text chunk received, and its input from the request size.
+// only carried Anthropic's opening output count) is charged its input from the
+// request size, and its output from the text received: at least one token per
+// text chunk, and one per charsPerToken, since a chunk may hold many tokens.
 // Without any usage a non-streamed body is charged by size at four bytes per
 // token, an overcount since the bytes include JSON framing.
 func (m *meter) tokens() (in, out int64, estimated bool) {
@@ -203,6 +211,9 @@ func (m *meter) tokens() (in, out int64, estimated bool) {
 	}
 	if m.textChunks > out {
 		out, estimated = m.textChunks, true
+	}
+	if n := m.seen / charsPerToken; !m.final && n > out {
+		out, estimated = n, true
 	}
 	return in, out, estimated
 }

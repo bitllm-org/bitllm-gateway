@@ -51,7 +51,10 @@ func (t *textBytes) limit() int64 {
 }
 
 // add counts the text in a piece of JSON, whole or not. One pass, no state kept.
-func (t *textBytes) add(b []byte) {
+// It returns the characters of the longest one (some servers send the same
+// reasoning under two names), a repeated character once: a long indent or a
+// line of dashes is a token or two.
+func (t *textBytes) add(b []byte) (longest int64) {
 	kind := other // of the key whose value comes
 	object := 0   // depth inside arguments sent as an object, which count as they are
 	for i := 0; i < len(b); i++ {
@@ -59,7 +62,12 @@ func (t *textBytes) add(b []byte) {
 		case c == '"':
 			from := i + 1
 			size, short := int64(0), int64(0) // short: escapes like \n
+			chars, last := int64(0), byte(0)
 			for i++; i < len(b) && b[i] != '"'; i++ {
+				if b[i] != last && b[i]&0xc0 != 0x80 { // not the rest of a UTF-8 character
+					chars++
+				}
+				last = b[i]
 				if b[i] != '\\' {
 					size++
 				} else if i++; i < len(b) && b[i] == 'u' {
@@ -86,6 +94,7 @@ func (t *textBytes) add(b []byte) {
 				t.calls++
 			} else if kind == text || kind == arguments {
 				t.n += size
+				longest = max(longest, chars)
 			}
 		case object > 0 || kind == arguments && (c == '{' || c == '['):
 			t.n++
@@ -98,6 +107,7 @@ func (t *textBytes) add(b []byte) {
 			kind = other // its value is over
 		}
 	}
+	return longest
 }
 
 // escaped is how many bytes of UTF-8 the character \uXXXX is, or half a pair is.

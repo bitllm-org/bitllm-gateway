@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1005,7 +1007,20 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 				out["eth_usd"] = p
 			}
 		}
-		out["price_usd_per_m"] = map[string]float64{"in": b.PriceIn, "cached_in": b.PriceCached, "out": b.PriceOut}
+		if sp := g.sp(); sp == nil {
+			out["price_usd_per_m"] = Price{In: b.PriceIn, Cached: b.PriceCached, Out: b.PriceOut}
+		} else { // each model has its own price, as in /v1/models
+			prices := map[string]Price{}
+			for _, name := range slices.AppendSeq(slices.Collect(maps.Keys(sp.Models)), maps.Keys(sp.Routes)) {
+				if strings.Contains(name, "@") {
+					continue // one provider's offer, listed under the model's name
+				}
+				if c, err := g.candidates(name, ProviderPrefs{}, false); err == nil {
+					prices[name] = g.sellPrice(c[0]) // cheapest first
+				}
+			}
+			out["model_prices_usd_per_m"] = prices
+		}
 		out["chains"] = chains
 		out["note"] = "Requests are priced in USD and paid from USDC first, then from ETH at the Chainlink ETH/USD price of that moment."
 		if !k.Active() {

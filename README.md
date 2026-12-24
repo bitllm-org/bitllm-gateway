@@ -228,7 +228,7 @@ with `-chains`) to that one address, and keeps a prepaid balance per key in `bil
     # -> {"pay_to":"0x...","amount":"10.003417","chain":"ethereum","token":"USDC",...}
     curl -H "Authorization: Bearer $KEY" -d '{"usd":10,"chain":"ethereum","currency":"ETH"}' https://GATEWAY/billing/invoice
     # -> {"pay_to":"0x...","amount":"0.00671230","amount_wei":"6712300000000000","token":"ETH",...}
-    curl -H "Authorization: Bearer $KEY" https://GATEWAY/billing      # balance, invoices, prices
+    curl -H "Authorization: Bearer $KEY" https://GATEWAY/billing      # balance, invoices, price of each model
 
 - The amount has a unique tail (below one cent), so any wallet or exchange withdrawal works and
   nothing needs signing. Send exactly that amount in one transfer; a late payment still counts for
@@ -263,7 +263,9 @@ with `-chains`) to that one address, and keeps a prepaid balance per key in `bil
   starts; a free request's `max_tokens` is lowered to what is left. Past them, a
   key with a positive balance keeps going, gets `-paid-concurrent` slots and pays `-price-in`,
   `-price-cached`, `-price-out` per million tokens. A key owing more than a cent is refused until
-  it prepays. A stream the client cuts is still charged for what it received.
+  it prepays. A stream the client cuts is still charged for what it
+  received: with no count from the server, one token per six characters or per event, whichever is
+  more, which is on the buyer's side.
 
 ### Partner models
 
