@@ -289,6 +289,9 @@ partner serves them. List one only with the partner's agreement.
   one per provider: `"routes": {"deepseek-v4.1-flash-1214": ["deepseek-v4.1-flash-1214-uncensored",
   "lyber/deepseek-v4.1-flash-1214-abliterated"]}`. Route only the same weights, or name the route
   so buyers know the provider may change behaviour.
+- A provider's offer joins the route of its model name only when its `weights_sha256` equals that of
+  every model the spec has there, so set `weights_sha256` on yours. An offer with other weights than
+  the spec, or than another provider's active offer of that name, is refused with the reason.
 - Buyers may send OpenRouter's `provider` object: `order`, `only`, `ignore` (brands or network
   names), `sort` (`price` default, `throughput`, `latency`, from measured speed), `max_price`
   (`prompt`, `completion`, USD per million) and `allow_fallbacks` (default true). When a provider
