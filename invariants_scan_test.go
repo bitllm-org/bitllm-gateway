@@ -50,6 +50,7 @@ type scanChain struct {
 	sent      int             // log entries returned by eth_getLogs
 	fail      func(call int, from, to uint64) bool
 	lag       func(call int, from, to uint64) bool
+	wide      bool // eth_getLogs answers with every log, whatever range was asked
 }
 
 func (sc *scanChain) serve(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +92,7 @@ func (sc *scanChain) serve(w http.ResponseWriter, r *http.Request) {
 			// Deliberately no address/topic filtering: the scanner must
 			// validate those itself in case an RPC returns junk.
 			for _, l := range sc.logs {
-				if l.Block >= from && l.Block <= to {
+				if sc.wide || l.Block >= from && l.Block <= to {
 					out = append(out, scanLogJSON(l))
 					sc.sent++
 				}
@@ -517,6 +518,29 @@ func TestScanIgnoresJunk(t *testing.T) {
 	}
 	if len(b.st.Seen) != 1 || !b.st.Seen["base:0xreal:0x0"] {
 		t.Fatalf("seen after real payment: %+v", b.st.Seen)
+	}
+}
+
+// Logs outside the range that was asked for are left out, and one inside it
+// is still found.
+func TestScanKeepsToRange(t *testing.T) {
+	b, sc := scanNew(t, t.TempDir(), 100_000, scanEpoch, func() time.Time { return scanEpoch })
+	sc.wide = true
+	inv := scanInvoice(t, b, "k1", 5)
+	sc.addLog(scanLog{Tx: "0xold", Index: 0, Block: 14, Units: inv.Units})
+	sc.addLog(scanLog{Tx: "0xnew", Index: 0, Block: 99_999, Units: inv.Units}) // not deep enough yet
+	for range 3 {
+		scanOnce(t, b)
+	}
+	if got := b.Balance("k1"); got != 0 || len(b.st.Unmatched) != 0 {
+		t.Fatalf("balance %d, unmatched %+v", got, b.st.Unmatched)
+	}
+	sc.setHead(100_010)
+	for range 3 {
+		scanOnce(t, b)
+	}
+	if got := b.Balance("k1"); got != inv.Units {
+		t.Fatalf("balance %d, want %d", got, inv.Units)
 	}
 }
 
