@@ -686,7 +686,11 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 			}}, &part); err != nil {
 				return out, done, err
 			}
-			out = append(out, part...)
+			for _, l := range part { // only what was asked for
+				if blk, perr := hexU(l.BlockNumber); perr == nil && blk > done && blk <= end {
+					out = append(out, l)
+				}
+			}
 			done = end
 		}
 		return out, done, nil
