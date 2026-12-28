@@ -822,7 +822,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			g.hosts.answered(served, time.Now())
 		}
 		total := in + out
-		if paid && freeOK && (sp == nil || sp.Models[served].Free) {
+		if paid && (sp == nil || sp.Models[served].Free) { // also after a fallback to a free model
 			reserved += g.reserveMore(k.ID, ip, daily, total-reserved)
 		}
 		free := min(total, reserved)
