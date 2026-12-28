@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // Every model a pool lists must be weights anyone can fetch and check: a
@@ -342,6 +343,9 @@ func (c *HFChecker) checkRepo(ctx context.Context, spec string) (HFWeights, erro
 		s, ok := shas[f]
 		if !ok || len(s) != 64 {
 			return HFWeights{}, fmt.Errorf("no sha256 for %s in the repo metadata", f)
+		}
+		if strings.IndexFunc(f, unicode.IsControl) >= 0 { // a name is one line of the hash
+			return HFWeights{}, fmt.Errorf("bad weight file name %q", f)
 		}
 		fmt.Fprintf(h, "%s  %s\n", s, f)
 	}
