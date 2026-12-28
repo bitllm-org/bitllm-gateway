@@ -721,16 +721,30 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	inBound := int64(len(body)) + 4096*int64(bytes.Count(plain, []byte(`"image`))) + 16*int64(bytes.Count(plain, []byte(`"role"`))) + 64
 	var held int64
 	if paid && g.billing != nil {
-		var worst Price
-		for _, c := range cands {
-			p := g.sellPriceIn(sp, c)
-			worst.In, worst.Out = max(worst.In, p.In), max(worst.Out, p.Out)
-		}
 		avail := g.billing.Available(k.ID)
-		inCost := int64(float64(max(0, inBound-reserved))*worst.In) + 1
-		outAfford := g.cfg.MinFreeOutput * 1000 // unlimited when output is free
-		if worst.Out > 0 {
-			outAfford = int64(float64(avail-inCost) / worst.Out)
+		var worst Price
+		var inCost, outAfford int64
+		for {
+			worst = Price{}
+			credit, free := reserved, 0 // free: how many candidates in front take free tokens
+			for i, c := range cands {
+				p := g.sellPriceIn(sp, c)
+				worst.In, worst.Out = max(worst.In, p.In), max(worst.Out, p.Out)
+				if sp != nil && !sp.Models[c].Free {
+					credit = 0 // free tokens pay nothing at a partner, so they do not lower the hold
+				} else if free == i {
+					free++
+				}
+			}
+			inCost = int64(float64(max(0, inBound-credit))*worst.In) + 1
+			outAfford = g.cfg.MinFreeOutput * 1000 // unlimited when output is free
+			if worst.Out > 0 {
+				outAfford = int64(float64(avail-inCost) / worst.Out)
+			}
+			if outAfford >= g.cfg.MinFreeOutput || reserved == 0 || free == 0 || free == len(cands) {
+				break
+			}
+			cands = cands[:free] // the balance covers no partner: only the models with free tokens
 		}
 		if outAfford < g.cfg.MinFreeOutput {
 			g.unreserve(k.ID, ip, reserved)
