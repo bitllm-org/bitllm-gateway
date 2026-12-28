@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 )
@@ -293,6 +294,10 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		}
 		if blk == nil {
 			scanErr = fmt.Errorf("block %d not available yet", n)
+			break
+		}
+		if slices.ContainsFunc(blk.Transactions, func(t ethTx) bool { return t.Hash == "" }) {
+			scanErr = fmt.Errorf("block %d has a transaction without a hash", n)
 			break
 		}
 		ts, _ := hexU(blk.Timestamp)

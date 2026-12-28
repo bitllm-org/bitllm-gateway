@@ -598,6 +598,14 @@ type logEntry struct {
 	Removed     bool     `json:"removed,omitempty"`
 }
 
+// tidy gives a log one spelling for its transaction hash and log index, which
+// together are the transfer's id, and says whether both are there.
+func (l *logEntry) tidy() bool {
+	n, err := hexU(strings.ToLower(l.LogIndex))
+	l.TxHash, l.LogIndex = strings.ToLower(l.TxHash), fmt.Sprintf("0x%x", n)
+	return err == nil && l.TxHash != ""
+}
+
 // confirmed asks the chain's second RPC whether it sees the same transfer:
 // a successful transaction with this exact log in the same block, at least
 // Confirmations deep. Any error or mismatch means "not yet".
@@ -629,7 +637,7 @@ func (b *Billing) confirmed(ctx context.Context, c ChainCfg, l logEntry) bool {
 		return false
 	}
 	for _, x := range rcpt.Logs {
-		if x.LogIndex == l.LogIndex && strings.EqualFold(x.Address, l.Address) && strings.EqualFold(x.Data, l.Data) &&
+		if n, err := hexU(strings.ToLower(x.LogIndex)); err == nil && fmt.Sprintf("0x%x", n) == l.LogIndex && strings.EqualFold(x.Address, l.Address) && strings.EqualFold(x.Data, l.Data) &&
 			len(x.Topics) == len(l.Topics) {
 			same := true
 			for i := range x.Topics {
@@ -712,15 +720,19 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	b.mu.Lock()
 	kept := logs[:0]
 	for _, l := range logs {
-		// One spelling per transfer: Seen ids must not depend on the case an
-		// RPC chose (the second RPC looks hashes up case-insensitively).
-		l.TxHash, l.LogIndex = strings.ToLower(l.TxHash), strings.ToLower(l.LogIndex)
+		// One spelling per transfer: Seen ids must not depend on how an RPC
+		// wrote them (the second RPC looks hashes up case-insensitively).
+		hasID := l.tidy()
 		blk, perr := hexU(l.BlockNumber)
 		if perr != nil || blk == 0 || !strings.EqualFold(l.Address, c.Token) || l.Removed || !isTransferTo(l, topicTo) {
 			continue
 		}
 		v, ok := new(big.Int).SetString(strings.TrimPrefix(l.Data, "0x"), 16)
 		if !ok || !v.IsInt64() || v.Int64() < minUnits || v.Int64() > maxUnits || b.st.Seen[c.Name+":"+l.TxHash+":"+l.LogIndex] {
+			continue
+		}
+		if !hasID { // the next rounds read the same blocks again
+			logger.Warn("transfer log without a transaction hash or log index", "chain", c.Name, "block", blk)
 			continue
 		}
 		kept = append(kept, l)
