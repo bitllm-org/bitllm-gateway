@@ -395,10 +395,10 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		changed = true
 		if !r.ok {
 			since := r.since
-			if since.IsZero() {
+			if since.IsZero() || r.noTime { // confirmed: the day it may stay unconfirmed starts again
 				since = now
 			}
-			if now.Sub(since) > 24*time.Hour && !r.noTime {
+			if now.Sub(since) > 24*time.Hour {
 				b.st.Seen[id], b.st.SeenBlock[id] = true, blk
 				b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Currency: curETH, Tx: r.t.Hash, From: "unconfirmed by " + c.VerifyRPC, Units: gwei.Int64(), At: now})
 				logger.Warn("ETH transfer never confirmed by the second RPC", "tx", r.t.Hash)

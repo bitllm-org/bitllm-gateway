@@ -11,11 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -645,7 +645,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			"tee/ models are not offered through the public gateway: the gateway would see the plaintext. Use your own node for end-to-end sealed requests")
 		return
 	}
-	freeOK := sp == nil || sp.Models[cands[0]].Free
+	freeOK := sp == nil || slices.ContainsFunc(cands, func(c string) bool { return sp.Models[c].Free })
 
 	if !g.acquire(k.ID, maxConc) {
 		w.Header().Set("Retry-After", "2")
@@ -674,20 +674,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if meta.MaxCompl > 0 {
 		outCap = meta.MaxCompl
 	}
-	ip := "ip:" + g.ipBucket(r)
-	var freeLeft, allowedOut, reserved int64
-	all := cands
-	var why string
-	if freeOK {
-		freeLeft, allowedOut, reserved, why = g.admitFree(k.ID, ip, daily, est, outCap, paid)
-	}
 	// One answer per request: n or best_of would multiply the output past
 	// what the request held and what its limits allow.
 	body = dropFields(body, "n", "best_of")
-	// A paid request holds its worst case against the balance before it
-	// starts (input plus output limit, at the dearest candidate's price),
-	// and its output limit is lowered to what the balance covers, so a key
-	// cannot overdraw and leave the pool paying a partner for it.
 	// Input tokens can be no more than the body's bytes, plus room for
 	// images sent by URL, which cost tokens without bytes. A paid request
 	// holds input at this bound, not at the estimate, so what it is charged
@@ -695,29 +684,17 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// The chat template adds a few tokens per message.
 	plain := plainLetters(body)
 	inBound := int64(len(body)) + 4096*int64(bytes.Count(plain, []byte(`"image`))) + 16*int64(bytes.Count(plain, []byte(`"role"`))) + 64
-	var worst Price
-	var inCost, outAfford int64
-	if paid && g.billing != nil {
-		avail := g.billing.Available(k.ID)
-		var n int
-		n, worst, inCost, outAfford = g.fit(sp, cands, avail, inBound, reserved, outCap)
-		cands = cands[:n]
-		if outAfford < g.cfg.MinFreeOutput {
-			// What is left of the balance is too little. Free tokens may
-			// still do, as they would without any balance.
-			g.unreserve(k.ID, ip, reserved)
-			reserved = 0
-			if freeOK {
-				_, allowedOut, reserved, _ = g.admitFree(k.ID, ip, daily, est, outCap, false)
-			}
-			if reserved == 0 {
-				apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
-					"the balance ($%.4f) does not cover this request (about %d input tokens) at this model's price; prepay: POST /billing/invoice", float64(avail)/1e6, est))
-				return
-			}
-			paid = false
-			cands = slices.DeleteFunc(slices.Clone(all), func(c string) bool { return sp != nil && !sp.Models[c].Free })
+	ip := "ip:" + g.ipBucket(r)
+	var freeLeft, allowedOut, reserved int64
+	var why string
+	if freeOK && paid {
+		out := outCap
+		if out <= 0 {
+			out = 32768 // no limit asked for: a long answer
 		}
+		_, _, reserved, _ = g.admitFree(k.ID, ip, daily, inBound, out, true)
+	} else if freeOK {
+		freeLeft, allowedOut, reserved, why = g.admitFree(k.ID, ip, daily, est, outCap, false)
 	}
 	if !paid && reserved == 0 && daily <= 0 {
 		// Nothing resets at midnight for this key, so no 429 and no Retry-After:
@@ -748,17 +725,34 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		defer g.releaseFree()
 		body = setMaxTokens(body, meta.MaxCompl > 0, allowedOut)
 	}
+	// A paid request holds its worst case against the balance before it
+	// starts (input plus output limit, less the free tokens reserved for it, at
+	// the dearest candidate), so a key cannot overdraw and leave the pool paying
+	// a partner for it. Each candidate gets its own output limit, what the balance
+	// covers there: a dear fallback does not shorten the answer of the first. One
+	// the balance does not cover is not tried.
 	var held int64
+	var outCaps map[string]int64 // paid requests: the output limit at each candidate
 	if paid && g.billing != nil {
-		if outCap <= 0 || outCap > outAfford {
-			outCap = outAfford
+		avail := g.billing.Available(k.ID)
+		outCaps = map[string]int64{}
+		var want int64
+		for _, c := range cands {
+			credit := reserved
+			if sp != nil && !sp.Models[c].Free {
+				credit = 0 // free tokens pay nothing at a partner
+			}
+			if n, cost, ok := g.afford(g.sellPriceIn(sp, c), avail, inBound, credit, outCap); ok {
+				outCaps[c], want = n, max(want, cost)
+			}
 		}
-		// Always write the limit back in its one canonical spelling: the
-		// gateway reads JSON keys case-insensitively, the serving node does
-		// not, so {"Max_Tokens":5} would be held and charged for 5 tokens
-		// while the node generated without a limit.
-		body = setMaxTokens(body, meta.MaxCompl > 0, outCap)
-		want := max(1, inCost+int64(float64(outCap)*worst.Out)) // at most avail: outCap was cut to fit
+		cands = slices.DeleteFunc(cands, func(c string) bool { _, ok := outCaps[c]; return !ok })
+		if len(cands) == 0 {
+			g.unreserve(k.ID, ip, reserved)
+			apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
+				"the balance ($%.4f) does not cover this request (about %d input tokens) at this model's price; prepay: POST /billing/invoice", float64(avail)/1e6, est))
+			return
+		}
 		// Check and hold in one step: parallel requests cannot all pass the
 		// check above and overdraw together.
 		if held = g.billing.Hold(k.ID, want); held < want {
@@ -799,8 +793,8 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		in, out, estimated := m.tokens()
 		said := TokenPair{m.in, m.out}
 		if paid { // the serving node reports usage: hold it to what it could be
-			if outCap > 0 {
-				out = min(out, outCap) // it was not allowed to write more
+			if n, ok := outCaps[served]; ok {
+				out = min(out, n) // it was not allowed to write more
 			}
 			// A token takes at least a byte on the wire: a provider cannot
 			// claim more output than it sent (a 2-byte answer reporting a
@@ -866,6 +860,13 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		fwd := rewriteForProvider(body, net)
+		if n, ok := outCaps[cand]; ok {
+			// Always write the limit back in its one canonical spelling: the
+			// gateway reads JSON keys case-insensitively, the serving node does
+			// not, so {"Max_Tokens":5} would be held and charged for 5 tokens
+			// while the node generated without a limit.
+			fwd = setMaxTokens(fwd, meta.MaxCompl > 0, n)
+		}
 		if ms := sp.model(cand); ms != nil && !ms.PassThrough && peerID != "" && slices.Contains(sp.Trusted, peerID) {
 			fwd = g.tagKey(fwd, r.URL.Path, k.ID, !paid && ms.Free)
 		}
@@ -1081,40 +1082,32 @@ func dropFields(body []byte, names ...string) []byte {
 // prepays. Debt comes only from the one request that ran past the free tokens.
 const maxDebt = 10_000
 
-// fit says how many of cands, from the front, a request may use so that the
-// balance covers it on every one of them, at their dearest price (worst): all if
-// that leaves room for the output it asks for, else fewer fallbacks rather than a
-// shorter answer. inCost is what its input may cost, outAfford the output tokens
-// the rest pays for. reserved free tokens lower it only if every one takes them.
-func (g *Gateway) fit(sp *PoolSpec, cands []string, avail, inBound, reserved, outCap int64) (n int, worst Price, inCost, outAfford int64) {
-	want := outCap
-	if want <= 0 {
-		want = 8192 // no limit asked for: room for an ordinary answer
+// afford is the output limit a paid request gets at price p, at most outCap (<= 0:
+// none asked for), and the most it can then be charged: in input tokens and out
+// output tokens, with credit of them free (chargePaid takes the free share off the
+// whole cost). ok is false when avail does not cover a useful answer.
+func (g *Gateway) afford(p Price, avail, in, credit, outCap int64) (out, cost int64, ok bool) {
+	at := func(out int64) int64 {
+		if in+out <= credit {
+			return 0
+		}
+		full := float64(in)*p.In + float64(out)*p.Out
+		return int64(full*float64(in+out-credit)/float64(in+out)) + 2 // what rounding may add
 	}
-	want = max(want, g.cfg.MinFreeOutput)
-	outAfford = math.MinInt64
-	for i := len(cands); i > 0 && outAfford < want; i-- {
-		var w Price
-		credit := reserved
-		for _, c := range cands[:i] {
-			p := g.sellPriceIn(sp, c)
-			w.In, w.Out = max(w.In, p.In), max(w.Out, p.Out)
-			if sp != nil && !sp.Models[c].Free {
-				credit = 0 // free tokens pay nothing at a partner
-			}
-		}
-		in := int64(float64(max(0, inBound-credit))*w.In) + 1
-		out := max(want, g.cfg.MinFreeOutput*1000) // unlimited when output is free
-		if w.Out > 0 {
-			out = int64(float64(avail-in) / w.Out)
-		} else if avail < in {
-			out = 0
-		}
-		if out > outAfford {
-			n, worst, inCost, outAfford = i, w, in, out
-		}
+	most := int64(1 << 30)
+	if p.Out <= 0 {
+		most = g.cfg.MinFreeOutput * 1000
 	}
-	return n, worst, inCost, outAfford
+	if outCap > 0 {
+		most = min(most, outCap)
+	}
+	least := min(most, g.cfg.MinFreeOutput)
+	if at(least) > max(0, avail) {
+		return 0, 0, false
+	}
+	// The cost only grows with the output: the largest one avail covers.
+	out = least + int64(sort.Search(int(most-least), func(i int) bool { return at(least+int64(i)+1) > max(0, avail) }))
+	return out, at(out), true
 }
 
 // admitFree decides, under one lock, how many free tokens a request may use
@@ -1122,7 +1115,7 @@ func (g *Gateway) fit(sp *PoolSpec, cands []string, avail, inBound, reserved, ou
 // remainder. Left is the least of what remains to the key, to its client
 // address and to everyone today, after what requests in flight reserved;
 // why says which one binds. A paid request reserves what free tokens it may
-// use (its input and output limit, at most what is left). A free request
+// use (its input at its bound and output limit, at most what is left). A free request
 // needs room for its input and MinFreeOutput of answer; it reserves its
 // input plus an output limit lowered to what is left (allowedOut), or
 // nothing when it does not fit (reserved 0: refuse it).

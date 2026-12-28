@@ -10,12 +10,14 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 type metUp struct {
 	srv      *httptest.Server
+	mu       sync.Mutex // requests may come in parallel
 	lastBody string
 	handler  func(w http.ResponseWriter, raw []byte)
 }
@@ -24,7 +26,9 @@ func metGW(t *testing.T, spec *PoolSpec, bal int64, daily int64, h func(w http.R
 	cu := &metUp{handler: h}
 	cu.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
+		cu.mu.Lock()
 		cu.lastBody = string(raw)
+		cu.mu.Unlock()
 		cu.handler(w, raw)
 	}))
 	t.Cleanup(cu.srv.Close)

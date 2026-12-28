@@ -157,17 +157,9 @@ func (w *Wallets) issue(c walletChain, addr string, staker bool, issued time.Tim
 	crand.Read(raw)
 	k, tok = newKey(raw, owner, "")
 	err = editKeys(w.keysPath, func(kf *keyFile) error {
-		var old *Key
-		for _, x := range kf.Keys {
-			if !containsStr(owners, x.Owner) {
-				continue
-			}
-			if !x.Active() {
-				return errStakerBanned
-			}
-			if old == nil || x.Owner == owner && old.Owner != owner { // an address may have two from before: the one of this offer
-				old = x
-			}
+		old, err := addressKey(kf, owner, owners...)
+		if err != nil {
+			return err
 		}
 		if old != nil {
 			if !issued.After(old.Claimed) {
@@ -699,4 +691,22 @@ func (n *ethNodes) blockAt(ctx context.Context, t time.Time) (uint64, time.Time,
 	}
 	bt, err := n.blockTime(ctx, lo)
 	return lo, bt, err
+}
+
+// addressKey is the key an address has already (nil: none), given the owners it goes
+// by. From before it may have two: then the one of this offer (owner). If one
+// of them was ended, the address gets none.
+func addressKey(kf *keyFile, owner string, owners ...string) (old *Key, err error) {
+	for _, x := range kf.Keys {
+		if x.Owner != owner && !containsStr(owners, x.Owner) {
+			continue
+		}
+		if !x.Active() {
+			return nil, errStakerBanned
+		}
+		if old == nil || x.Owner == owner && old.Owner != owner {
+			old = x
+		}
+	}
+	return old, nil
 }

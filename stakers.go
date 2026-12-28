@@ -151,13 +151,11 @@ func (s *Stakers) issue(addr, wallet string, issued time.Time) (k *Key, tok stri
 		}
 		// The same address may have claimed as a holder on /wallets: that key is its key.
 		holder := walletOwner(s.mac, "ethereum", addr)
-		for _, old := range kf.Keys {
-			if old.Owner != k.Owner && old.Owner != holder {
-				continue
-			}
-			if !old.Active() {
-				return errStakerBanned
-			}
+		old, err := addressKey(kf, k.Owner, holder)
+		if err != nil {
+			return err
+		}
+		if old != nil {
 			if via != "" && old.Via != via {
 				return errStakerTaken
 			}

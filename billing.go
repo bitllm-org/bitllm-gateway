@@ -813,7 +813,10 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 		if !ok {
 			first = now
 		}
-		if now.Sub(first) > 24*time.Hour && !noTime[l.TxHash+":"+l.LogIndex] {
+		if noTime[l.TxHash+":"+l.LogIndex] {
+			first = now // confirmed: the day it may stay unconfirmed starts again
+		}
+		if now.Sub(first) > 24*time.Hour {
 			// Never confirmed: a person decides (admin/unmatched shows it).
 			b.st.Seen[id] = true
 			blk, _ := hexU(l.BlockNumber)

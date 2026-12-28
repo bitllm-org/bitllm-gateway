@@ -21,7 +21,7 @@ func TestFreeTokensOnFallbackToFreeModel(t *testing.T) {
 		},
 		Routes: map[string][]string{"ds": {"partner", "ring"}},
 	}
-	_, srv, tok, id, b, cu := metGW(t, spec, 3_000_000, 2_000_000, func(w http.ResponseWriter, raw []byte) {
+	_, srv, tok, id, b, cu := metGW(t, spec, 1_000_000, 2_000_000, func(w http.ResponseWriter, raw []byte) {
 		var m struct{ Model string }
 		json.Unmarshal(raw, &m)
 		if m.Model == "partner" {
@@ -40,7 +40,7 @@ func TestFreeTokensOnFallbackToFreeModel(t *testing.T) {
 	if !strings.Contains(cu.lastBody, `"model":"ring"`) {
 		t.Fatalf("the free model did not answer: %s", cu.lastBody)
 	}
-	if got := 3_000_000 - b.Balance(id); got != 0 {
+	if got := 1_000_000 - b.Balance(id); got != 0 {
 		t.Errorf("charged %d micro-USD for 15 tokens although the free model answered and the key had 2000000 free tokens a day", got)
 	}
 }
