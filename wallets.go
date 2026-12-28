@@ -145,8 +145,8 @@ func (w *Wallets) terms(staker bool) (daily int64, conc int, until time.Time) {
 // usage and any suspension.
 func (w *Wallets) issue(c walletChain, addr string, staker bool, issued time.Time) (k *Key, tok string, err error) {
 	owners := []string{walletOwner(w.mac, c.name(), addr)}
-	if w.stakers != nil && c.name() == "ethereum" {
-		owners = append(owners, w.stakers.owner(addr))
+	if c.name() == "ethereum" { // also when the stakers' offer is off: its keys stay
+		owners = append(owners, stakerOwner(w.mac, addr))
 	}
 	owner := owners[0]
 	if staker {

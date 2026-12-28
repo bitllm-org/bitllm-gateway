@@ -108,8 +108,10 @@ func openSalt(dataDir string) ([]byte, error) {
 
 // owner names a staker in keys.json without revealing the address.
 func (s *Stakers) owner(addr string) string {
-	return "staker:" + s.mac(addr)
+	return stakerOwner(s.mac, addr)
 }
+
+func stakerOwner(mac func(string) string, addr string) string { return "staker:" + mac(addr) }
 
 func (s *Stakers) mac(text string) string {
 	m := hmac.New(sha256.New, s.salt)
