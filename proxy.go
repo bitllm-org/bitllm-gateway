@@ -791,8 +791,8 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// reverse proxy aborts the handler with a panic, and whatever was
 	// generated until then must still be counted, charged and logged.
 	defer func() {
-		g.unreserve(k.ID, ip, reserved)
-		defer g.billing.Release(k.ID, held) // after the charge below
+		defer func() { g.unreserve(k.ID, ip, reserved) }() // once the tokens are counted as used
+		defer g.billing.Release(k.ID, held)                // after the charge below
 		if r.Context().Err() != nil {
 			rec.Canceled = true
 		}
@@ -822,6 +822,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			g.hosts.answered(served, time.Now())
 		}
 		total := in + out
+		if paid && freeOK && (sp == nil || sp.Models[served].Free) {
+			reserved += g.reserveMore(k.ID, ip, daily, total-reserved)
+		}
 		free := min(total, reserved)
 		if !paid {
 			free = total // admitted as free: what the estimate missed is not a debt
@@ -1095,15 +1098,7 @@ const maxDebt = 10_000
 func (g *Gateway) admitFree(key, ip string, daily, est, outCap int64, paid bool) (left, allowedOut, reserved int64, why string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	left = daily - g.usage.Today(key).Total() - g.resv[key]
-	why = fmt.Sprintf("for this key (%d a day)", daily)
-	if l := daily - g.ipUsage.Today(ip).Total() - g.resv[ip]; l < left {
-		left, why = l, fmt.Sprintf("for your address (%d a day, whatever the number of keys)", daily)
-	}
-	if p := g.free.left(time.Now()) - g.resv[poolResv]; p < left {
-		left, why = p, "for all keys together"
-	}
-	left = max(0, left)
+	left, why = g.freeLeftLocked(key, ip, daily)
 	if paid {
 		reserved = min(left, est)
 		reserved += min(left-reserved, max(outCap, 0))
@@ -1123,6 +1118,35 @@ func (g *Gateway) admitFree(key, ip string, daily, est, outCap int64, paid bool)
 		g.resv[poolResv] += reserved
 	}
 	return left, allowedOut, reserved, why
+}
+
+// freeLeftLocked: the free tokens nobody has used or reserved yet (g.mu held).
+func (g *Gateway) freeLeftLocked(key, ip string, daily int64) (left int64, why string) {
+	left = daily - g.usage.Today(key).Total() - g.resv[key]
+	why = fmt.Sprintf("for this key (%d a day)", daily)
+	if l := daily - g.ipUsage.Today(ip).Total() - g.resv[ip]; l < left {
+		left, why = l, fmt.Sprintf("for your address (%d a day, whatever the number of keys)", daily)
+	}
+	if p := g.free.left(time.Now()) - g.resv[poolResv]; p < left {
+		left, why = p, "for all keys together"
+	}
+	return max(0, left), why
+}
+
+// reserveMore takes up to n more free tokens for a finished request that used
+// more than it could reserve: with no output limit in the request, only its
+// input was known.
+func (g *Gateway) reserveMore(key, ip string, daily, n int64) int64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	left, _ := g.freeLeftLocked(key, ip, daily)
+	n = max(0, min(n, left))
+	if n > 0 {
+		g.resv[key] += n
+		g.resv[ip] += n
+		g.resv[poolResv] += n
+	}
+	return n
 }
 
 const poolResv = "\x00pool"
