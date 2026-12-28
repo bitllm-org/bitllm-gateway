@@ -404,6 +404,12 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 	}
 	st := Statement{Pool: spec.Name, To: to, Total: map[string]float64{}, PayTo: map[string]float64{},
 		TotalETH: map[string]float64{}, PayToETH: map[string]float64{}, Settle: settle}
+	spelled := map[string]string{} // one address is one payout, however its nodes wrote it
+	for _, l := range acc {
+		if k := strings.ToLower(l.Owner); spelled[k] == "" || l.Owner < spelled[k] {
+			spelled[k] = l.Owner
+		}
+	}
 	for _, l := range acc {
 		st.Lines = append(st.Lines, *l)
 		st.Total[l.Status] += l.USD
@@ -411,7 +417,7 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 			st.TotalETH[l.Status] += l.ETH
 		}
 		if l.Status == statusPaid {
-			who := l.Owner
+			who := spelled[strings.ToLower(l.Owner)]
 			if who == "" {
 				who = "node:" + l.Provider
 			}
