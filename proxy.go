@@ -717,7 +717,8 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// holds input at this bound, not at the estimate, so what it is charged
 	// can never pass what it held.
 	// The chat template adds a few tokens per message.
-	inBound := int64(len(body)) + 4096*int64(bytes.Count(body, []byte(`"image`))) + 16*int64(bytes.Count(body, []byte(`"role"`))) + 64
+	plain := plainLetters(body)
+	inBound := int64(len(body)) + 4096*int64(bytes.Count(plain, []byte(`"image`))) + 16*int64(bytes.Count(plain, []byte(`"role"`))) + 64
 	var held int64
 	if paid && g.billing != nil {
 		var worst Price
@@ -917,6 +918,32 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+}
+
+// plainLetters writes the JSON escapes of ASCII letters and "_" in body as the
+// characters themselves, so a key is found however it was spelled.
+func plainLetters(body []byte) []byte {
+	if !bytes.Contains(body, []byte(`\u00`)) {
+		return body
+	}
+	out := make([]byte, 0, len(body))
+	for i := 0; i < len(body); i++ {
+		if body[i] != '\\' || i+1 == len(body) {
+			out = append(out, body[i])
+			continue
+		}
+		if body[i+1] == 'u' && i+6 <= len(body) {
+			c, err := strconv.ParseUint(string(body[i+2:i+6]), 16, 16)
+			if err == nil && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_') {
+				out = append(out, byte(c))
+				i += 5
+				continue
+			}
+		}
+		out = append(out, body[i], body[i+1]) // both, so that `\\u0061` stays text
+		i++
+	}
+	return out
 }
 
 // setMaxTokens rewrites the output limit of a request body (max_tokens, or
