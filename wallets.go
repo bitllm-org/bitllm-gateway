@@ -157,13 +157,19 @@ func (w *Wallets) issue(c walletChain, addr string, staker bool, issued time.Tim
 	crand.Read(raw)
 	k, tok = newKey(raw, owner, "")
 	err = editKeys(w.keysPath, func(kf *keyFile) error {
-		for _, old := range kf.Keys {
-			if !containsStr(owners, old.Owner) {
+		var old *Key
+		for _, x := range kf.Keys {
+			if !containsStr(owners, x.Owner) {
 				continue
 			}
-			if !old.Active() {
+			if !x.Active() {
 				return errStakerBanned
 			}
+			if old == nil || x.Owner == owner && old.Owner != owner { // an address may have two from before: the one of this offer
+				old = x
+			}
+		}
+		if old != nil {
 			if !issued.After(old.Claimed) {
 				return errStakerReplay
 			}

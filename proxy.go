@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -675,9 +676,48 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := "ip:" + g.ipBucket(r)
 	var freeLeft, allowedOut, reserved int64
+	all := cands
 	var why string
 	if freeOK {
 		freeLeft, allowedOut, reserved, why = g.admitFree(k.ID, ip, daily, est, outCap, paid)
+	}
+	// One answer per request: n or best_of would multiply the output past
+	// what the request held and what its limits allow.
+	body = dropFields(body, "n", "best_of")
+	// A paid request holds its worst case against the balance before it
+	// starts (input plus output limit, at the dearest candidate's price),
+	// and its output limit is lowered to what the balance covers, so a key
+	// cannot overdraw and leave the pool paying a partner for it.
+	// Input tokens can be no more than the body's bytes, plus room for
+	// images sent by URL, which cost tokens without bytes. A paid request
+	// holds input at this bound, not at the estimate, so what it is charged
+	// can never pass what it held.
+	// The chat template adds a few tokens per message.
+	plain := plainLetters(body)
+	inBound := int64(len(body)) + 4096*int64(bytes.Count(plain, []byte(`"image`))) + 16*int64(bytes.Count(plain, []byte(`"role"`))) + 64
+	var worst Price
+	var inCost, outAfford int64
+	if paid && g.billing != nil {
+		avail := g.billing.Available(k.ID)
+		var n int
+		n, worst, inCost, outAfford = g.fit(sp, cands, avail, inBound, reserved, outCap)
+		cands = cands[:n]
+		if outAfford < g.cfg.MinFreeOutput {
+			// What is left of the balance is too little. Free tokens may
+			// still do, as they would without any balance.
+			g.unreserve(k.ID, ip, reserved)
+			reserved = 0
+			if freeOK {
+				_, allowedOut, reserved, _ = g.admitFree(k.ID, ip, daily, est, outCap, false)
+			}
+			if reserved == 0 {
+				apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
+					"the balance ($%.4f) does not cover this request (about %d input tokens) at this model's price; prepay: POST /billing/invoice", float64(avail)/1e6, est))
+				return
+			}
+			paid = false
+			cands = slices.DeleteFunc(slices.Clone(all), func(c string) bool { return sp != nil && !sp.Models[c].Free })
+		}
 	}
 	if !paid && reserved == 0 && daily <= 0 {
 		// Nothing resets at midnight for this key, so no 429 and no Retry-After:
@@ -708,53 +748,8 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		defer g.releaseFree()
 		body = setMaxTokens(body, meta.MaxCompl > 0, allowedOut)
 	}
-	// One answer per request: n or best_of would multiply the output past
-	// what the request held and what its limits allow.
-	body = dropFields(body, "n", "best_of")
-	// A paid request holds its worst case against the balance before it
-	// starts (input plus output limit, at the dearest candidate's price),
-	// and its output limit is lowered to what the balance covers, so a key
-	// cannot overdraw and leave the pool paying a partner for it.
-	// Input tokens can be no more than the body's bytes, plus room for
-	// images sent by URL, which cost tokens without bytes. A paid request
-	// holds input at this bound, not at the estimate, so what it is charged
-	// can never pass what it held.
-	// The chat template adds a few tokens per message.
-	plain := plainLetters(body)
-	inBound := int64(len(body)) + 4096*int64(bytes.Count(plain, []byte(`"image`))) + 16*int64(bytes.Count(plain, []byte(`"role"`))) + 64
 	var held int64
 	if paid && g.billing != nil {
-		avail := g.billing.Available(k.ID)
-		var worst Price
-		var inCost, outAfford int64
-		for {
-			worst = Price{}
-			credit, free := reserved, 0 // free: how many candidates in front take free tokens
-			for i, c := range cands {
-				p := g.sellPriceIn(sp, c)
-				worst.In, worst.Out = max(worst.In, p.In), max(worst.Out, p.Out)
-				if sp != nil && !sp.Models[c].Free {
-					credit = 0 // free tokens pay nothing at a partner, so they do not lower the hold
-				} else if free == i {
-					free++
-				}
-			}
-			inCost = int64(float64(max(0, inBound-credit))*worst.In) + 1
-			outAfford = g.cfg.MinFreeOutput * 1000 // unlimited when output is free
-			if worst.Out > 0 {
-				outAfford = int64(float64(avail-inCost) / worst.Out)
-			}
-			if outAfford >= g.cfg.MinFreeOutput || reserved == 0 || free == 0 || free == len(cands) {
-				break
-			}
-			cands = cands[:free] // the balance covers no partner: only the models with free tokens
-		}
-		if outAfford < g.cfg.MinFreeOutput {
-			g.unreserve(k.ID, ip, reserved)
-			apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
-				"the balance ($%.4f) does not cover this request (about %d input tokens) at this model's price; prepay: POST /billing/invoice", float64(avail)/1e6, est))
-			return
-		}
 		if outCap <= 0 || outCap > outAfford {
 			outCap = outAfford
 		}
@@ -1085,6 +1080,42 @@ func dropFields(body []byte, names ...string) []byte {
 // maxDebt: a key that owes more than this (micro-USD) is refused until it
 // prepays. Debt comes only from the one request that ran past the free tokens.
 const maxDebt = 10_000
+
+// fit says how many of cands, from the front, a request may use so that the
+// balance covers it on every one of them, at their dearest price (worst): all if
+// that leaves room for the output it asks for, else fewer fallbacks rather than a
+// shorter answer. inCost is what its input may cost, outAfford the output tokens
+// the rest pays for. reserved free tokens lower it only if every one takes them.
+func (g *Gateway) fit(sp *PoolSpec, cands []string, avail, inBound, reserved, outCap int64) (n int, worst Price, inCost, outAfford int64) {
+	want := outCap
+	if want <= 0 {
+		want = 8192 // no limit asked for: room for an ordinary answer
+	}
+	want = max(want, g.cfg.MinFreeOutput)
+	outAfford = math.MinInt64
+	for i := len(cands); i > 0 && outAfford < want; i-- {
+		var w Price
+		credit := reserved
+		for _, c := range cands[:i] {
+			p := g.sellPriceIn(sp, c)
+			w.In, w.Out = max(w.In, p.In), max(w.Out, p.Out)
+			if sp != nil && !sp.Models[c].Free {
+				credit = 0 // free tokens pay nothing at a partner
+			}
+		}
+		in := int64(float64(max(0, inBound-credit))*w.In) + 1
+		out := max(want, g.cfg.MinFreeOutput*1000) // unlimited when output is free
+		if w.Out > 0 {
+			out = int64(float64(avail-in) / w.Out)
+		} else if avail < in {
+			out = 0
+		}
+		if out > outAfford {
+			n, worst, inCost, outAfford = i, w, in, out
+		}
+	}
+	return n, worst, inCost, outAfford
+}
 
 // admitFree decides, under one lock, how many free tokens a request may use
 // and reserves them, so that parallel requests cannot spend the same

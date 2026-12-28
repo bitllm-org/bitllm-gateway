@@ -113,12 +113,15 @@ func nodeID(pub ed25519.PublicKey) string {
 // ---- offers ----
 
 type Offer struct {
-	Node     string `json:"node"`
-	Model    string `json:"model"` // the model's name on the network
-	Price    Price  `json:"price_usd_per_m"`
-	Brand    string `json:"brand,omitempty"`
-	Weights  string `json:"weights"`          // public Hugging Face repo of the exact weights served, org/name@revision
-	PayTo    string `json:"pay_to,omitempty"` // EVM address paid in USDC (and ETH, for work buyers paid in ETH) for all of this node's work; empty = the one given before, else the node's linked account
+	Node    string `json:"node"`
+	Model   string `json:"model"` // the model's name on the network
+	Price   Price  `json:"price_usd_per_m"`
+	Brand   string `json:"brand,omitempty"`
+	Weights string `json:"weights"`          // public Hugging Face repo of the exact weights served, org/name@revision
+	PayTo   string `json:"pay_to,omitempty"` // EVM address paid in USDC (and ETH, for work buyers paid in ETH) for all of this node's work; empty = the one given before, else the node's linked account
+	// PayToTS is when the node named PayTo, set by the book: an address taken
+	// over from an earlier offer is no newer than that offer.
+	PayToTS  int64  `json:"pay_to_ts,omitempty"`
 	Withdraw bool   `json:"withdraw,omitempty"`
 	TS       int64  `json:"ts"`
 	Sig      string `json:"sig"` // base64 Ed25519 signature by the node key over Message()
@@ -271,21 +274,34 @@ func (ob *OfferBook) List() []*Offer {
 	return out
 }
 
-// PayTo maps a node to the address its newest offer naming one gave.
+// PayTo maps a node to the address it named last.
 func (ob *OfferBook) PayTo() map[string]string {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
-	return ob.payToLocked()
-}
-
-func (ob *OfferBook) payToLocked() map[string]string {
-	to, at := map[string]string{}, map[string]int64{}
+	to := map[string]string{}
 	for _, o := range ob.m {
-		if o.PayTo != "" && (o.TS > at[o.Node] || o.TS == at[o.Node] && o.PayTo > to[o.Node]) {
-			to[o.Node], at[o.Node] = o.PayTo, o.TS
+		if a, _ := ob.payToLocked(o.Node); a != "" {
+			to[o.Node] = a
 		}
 	}
 	return to
+}
+
+// payToLocked is the address node named last, and when.
+func (ob *OfferBook) payToLocked(node string) (addr string, at int64) {
+	for _, o := range ob.m {
+		if o.Node != node || o.PayTo == "" {
+			continue
+		}
+		ts := o.PayToTS
+		if ts == 0 { // stored before this was kept
+			ts = o.TS
+		}
+		if ts > at || ts == at && o.PayTo > addr {
+			addr, at = o.PayTo, ts
+		}
+	}
+	return addr, at
 }
 
 // All also has withdrawn offers: work done before the withdrawal is still
@@ -358,15 +374,16 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 	if old != nil && old.TS >= o.TS {
 		return errors.New("a newer offer from this node for this model is already in place")
 	}
+	o.PayToTS = o.TS
 	if o.PayTo == "" { // the address this node named last, for whatever model
-		o.PayTo = ob.payToLocked()[o.Node]
+		o.PayTo, o.PayToTS = ob.payToLocked(o.Node)
 	}
 	switch {
 	case !o.Withdraw:
 		ob.m[name] = o
 	case old != nil: // keep its terms: earlier work is still owed
 		gone := *old
-		gone.Withdraw, gone.TS, gone.PayTo = true, o.TS, o.PayTo
+		gone.Withdraw, gone.TS, gone.PayTo, gone.PayToTS = true, o.TS, o.PayTo, o.PayToTS
 		ob.m[name] = &gone
 	}
 	list := make([]*Offer, 0, len(ob.m))
