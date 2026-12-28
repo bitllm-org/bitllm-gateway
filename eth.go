@@ -400,8 +400,8 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		}
 		b.st.Seen[id], b.st.SeenBlock[id] = true, blk
 		at := r.at
-		if at.IsZero() {
-			at = now
+		if at.IsZero() { // confirmed in a later round: when it was first seen
+			at = r.since
 		}
 		if new(big.Int).Mod(wei, big.NewInt(1e9)).Sign() != 0 { // invoices are whole gwei; this one is not
 			b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Currency: curETH, Tx: r.t.Hash, From: strings.ToLower(r.t.From), Units: gwei.Int64(), At: at})

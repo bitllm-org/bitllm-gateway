@@ -240,6 +240,7 @@ type pendingLog struct {
 const (
 	invoiceTTL     = 2 * time.Hour
 	invoiceGrace   = 48 * time.Hour // a payment that arrives late still counts
+	invoiceKeep    = 25 * time.Hour // past the grace, for a transfer sent in time that the watcher credits late (the second RPC has 24 h to confirm)
 	maxOpenPerKey  = 3              // unpaid, until 2 h + 48 h after they were made
 	maxOpenInvoice = 100_000        // a memory guard only: tails are unique per amount, so a crowd of free keys (3 open each) cannot fill it
 	minUnits       = 500_000        // transfers under $0.50 are ignored and leave no record (dust)
@@ -448,12 +449,15 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 		if inv.PaidTx != "" {
 			continue
 		}
+		if inv.Chain == chain && inv.Currency == currency {
+			taken[inv.Units] = true
+		}
+		if inv.over(now) {
+			continue
+		}
 		open++
 		if inv.Key == key { // through the grace too: an expired invoice still holds its amount
 			mine++
-		}
-		if inv.Chain == chain && inv.Currency == currency {
-			taken[inv.Units] = true
 		}
 	}
 	if b.MaxBalance > 0 && !priced && b.holdsETHLocked(key) {
@@ -462,7 +466,7 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 	if b.MaxBalance > 0 {
 		pending := int64(0)
 		for _, inv := range b.st.Invoices {
-			if inv.Key == key && inv.PaidTx == "" {
+			if inv.Key == key && inv.PaidTx == "" && !inv.over(now) {
 				pending += worth(inv)
 			}
 		}
@@ -509,12 +513,17 @@ func (b *Billing) holdsETHLocked(key string) bool {
 	return false
 }
 
-// pruneLocked drops unpaid invoices past their grace, which also frees their
-// amounts for reuse, and paid ones older than 90 days.
+// over: a transfer sent now no longer pays the invoice.
+func (inv *Invoice) over(now time.Time) bool { return !now.Before(inv.Expires.Add(invoiceGrace)) }
+
+// pruneLocked drops unpaid invoices some time past their grace, which also
+// frees their amounts for reuse, and paid ones older than 90 days. The grace
+// goes by block time and the watcher sees a block later, so an invoice stays
+// until a transfer sent within the grace must have been credited.
 func (b *Billing) pruneLocked(now time.Time) {
 	kept := b.st.Invoices[:0]
 	for _, inv := range b.st.Invoices {
-		if inv.PaidTx == "" && now.After(inv.Expires.Add(invoiceGrace)) {
+		if inv.PaidTx == "" && now.After(inv.Expires.Add(invoiceGrace+invoiceKeep)) {
 			continue
 		}
 		if inv.PaidTx != "" && now.Sub(inv.PaidAt) > 90*24*time.Hour {
@@ -531,7 +540,7 @@ func (b *Billing) fee(units int64) int64 { return int64(float64(units)*b.TopupFe
 // credit matches one incoming transfer to an open invoice. Called with b.mu held.
 func (b *Billing) creditLocked(chain, currency, tx, from string, units int64, at time.Time) {
 	for _, inv := range b.st.Invoices {
-		if inv.Chain == chain && inv.Currency == currency && inv.PaidTx == "" && inv.Units == units && at.Before(inv.Expires.Add(invoiceGrace)) &&
+		if inv.Chain == chain && inv.Currency == currency && inv.PaidTx == "" && inv.Units == units && !inv.over(at) &&
 			!at.Before(inv.Created.Add(-5*time.Minute)) { // a transfer older than the invoice is not its payment
 			inv.PaidTx, inv.PaidAt = tx, at
 			inv.Fee = int64(float64(units)*inv.FeeRate + 0.5)
@@ -989,7 +998,7 @@ func (g *Gateway) serveBilling(w http.ResponseWriter, r *http.Request) {
 		open := []map[string]any{}
 		now := b.now()
 		for _, inv := range b.st.Invoices {
-			if inv.Key == k.ID && (inv.PaidTx != "" || now.Before(inv.Expires.Add(invoiceGrace))) {
+			if inv.Key == k.ID && (inv.PaidTx != "" || !inv.over(now)) {
 				v := b.invoiceView(*inv)
 				delete(v, "note")
 				open = append(open, v)

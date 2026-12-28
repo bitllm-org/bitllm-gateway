@@ -244,7 +244,7 @@ func TestInvoiceLimitsAndRounding(t *testing.T) {
 		t.Fatalf("other key: %v", err)
 	}
 	// expired past the grace: pruned, its amount free again
-	b.now = func() time.Time { return time.Now().Add(invoiceTTL + invoiceGrace + time.Hour) }
+	b.now = func() time.Time { return time.Now().Add(invoiceTTL + invoiceGrace + invoiceKeep + time.Hour) }
 	if _, err := b.NewInvoice("k1", "base", 5, ""); err != nil {
 		t.Fatalf("after expiry: %v", err)
 	}
