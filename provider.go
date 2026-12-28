@@ -181,6 +181,12 @@ func brandKey(b string) string {
 	return sb.String()
 }
 
+// validBrand: ASCII only, so that no two brands look the same to a buyer but
+// not to brandKey; a brand of signs alone has no key.
+func validBrand(b string) bool {
+	return b == "" || brandKey(b) != "" && strings.IndexFunc(b, func(r rune) bool { return r < ' ' || r > '~' }) < 0
+}
+
 // brandTakenLocked: buyers pin providers by brand (provider.only / order /
 // ignore), so a node must not offer under a brand another node already uses,
 // or under the pool's own name. TEE models are the exception: a tee/ request
@@ -267,9 +273,15 @@ func (ob *OfferBook) List() []*Offer {
 
 // PayTo maps a node to the address its newest offer naming one gave.
 func (ob *OfferBook) PayTo() map[string]string {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	return ob.payToLocked()
+}
+
+func (ob *OfferBook) payToLocked() map[string]string {
 	to, at := map[string]string{}, map[string]int64{}
-	for _, o := range ob.All() {
-		if o.PayTo != "" && o.TS >= at[o.Node] {
+	for _, o := range ob.m {
+		if o.PayTo != "" && (o.TS > at[o.Node] || o.TS == at[o.Node] && o.PayTo > to[o.Node]) {
 			to[o.Node], at[o.Node] = o.PayTo, o.TS
 		}
 	}
@@ -303,6 +315,9 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 	}
 	if o.Model == "" || len(o.Model) > 200 || len(o.Brand) > 60 || strings.ContainsAny(o.Model+o.Brand, "\n\x00@") {
 		return errors.New("bad model or brand name")
+	}
+	if !o.Withdraw && !validBrand(o.Brand) {
+		return errors.New("a brand is written in ASCII, with at least one letter or digit")
 	}
 	if o.PayTo != "" && !validPayTo(o.PayTo) {
 		return errors.New("pay_to must be a 0x... EVM address that can receive USDC and ETH on Ethereum mainnet")
@@ -343,8 +358,8 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 	if old != nil && old.TS >= o.TS {
 		return errors.New("a newer offer from this node for this model is already in place")
 	}
-	if old != nil && o.PayTo == "" {
-		o.PayTo = old.PayTo
+	if o.PayTo == "" { // the address this node named last, for whatever model
+		o.PayTo = ob.payToLocked()[o.Node]
 	}
 	switch {
 	case !o.Withdraw:

@@ -114,5 +114,5 @@ done. At most 20 reports per node per day.
 
 ## What the pool sees
 
-The gateway sees request text and logs only metadata; an abuse check reads requests to the pool's own model that run on free tokens. Buyers see your brand, not your node id.
+The gateway sees request text and logs only metadata; an abuse check reads requests to the pool's own model that run on free tokens. Buyers see your brand, not your node id; a brand is written in ASCII.
 You see requests from the pool's node, not who the buyer is.
