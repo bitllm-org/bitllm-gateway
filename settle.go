@@ -688,18 +688,16 @@ func settleCmd(args []string) error {
 		}
 	}
 	c.chain = ch
-	if !c.dryRun {
-		if ok, why := c.gasOK(); !ok {
-			logger.Warn("settle: sending nothing", "why", why)
-			c.dryRun = true
-		}
-	}
-	if *refunds {
+	if *refunds { // each looks at the gas on its own chain
 		if err := settleRefunds(c); err != nil {
 			return err
 		}
 	}
 	if *payouts {
+		if ok, why := c.gasOK(); !ok && !c.dryRun {
+			logger.Warn("settle: paying nobody", "why", why)
+			c.dryRun = true
+		}
 		return settlePayouts(c, time.Now().UTC().Truncate(24*time.Hour))
 	}
 	return nil

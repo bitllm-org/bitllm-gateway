@@ -301,7 +301,10 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 			break
 		}
 		ts, _ := hexU(blk.Timestamp)
-		at := time.Unix(int64(ts), 0)
+		var at time.Time // zero: not known
+		if ts > 0 {
+			at = time.Unix(int64(ts), 0)
+		}
 		for _, t := range blk.Transactions {
 			if strings.EqualFold(t.To, b.address) && !strings.EqualFold(t.From, b.address) { // not the pool to itself
 				got = append(got, found{t: t, at: at})
@@ -354,7 +357,8 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 	}
 	type checked struct {
 		found
-		ok bool
+		ok     bool
+		noTime bool // confirmed, only its block's time is not known: it waits as long as it takes
 	}
 	var res []checked
 	for _, f := range got {
@@ -362,7 +366,8 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		if !ok || v.Cmp(big.NewInt(minGwei*1e9)) < 0 || v.Cmp(new(big.Int).Mul(big.NewInt(maxUnits), big.NewInt(1e9))) > 0 {
 			continue
 		}
-		res = append(res, checked{f, !f.at.IsZero() && b.ethConfirmed(ctx, c, f.t)})
+		real, timed := b.ethConfirmed(ctx, c, f.t), !f.at.IsZero()
+		res = append(res, checked{f, real && timed, real && !timed})
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -393,7 +398,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 			if since.IsZero() {
 				since = now
 			}
-			if now.Sub(since) > 24*time.Hour {
+			if now.Sub(since) > 24*time.Hour && !r.noTime {
 				b.st.Seen[id], b.st.SeenBlock[id] = true, blk
 				b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Currency: curETH, Tx: r.t.Hash, From: "unconfirmed by " + c.VerifyRPC, Units: gwei.Int64(), At: now})
 				logger.Warn("ETH transfer never confirmed by the second RPC", "tx", r.t.Hash)

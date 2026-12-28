@@ -500,13 +500,13 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 	return nil, fmt.Errorf("too many open invoices for this amount, pick another amount")
 }
 
-// holdsETHLocked: the key has ETH, or an unpaid ETH invoice.
+// holdsETHLocked: the key has ETH, or an unpaid ETH invoice it can still pay.
 func (b *Billing) holdsETHLocked(key string) bool {
 	if b.st.ETH[key] > 0 {
 		return true
 	}
 	for _, inv := range b.st.Invoices {
-		if inv.Key == key && inv.PaidTx == "" && inv.Currency == curETH {
+		if inv.Key == key && inv.PaidTx == "" && inv.Currency == curETH && !inv.over(b.now()) {
 			return true
 		}
 	}
@@ -778,11 +778,13 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 		}
 	}
 	// Without the block's time a payment cannot be matched: it waits, as an
-	// unconfirmed one does.
+	// unconfirmed one does, but for as long as it takes: it is a real payment.
 	ok = nil
+	noTime := map[string]bool{}
 	for _, l := range logs {
 		if blk, _ := hexU(l.BlockNumber); times[blk].IsZero() {
 			unconfirmed = append(unconfirmed, l)
+			noTime[l.TxHash+":"+l.LogIndex] = true
 		} else {
 			ok = append(ok, l)
 		}
@@ -811,7 +813,7 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 		if !ok {
 			first = now
 		}
-		if now.Sub(first) > 24*time.Hour {
+		if now.Sub(first) > 24*time.Hour && !noTime[l.TxHash+":"+l.LogIndex] {
 			// Never confirmed: a person decides (admin/unmatched shows it).
 			b.st.Seen[id] = true
 			blk, _ := hexU(l.BlockNumber)
