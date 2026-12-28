@@ -127,6 +127,9 @@ func (c *settleCfg) poolOwn(chain ChainCfg) (usdc, gwei int64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	if chain.EthUSDFeed == "" {
+		be = 0 // ETH is taken, held and given back only where there is a price for it
+	}
 	return wu - bu, we - be, nil
 }
 
