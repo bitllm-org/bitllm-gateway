@@ -588,6 +588,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if paid { // a slow upload later: the balance may have been refunded or spent
+		paid = g.billing.Balance(k.ID) > 0
+	}
 	var meta struct {
 		Model     string        `json:"model"`
 		Stream    bool          `json:"stream"`
