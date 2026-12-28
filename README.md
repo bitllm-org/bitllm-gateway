@@ -237,7 +237,8 @@ with `-chains`) to that one address, and keeps a prepaid balance per key in `bil
   ETH/USD price, in whole 0.0001 ETH plus a unique tail of 10-gwei steps; paid, it is credited as ETH.
   Before a paid request starts it holds its worst case against the balance, in one locked step: input
   at the body's size in bytes (a token is at least a byte), output at its `max_tokens`, lowered to what
-  the balance covers. The serving node reports usage, so the gateway holds it to those bounds and
+  the balance covers, less the free tokens reserved for it. When several providers may answer, each gets
+  its own output limit and one the balance does not cover is not tried. The serving node reports usage, so the gateway holds it to those bounds and
   never charges past the hold; a provider is paid at most what the buyer was charged. `n` and
   `best_of` are dropped. Parallel requests that the balance does not cover get 402.
   Prices stay in USD per million tokens: a request is paid from USDC first, then from ETH at the feed's
@@ -259,8 +260,8 @@ with `-chains`) to that one address, and keeps a prepaid balance per key in `bil
   20 (Base) confirmations, and rescans an overlap below its cursor every round, so an RPC node that
   lags once cannot lose a payment. A second RPC run by someone else must show the same transfer. It reads logs only; the gateway holds no private key.
 - Free tokens come first, counted per key, per client address (IPv6 by /48) and for all keys
-  together (`-free-pool`). A request reserves its estimated input and output limit before it
-  starts; a free request's `max_tokens` is lowered to what is left. Past them, a
+  together (`-free-pool`). A request reserves its input (estimated; for a key with a balance, at the bound above) and output
+  limit before it starts; a free request's `max_tokens` is lowered to what is left. Past them, a
   key with a positive balance keeps going, gets `-paid-concurrent` slots and pays `-price-in`,
   `-price-cached`, `-price-out` per million tokens. A key owing more than a cent is refused until
   it prepays. A stream the client cuts is still charged for what it
