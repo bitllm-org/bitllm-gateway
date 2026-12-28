@@ -90,15 +90,14 @@ type Authenticator interface {
 
 // KeyStore keeps keys in a JSON file. The admin CLI (and later the sign-up
 // flow) writes it under an flock with an atomic rename; the server only
-// reads it and reloads it when its mtime or size changes, so a revoke takes
+// reads it and reloads it when it is replaced, so a revoke takes
 // effect within a second without a restart.
 type KeyStore struct {
 	path string
 
 	mu      sync.Mutex
 	byHash  map[string]*Key
-	modTime time.Time
-	size    int64
+	file    os.FileInfo // what byHash was read from
 	checked time.Time
 }
 
@@ -114,13 +113,14 @@ func (s *KeyStore) reload(force bool) error {
 	st, err := os.Stat(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		s.byHash = map[string]*Key{}
-		s.modTime, s.size = time.Time{}, 0
+		s.file = nil
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if !force && st.ModTime().Equal(s.modTime) && st.Size() == s.size {
+	// Every write is a new file, also when it has the time and size of the last.
+	if !force && s.file != nil && os.SameFile(st, s.file) && st.ModTime().Equal(s.file.ModTime()) && st.Size() == s.file.Size() {
 		return nil
 	}
 	kf, err := readKeyFile(s.path)
@@ -131,7 +131,7 @@ func (s *KeyStore) reload(force bool) error {
 	for _, k := range kf.Keys {
 		m[k.Hash] = k
 	}
-	s.byHash, s.modTime, s.size = m, st.ModTime(), st.Size()
+	s.byHash, s.file = m, st
 	return nil
 }
 
