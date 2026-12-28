@@ -346,7 +346,11 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		if len(p.Log.Topics) == 3 {
 			t.Bal0, t.Bal1 = p.Log.Topics[1], p.Log.Topics[2]
 		}
-		got = append(got, found{t: t, since: p.Since})
+		f := found{t: t, since: p.Since}
+		if n, err := hexU(t.BlockNumber); err == nil {
+			f.at = b.blockTime(ctx, c, n)
+		}
+		got = append(got, f)
 	}
 	type checked struct {
 		found
@@ -358,7 +362,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		if !ok || v.Cmp(big.NewInt(minGwei*1e9)) < 0 || v.Cmp(new(big.Int).Mul(big.NewInt(maxUnits), big.NewInt(1e9))) > 0 {
 			continue
 		}
-		res = append(res, checked{f, b.ethConfirmed(ctx, c, f.t)})
+		res = append(res, checked{f, !f.at.IsZero() && b.ethConfirmed(ctx, c, f.t)})
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -400,9 +404,6 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		}
 		b.st.Seen[id], b.st.SeenBlock[id] = true, blk
 		at := r.at
-		if at.IsZero() { // confirmed in a later round: when it was first seen
-			at = r.since
-		}
 		if new(big.Int).Mod(wei, big.NewInt(1e9)).Sign() != 0 { // invoices are whole gwei; this one is not
 			b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Currency: curETH, Tx: r.t.Hash, From: strings.ToLower(r.t.From), Units: gwei.Int64(), At: at})
 			logger.Warn("ETH payment without invoice", "eth", fmtETH(gwei.Int64()), "tx", r.t.Hash)

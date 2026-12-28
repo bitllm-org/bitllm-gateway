@@ -777,6 +777,17 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 			times[blk] = b.blockTime(ctx, c, blk)
 		}
 	}
+	// Without the block's time a payment cannot be matched: it waits, as an
+	// unconfirmed one does.
+	ok = nil
+	for _, l := range logs {
+		if blk, _ := hexU(l.BlockNumber); times[blk].IsZero() {
+			unconfirmed = append(unconfirmed, l)
+		} else {
+			ok = append(ok, l)
+		}
+	}
+	logs = ok
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err != nil {
@@ -828,9 +839,6 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 		}
 		b.st.Seen[id], b.st.SeenBlock[id] = true, blk
 		at := times[blk]
-		if at.IsZero() {
-			at = b.now()
-		}
 		fromAddr := "0x" + l.Topics[1][len(l.Topics[1])-40:]
 		b.creditLocked(c.Name, "", l.TxHash, fromAddr, v.Int64(), at)
 		changed = true
@@ -898,7 +906,7 @@ func (b *Billing) blockTime(ctx context.Context, c ChainCfg, blk uint64) time.Ti
 		return time.Time{}
 	}
 	ts, err := hexU(h.Timestamp)
-	if err != nil {
+	if err != nil || ts == 0 {
 		return time.Time{}
 	}
 	return time.Unix(int64(ts), 0)
