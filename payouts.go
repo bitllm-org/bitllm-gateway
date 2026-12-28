@@ -331,6 +331,9 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 		default:
 			k.lane = ms.lane(w)
 			st := audits[pm]
+			if ok && ms.NetModel != "" { // an offer is listed as model@node; the node that checks it knows the model
+				st = audits[w.Provider+"\x00"+ms.NetModel]
+			}
 			if ok && ms.Verify == "time" && st != "fail" {
 				st = "pass" // paid on time alone; the holdback below still applies
 			}
