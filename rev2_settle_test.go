@@ -10,6 +10,7 @@ import (
 
 // No gas on ethereum: a refund on base still goes out, and nobody is paid on ethereum.
 func TestReview2SettleRefundsWithoutPayoutGas(t *testing.T) {
+	bothShowPaid(t)
 	c, sent := settleFixture(t)
 	_ = sent
 	b, _ := newTestBilling(t, c.data)

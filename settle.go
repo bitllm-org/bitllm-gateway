@@ -38,6 +38,7 @@ type settleCfg struct {
 	skip                                    map[string]bool                                                                // owner addresses paid to themselves: settled, not sent
 	sendFn                                  func(chain ChainCfg, addr string, units int64, eth bool) (string, bool, error) // tests replace it
 	walletFn                                func(chain ChainCfg) (usdc, gwei int64, err error)                             // tests replace it
+	onSign                                  func(tx string) error                                                          // told the hash before a transfer goes out; an error stops it
 	gasFn                                   func(chain ChainCfg) (gwei float64, err error)                                 // tests replace it
 }
 
@@ -335,6 +336,11 @@ func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx
 	if err != nil || !strings.HasPrefix(tx, "0x") || len(tx) != 66 {
 		return "", false, fmt.Errorf("cast keccak: %v", err) // nothing sent
 	}
+	if c.onSign != nil {
+		if err := c.onSign(tx); err != nil {
+			return "", false, fmt.Errorf("cannot note the transfer: %w", err) // nothing sent
+		}
+	}
 	stderr.Reset()
 	pub := exec.Command(c.cast, "publish", raw, "--rpc-url", chain.RPC, "--async")
 	pub.Stderr = &stderr
@@ -350,8 +356,23 @@ func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx
 	if !okStatus(string(st)) {
 		return tx, true, fmt.Errorf("transfer %s failed on chain (status %s)", tx, strings.TrimSpace(string(st)))
 	}
-	return tx, true, nil
+	// Mined, so the next transfer can go out. It counts as paid once the
+	// second RPC shows it too; if that takes longer, a later run finds it.
+	for rpc, end := ownRPC(), time.Now().Add(confirmWait); ; time.Sleep(min(confirmWait, 5*time.Second)) {
+		if err = paidOnChain(rpc, chain, tx); err == nil {
+			return tx, true, nil
+		}
+		if time.Now().After(end) {
+			return tx, true, fmt.Errorf("sent %s, not confirmed by both RPCs yet: %v", tx, err)
+		}
+	}
 }
+
+// confirmWait: how long a run waits for a mined transfer to be confirmed.
+var confirmWait = 4 * time.Minute
+
+// payoutsWait: how long a payout run waits for another holder of its lock.
+var payoutsWait = 2 * time.Minute
 
 func (c *settleCfg) transfer(chain ChainCfg, addr string, units int64, eth bool) (string, bool, error) {
 	if c.sendFn != nil {
@@ -403,21 +424,17 @@ func (c *settleCfg) gasNeedGwei(chain ChainCfg) int64 {
 // journal has more than "failed" for them) but are in no ledger run, as
 // address (with ":eth" for ETH) -> tx. A crash between sending and writing
 // the ledger leaves one; paying that address again would pay it twice.
-func unrecordedPayouts(j map[string]journalEntry, ledger *Ledger, to time.Time) map[string]string {
-	recorded := map[string]bool{}
-	for _, r := range ledger.Runs {
-		for _, tx := range r.Txs {
-			recorded[strings.ToLower(tx)] = true
-		}
-		for _, tx := range r.TxsETH {
-			recorded[strings.ToLower(tx)] = true
-		}
-	}
+// One in settle-owed.json is left out: heldBack holds just the work it is for.
+func unrecordedPayouts(j map[string]journalEntry, ledger *Ledger, owed map[string]owedPayout, to time.Time) map[string]string {
+	recorded := ledger.txs()
 	today := to.Format(time.DateOnly) + ":"
 	out := map[string]string{}
 	for k, e := range j {
 		id, isPayout := strings.CutPrefix(k, "payout:")
 		if !isPayout || e.Stage == "failed" || strings.HasPrefix(id, today) || (e.Tx != "" && recorded[strings.ToLower(e.Tx)]) {
+			continue
+		}
+		if _, ok := noted(owed, e); ok {
 			continue
 		}
 		_, rest, _ := strings.Cut(id, ":") // date:addr[:eth]
@@ -483,6 +500,9 @@ func settleRefunds(c *settleCfg) error {
 			logger.Warn("refund changed since this run began, not sent", "id", rf.ID)
 			continue
 		}
+		c.onSign = func(tx string) error {
+			return appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
+		}
 		tx, out, err := c.transfer(chain, rf.Address, rf.Units, rf.Currency == curETH)
 		if !out {
 			appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, Stage: "failed", At: time.Now().UTC()})
@@ -490,7 +510,9 @@ func settleRefunds(c *settleCfg) error {
 			continue
 		}
 		if err != nil {
-			appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
+			if c.sendFn != nil { // send has noted it itself
+				c.onSign(tx)
+			}
 			logger.Error("refund sent, result unknown", "id", rf.ID, "tx", tx, "err", err)
 			continue
 		}
@@ -503,13 +525,9 @@ func settleRefunds(c *settleCfg) error {
 	return nil
 }
 
-// mined: a transaction succeeded on chain.
+// mined: both RPCs show that a transaction succeeded.
 func (c *settleCfg) mined(chain ChainCfg, tx string) bool {
-	if tx == "" || c.sendFn != nil {
-		return false
-	}
-	out, err := exec.Command(c.cast, "receipt", tx, "status", "--rpc-url", chain.RPC).Output()
-	return err == nil && okStatus(string(out))
+	return c.sendFn == nil && paidOnChain(ownRPC(), chain, tx) == nil
 }
 
 // okStatus reads a receipt status as cast prints it ("true", "1" or "0x1").
@@ -533,10 +551,18 @@ func chainByName(name string) (ChainCfg, bool) {
 // amounts stay unsettled and carry over.
 func settlePayouts(c *settleCfg, to time.Time) error {
 	unlock, err := lockPayouts(c.data)
+	for end := time.Now().Add(payoutsWait); err != nil && time.Now().Before(end); unlock, err = lockPayouts(c.data) {
+		time.Sleep(200 * time.Millisecond) // the hourly run holds it for a moment
+	}
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if !c.dryRun {
+		if err := c.recordPayouts(); err != nil {
+			return err
+		}
+	}
 	st, ledger, ledgerPath, err := prepareStatement(c.data, c.specPath, c.node, to)
 	if err != nil {
 		return err
@@ -547,7 +573,14 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 	}
 	run := LedgerRun{At: time.Now().UTC(), To: to, PayTo: map[string]float64{}, Chain: c.chain.Name, Txs: map[string]string{}}
 	paidOwner := map[string]bool{}
-	unsettled := unrecordedPayouts(j, ledger, to)
+	owedNow, err := readOwed(c.data)
+	if err != nil {
+		return err
+	}
+	unsettled := unrecordedPayouts(j, ledger, owedNow, to)
+	held := c.heldBack(j, ledger, owedNow, st)
+	st.without(held)
+	recorded := ledger.txs()
 	var ownUSDC, ownGwei int64
 	if !c.dryRun {
 		if ownUSDC, ownGwei, err = c.poolOwn(c.chain); err != nil {
@@ -576,6 +609,10 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 			continue
 		}
 		if e, seen := j["payout:"+id]; seen && e.Stage != "failed" {
+			if _, ok := noted(owedNow, e); ok || e.Tx != "" && recorded[strings.ToLower(e.Tx)] {
+				logger.Warn("payout waits for the next run: one for other work went to this address today", "currency", "usdc")
+				continue
+			}
 			if e.Units != units {
 				// A rerun the same day with a different statement: what went
 				// out is not what is owed now. Marking it settled would drop
@@ -598,10 +635,21 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 			logger.Error("payout waits: the pool wallet's USDC beyond buyers' balances does not cover it", "to", who, "usd", usd, "own_usd", float64(ownUSDC)/1e6)
 			continue
 		}
+		note := owedPayout{Who: who, Amount: usd, To: to, Chain: c.chain.Name, Settle: covers(st, held, addr, false)}
+		if err := c.noteOwed(id, note); err != nil {
+			return err
+		}
 		if err := appendJournal(c.data, journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Chain: c.chain.Name, Stage: "intent", At: time.Now().UTC()}); err != nil {
 			return err
 		}
 		ownUSDC -= units
+		c.onSign = func(tx string) error {
+			note.Tx = tx
+			if err := c.noteOwed(id, note); err != nil {
+				return err
+			}
+			return appendJournal(c.data, journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Chain: c.chain.Name, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
+		}
 		tx, out, err := c.transfer(c.chain, addr, units, false)
 		if !out {
 			appendJournal(c.data, journalEntry{Kind: "payout", ID: id, Stage: "failed", At: time.Now().UTC()})
@@ -609,7 +657,9 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 			continue
 		}
 		if err != nil {
-			appendJournal(c.data, journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Chain: c.chain.Name, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
+			if c.sendFn != nil {
+				c.onSign(tx)
+			}
 			logger.Error("payout sent, result unknown", "to", who, "tx", tx, "err", err)
 			continue
 		}
@@ -617,7 +667,7 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 		paidOwner[addr], run.PayTo[who], run.Txs[who] = true, usd, tx
 		logger.Info("payout sent", "to", who, "usd", usd, "tx", tx)
 	}
-	paidETH := c.payETH(st, to, j, &run, unsettled, ownGwei)
+	paidETH := c.payETH(st, to, j, &run, unsettled, held, owedNow, recorded, ownGwei)
 	if c.dryRun {
 		return nil
 	}
@@ -638,6 +688,9 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 	}
 	for pm, t := range st.Settle {
 		provider, _, _ := strings.Cut(pm, "\x00")
+		if held[settledProvider(pm)] {
+			continue
+		}
 		if strings.HasSuffix(pm, ethSuffix) {
 			if owedETH[provider] && !paidETH[owner[provider]] {
 				continue
@@ -689,6 +742,14 @@ func settleCmd(args []string) error {
 	}
 	c.chain = ch
 	if *refunds { // each looks at the gas on its own chain
+		if !c.dryRun {
+			if unlock, err := lockPayouts(c.data); err == nil {
+				if err := c.recordPayouts(); err != nil {
+					logger.Error("payouts not written into the ledger", "err", err)
+				}
+				unlock()
+			}
+		}
 		if err := settleRefunds(c); err != nil {
 			return err
 		}
@@ -723,7 +784,7 @@ func (g *Gateway) servePayouts(w http.ResponseWriter, r *http.Request) {
 // payETH pays the ETH part of a statement, as settlePayouts pays the USDC
 // part, with its own journal entries (id ...:eth). It returns the owners
 // whose ETH reached them, or who are the pool itself.
-func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry, run *LedgerRun, unsettled map[string]string, own int64) map[string]bool {
+func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry, run *LedgerRun, unsettled map[string]string, held map[string]bool, owedNow map[string]owedPayout, recorded map[string]bool, own int64) map[string]bool {
 	paid := map[string]bool{}
 	for who, eth := range st.PayToETH {
 		addr := strings.ToLower(who)
@@ -752,6 +813,10 @@ func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry
 			run.PayToETH[who], run.TxsETH[who] = eth, tx
 		}
 		if e, seen := j["payout:"+id]; seen && e.Stage != "failed" {
+			if _, ok := noted(owedNow, e); ok || e.Tx != "" && recorded[strings.ToLower(e.Tx)] {
+				logger.Warn("payout waits for the next run: one for other work went to this address today", "currency", "eth")
+				continue
+			}
 			if e.Units != units {
 				logger.Error("ETH payout already made today for another amount; a person must reconcile", "to", who, "sent_gwei", e.Units, "owed_gwei", units, "tx", e.Tx)
 				continue
@@ -774,17 +839,31 @@ func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry
 			logger.Error("ETH payout waits: the pool wallet's ETH beyond buyers' balances and gas does not cover it", "to", who, "eth", eth, "own_eth", float64(own)/1e9)
 			continue
 		}
+		note := owedPayout{Who: who, Amount: eth, To: to, Chain: c.chain.Name, Settle: covers(st, held, addr, true)}
+		if err := c.noteOwed(id, note); err != nil {
+			logger.Error("ETH payout waits: cannot note what it is for", "err", err)
+			continue
+		}
 		if appendJournal(c.data, entry("intent", "")) != nil {
 			continue
 		}
 		own -= units
+		c.onSign = func(tx string) error {
+			note.Tx = tx
+			if err := c.noteOwed(id, note); err != nil {
+				return err
+			}
+			return appendJournal(c.data, entry("broadcast", tx))
+		}
 		tx, out, err := c.transfer(c.chain, addr, units, true)
 		switch {
 		case !out:
 			appendJournal(c.data, journalEntry{Kind: "payout", ID: id, Stage: "failed", At: time.Now().UTC()})
 			logger.Error("ETH payout not sent, will retry", "to", who, "err", err)
 		case err != nil:
-			appendJournal(c.data, entry("broadcast", tx))
+			if c.sendFn != nil {
+				c.onSign(tx)
+			}
 			logger.Error("ETH payout sent, result unknown", "to", who, "tx", tx, "err", err)
 		default:
 			appendJournal(c.data, entry("sent", tx))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,18 +27,18 @@ import (
 // rpcFunc is Billing.rpc.
 type rpcFunc func(ctx context.Context, url, method string, params any, out any) error
 
-// failedOnChain is nil only when a transaction certainly failed: both of the
-// chain's RPCs show its receipt with status 0, in the same block, and both
-// call that block final. No receipt, an error, a transaction that was replaced
-// or still waits all mean "not known".
-func failedOnChain(rpc rpcFunc, c ChainCfg, tx string) error {
+// onChain is nil only when both of the chain's RPCs show a transaction's
+// receipt with this status, in the same block, deep enough on both: the
+// chain's Confirmations, or the final block. No receipt, an error, a
+// transaction that was replaced or still waits all mean "not known".
+func onChain(rpc rpcFunc, c ChainCfg, tx, status string, final bool) error {
 	if len(tx) != 66 || !strings.HasPrefix(tx, "0x") {
 		return errors.New("no transaction is on record for it")
 	}
 	if c.RPC == "" || c.VerifyRPC == "" {
 		return fmt.Errorf("%s has no second RPC to check with", c.Name)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second) // a person waits for the answer
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second) // a person may wait for the answer
 	defer cancel()
 	block := ""
 	for i, url := range []string{c.RPC, c.VerifyRPC} {
@@ -48,8 +49,8 @@ func failedOnChain(rpc rpcFunc, c ChainCfg, tx string) error {
 		if !strings.EqualFold(rc.TransactionHash, tx) || rc.BlockHash == "" {
 			return fmt.Errorf("RPC %d has no receipt for it", i+1)
 		}
-		if rc.Status != "0x0" {
-			return fmt.Errorf("RPC %d does not show it as failed (status %q)", i+1, rc.Status)
+		if rc.Status != status {
+			return fmt.Errorf("RPC %d shows status %q, not %s", i+1, rc.Status, status)
 		}
 		at, err := hexU(rc.BlockNumber)
 		if err != nil {
@@ -59,16 +60,31 @@ func failedOnChain(rpc rpcFunc, c ChainCfg, tx string) error {
 			return errors.New("the two RPCs show it in different blocks")
 		}
 		block = rc.BlockHash
-		var fin struct{ Number string }
-		if err := rpc(ctx, url, "eth_getBlockByNumber", []any{"finalized", false}, &fin); err != nil {
-			return fmt.Errorf("RPC %d gives no final block: %v", i+1, err)
+		var head string
+		if final {
+			var fin struct{ Number string }
+			err = rpc(ctx, url, "eth_getBlockByNumber", []any{"finalized", false}, &fin)
+			head = fin.Number
+		} else {
+			err = rpc(ctx, url, "eth_blockNumber", []any{}, &head)
+			at += c.Confirmations
 		}
-		if n, err := hexU(fin.Number); err != nil || n < at {
+		if err != nil {
+			return fmt.Errorf("RPC %d does not say how deep it is: %v", i+1, err)
+		}
+		if n, err := hexU(head); err != nil || n < at {
 			return fmt.Errorf("RPC %d: its block is not final yet", i+1)
 		}
 	}
 	return nil
 }
+
+func failedOnChain(rpc rpcFunc, c ChainCfg, tx string) error { return onChain(rpc, c, tx, "0x0", true) }
+
+func paidOnChain(rpc rpcFunc, c ChainCfg, tx string) error { return onChain(rpc, c, tx, "0x1", false) }
+
+// ownRPC is for settle, which has no Billing.
+func ownRPC() rpcFunc { return (&Billing{client: &http.Client{Timeout: 15 * time.Second}}).rpc }
 
 // lockPayouts keeps what is owed, sending it and the ledger together: a second
 // run, or a statement committed by hand meanwhile, would work on an old ledger.
@@ -95,8 +111,9 @@ func lockFile(path string, how int) (unlock func(), err error) {
 func failedPath(data string) string { return filepath.Join(data, "settle-failed.json") }
 
 // readFailed: the transactions known to have failed, and when a person was
-// told (zero: not yet). Only a note, for telling once and for the admin
-// lists: nothing is paid or cancelled on it.
+// told (zero: not yet); "unknown:" before one tells of no known end, "whose:"
+// before a payout that does not say whose work it was for. Only a note, for
+// telling once and for the admin lists: nothing is paid or cancelled on it.
 func readFailed(data string) map[string]time.Time {
 	m := map[string]time.Time{}
 	if b, err := os.ReadFile(failedPath(data)); err == nil && json.Unmarshal(b, &m) != nil || m == nil {
@@ -105,9 +122,13 @@ func readFailed(data string) map[string]time.Time {
 	return m
 }
 
-// tellFailed tells a person, once per transaction, of open refunds and
-// payouts whose transfer failed on chain. BITLLM_GW_ALERT names a program
-// that is given the text; without it the log line is all.
+// unknownAfter: a transfer with no known end by then is told of.
+const unknownAfter = time.Hour
+
+// tellFailed tells a person, once per transaction and finding, of open refunds
+// and payouts whose transfer failed on chain, or has had no known end for an
+// hour. BITLLM_GW_ALERT names a program that is given the text; without it the
+// log line is all.
 func (c *settleCfg) tellFailed(j map[string]journalEntry, open []Refund) {
 	if c.dryRun || c.sendFn != nil {
 		return
@@ -121,55 +142,70 @@ func (c *settleCfg) tellFailed(j map[string]journalEntry, open []Refund) {
 	for _, rf := range open {
 		isOpen["refund:"+rf.ID] = true
 	}
-	l, err := loadLedger(filepath.Join(c.data, "payouts-ledger.json"))
+	owed, err := readOwed(c.data) // before the ledger: a note goes only once the ledger has it
 	if err != nil {
-		logger.Error("payouts ledger", "err", err)
+		logger.Error("what payouts are for", "err", err) // all else is still told
+	}
+	l, lerr := loadLedger(filepath.Join(c.data, "payouts-ledger.json"))
+	if lerr != nil {
+		logger.Error("payouts ledger", "err", lerr)
 		return
 	}
 	done := l.txs()
 	told := readFailed(c.data)
-	rpc := (&Billing{client: &http.Client{Timeout: 15 * time.Second}}).rpc
+	rpc := ownRPC()
 	for k, e := range j {
-		if e.Stage != "broadcast" || e.Kind == "refund" && !isOpen[k] || done[strings.ToLower(e.Tx)] {
-			continue
-		}
 		tx := strings.ToLower(e.Tx)
-		at, known := told[tx]
-		if !at.IsZero() {
+		if _, ok := noted(owed, e); err == nil && e.Kind == "payout" && !ok && e.Stage != "failed" && !done[tx] {
+			c.tell(told, "whose:"+cmp.Or(tx, e.ID), "BitLLM: a provider payout of an older version is not in the ledger and does not say whose work it was for. Older unpaid work waits until a person settles it: see GET /admin/payouts and the README")
+		}
+		if e.Stage != "broadcast" || e.Kind == "refund" && !isOpen[k] || done[tx] {
 			continue
 		}
-		if !known {
-			ch, ok := chainByName(e.Chain)
-			if !ok || failedOnChain(rpc, ch, tx) != nil {
-				continue
+		ch, _ := chainByName(e.Chain)
+		_, failed := told[tx]
+		what := map[bool]string{true: "a provider payout", false: "a refund"}[e.Kind == "payout"]
+		if failed || failedOnChain(rpc, ch, tx) == nil {
+			do := "Send it again or cancel it"
+			if e.Kind == "payout" {
+				do = "Send it again"
 			}
-			// Noted first: where no note can be written, nobody is told
-			// again and again.
-			told[tx] = time.Time{}
-			if err := writeJSONAtomic(failedPath(c.data), told); err != nil {
-				logger.Error("cannot note a transfer that failed on chain, will try again next run", "err", err)
-				return
-			}
+			c.tell(told, tx, "BitLLM: "+what+"'s transfer failed on chain, no money moved. "+do+": see GET /admin/"+e.Kind+"s")
+			continue
 		}
-		text := "BitLLM: a refund's transfer failed on chain, no money moved. Send it again or cancel it: see GET /admin/refunds"
-		if e.Kind == "payout" {
-			text = "BitLLM: a provider payout's transfer failed on chain, no money moved. Send it again: see GET /admin/payouts"
+		if time.Since(e.At) > unknownAfter && paidOnChain(rpc, ch, tx) != nil {
+			c.tell(told, "unknown:"+tx, "BitLLM: "+what+"'s transfer has had no known end for an hour. It is held and nothing is sent for it again: see GET /admin/"+e.Kind+"s")
 		}
-		logger.Error(text)
-		if p := os.Getenv("BITLLM_GW_ALERT"); p != "" {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			err := exec.CommandContext(ctx, p, text).Run()
-			cancel()
-			if err != nil {
-				logger.Error("the alert program failed, will try again next run", "err", err)
-				continue
-			}
-		}
-		told[tx] = time.Now().UTC()
+	}
+}
+
+// tell gives the text to a person unless told says it was given before. It is
+// noted first: where no note can be written, nobody is told again and again.
+func (c *settleCfg) tell(told map[string]time.Time, key, text string) {
+	at, known := told[key]
+	if !at.IsZero() {
+		return
+	}
+	if !known {
+		told[key] = time.Time{}
 		if err := writeJSONAtomic(failedPath(c.data), told); err != nil {
-			logger.Error("cannot note that a person was told", "err", err)
+			delete(told, key)
+			logger.Error("cannot note what a person is to be told, will try again next run", "err", err)
 			return
 		}
+	}
+	logger.Error(text)
+	if p := os.Getenv("BITLLM_GW_ALERT"); p != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(ctx, p, text).Run(); err != nil {
+			logger.Error("the alert program failed, will try again next run", "err", err)
+			return
+		}
+	}
+	told[key] = time.Now().UTC()
+	if err := writeJSONAtomic(failedPath(c.data), told); err != nil {
+		logger.Error("cannot note that a person was told", "err", err)
 	}
 }
 

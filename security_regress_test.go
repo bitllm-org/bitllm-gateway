@@ -160,9 +160,12 @@ var secChain = ChainCfg{Name: "ethereum", RPC: "http://127.0.0.1:1", Token: "0xt
 // Every transfer settle signs carries a fixed gas limit, so a recipient
 // contract cannot make the pool pay for gas it burns.
 func TestSecSendHasGasLimit(t *testing.T) {
+	chain := secChain
+	chain.VerifyRPC = bothShowPaid(t)
+	chain.RPC = chain.VerifyRPC
 	c, args := secCast(t, false, false)
 	for _, eth := range []bool{true, false} {
-		if _, _, err := c.send(secChain, "0x"+strings.Repeat("cd", 20), 1000, eth); err != nil {
+		if _, _, err := c.send(chain, "0x"+strings.Repeat("cd", 20), 1000, eth); err != nil {
 			t.Fatalf("eth=%v: %v", eth, err)
 		}
 	}

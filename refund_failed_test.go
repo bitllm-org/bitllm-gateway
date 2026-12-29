@@ -23,6 +23,7 @@ type failNode struct {
 	block    string            // the receipts' block hash
 	final    uint64            // the finalized block; the receipts are in block 100
 	down     bool
+	head     uint64
 	receipts int
 }
 
@@ -49,6 +50,8 @@ func (n *failNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "eth_getBlockByNumber":
 		res = map[string]string{"number": fmt.Sprintf("0x%x", n.final), "hash": "0xf1"}
+	case "eth_blockNumber":
+		res = fmt.Sprintf("0x%x", n.head)
 	}
 	json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
 }
@@ -71,8 +74,9 @@ func failTx(n int) string { return fmt.Sprintf("0x%064d", n) }
 // settle whose n-th transfer is failTx(n); cast sees the receipts of n1.
 func newFailRig(t *testing.T) *failRig {
 	r := &failRig{t: t, dir: t.TempDir()}
-	r.n1 = &failNode{status: map[string]string{}, block: "0xb1", final: 1000}
-	r.n2 = &failNode{status: map[string]string{}, block: "0xb1", final: 1000}
+	shortConfirm(t)
+	r.n1 = &failNode{status: map[string]string{}, block: "0xb1", final: 1000, head: 1100}
+	r.n2 = &failNode{status: map[string]string{}, block: "0xb1", final: 1000, head: 1100}
 	s1, s2 := httptest.NewServer(r.n1), httptest.NewServer(r.n2)
 	t.Cleanup(s1.Close)
 	t.Cleanup(s2.Close)
@@ -541,7 +545,14 @@ func TestFailedOldPayoutsDelayRefunds(t *testing.T) {
 		appendJournal(r.dir, journalEntry{Kind: "payout", ID: fmt.Sprintf("2026-10-0%d:%s", d, failTo), To: failTo, Units: 1, Chain: "ethereum", Stage: "broadcast", Tx: failTx(50 + d)})
 	}
 	writeJSONAtomic(filepath.Join(r.dir, "payouts-ledger.json"), &Ledger{Runs: []LedgerRun{{Txs: map[string]string{"a": failTx(51), "b": failTx(52)}}}})
-	hang := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { time.Sleep(18 * time.Second) }))
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		b, _ := io.ReadAll(q.Body)
+		if bytes.Contains(b, []byte(failTx(51))) || bytes.Contains(b, []byte(failTx(52))) {
+			time.Sleep(9 * time.Second)
+		}
+		q.Body = io.NopCloser(bytes.NewReader(b))
+		r.n1.ServeHTTP(w, q)
+	}))
 	defer hang.Close()
 	for i := range defaultChains {
 		defaultChains[i].RPC = hang.URL
@@ -686,6 +697,10 @@ func TestFailedSlowTransferJamsTheNext(t *testing.T) {
 		if _, err := r.b.RequestRefund(k, "ethereum", failTo); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for n := 1; n <= 4; n++ {
+		r.chain(n, "0x1")
+		os.Remove(filepath.Join(r.dir, "receipt."+failTx(n)))
 	}
 	os.WriteFile(filepath.Join(r.dir, "cast"), []byte(`#!/bin/sh
 cd '`+r.dir+`'

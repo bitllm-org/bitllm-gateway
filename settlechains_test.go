@@ -32,6 +32,7 @@ func bhCast(t *testing.T) (*settleCfg, string) {
 // base wallet. It must not stop a USDC refund requested on base, whose
 // transfer pays its gas from the ETH the pool holds on base.
 func TestBaseRefundNotBlockedByETHElsewhere(t *testing.T) {
+	bothShowPaid(t)
 	dir := t.TempDir()
 	b, _ := newTestBilling(t, dir) // one chain: base
 	b.mu.Lock()
@@ -61,6 +62,7 @@ func TestBaseRefundNotBlockedByETHElsewhere(t *testing.T) {
 // Same setup with no buyer holding ETH: the base refund goes out, so the rest
 // of the settle path (gas check, journal, transfer, mark paid) works.
 func TestBaseRefundGoesOutWithoutETHElsewhere(t *testing.T) {
+	bothShowPaid(t)
 	dir := t.TempDir()
 	b, _ := newTestBilling(t, dir)
 	b.mu.Lock()

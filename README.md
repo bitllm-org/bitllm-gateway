@@ -419,7 +419,16 @@ wallet's 12 words, which are never logged):
 
 A journal (`settle-journal.jsonl`) records each transfer before and after it is sent. A transfer
 that never left (no gas, RPC down) is retried next time; one that left with an unknown result is
-never resent, and counts once its receipt shows success. One that failed on chain (both RPCs show
+never resent, and counts as paid once both RPCs show its receipt with success, in the same block and
+deep enough; a later run then writes it into the ledger. Until that is known the work it was for is not
+paid again, whatever address its provider names meanwhile, and a person is told once after an hour.
+`settle-owed.json` says whose work each open payout is for. A payout of a version before it has no such
+note: a person is told, and unpaid work from before that payout waits until a note is added by hand, under the
+payout's id from `GET /admin/payouts`: `{"who": address, "amount": its units in USD or ETH, "to": the day,
+"chain": ..., "settle": {"NODE\u0000MODEL": time}}`,
+with the time of the last work it paid for at that node and model (from the statement of that day). **Before going back to a version without it, that file must
+be empty (`{}`) or absent**, or the weekly payouts must stay off
+until the newer version is back and has emptied it: the older one never does. One that failed on chain (both RPCs show
 status 0 in the same, final block) moved no money and waits for a person, who is told once (the
 program named in `BITLLM_GW_ALERT` gets the text; without it only the log). `GET /admin/refunds` and
 `GET /admin/payouts` show it with `"failed_on_chain": true` and its transaction. Then

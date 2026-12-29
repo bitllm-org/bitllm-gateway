@@ -144,6 +144,7 @@ func TestReviewETHLateConfirm(t *testing.T) {
 // All of the pool's ETH on Ethereum is buyers'; Base has gas. A Base refund
 // must go out ("Without gas on a chain nothing is sent on it").
 func TestReviewBaseRefundWithoutEthereumGas(t *testing.T) {
+	bothShowPaid(t)
 	dir := t.TempDir()
 	b, _ := newTestBilling(t, dir)
 	b.st.Balances["k1"] = 3_000_000
