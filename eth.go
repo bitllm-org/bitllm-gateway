@@ -395,8 +395,12 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		changed = true
 		if !r.ok {
 			since := r.since
-			if since.IsZero() || r.noTime { // confirmed: the day it may stay unconfirmed starts again
+			if since.IsZero() {
 				since = now
+			}
+			if r.noTime && now.Sub(since) > time.Hour {
+				since = now // confirmed: the day it may stay unconfirmed starts again
+				logger.Warn("a confirmed ETH transfer waits: no RPC gives the time of its block", "tx", r.t.Hash)
 			}
 			if now.Sub(since) > 24*time.Hour {
 				b.st.Seen[id], b.st.SeenBlock[id] = true, blk

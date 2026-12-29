@@ -338,6 +338,17 @@ func (b *Billing) Available(key string) int64 {
 	return b.valueLocked(key) - b.holds[key]
 }
 
+// Holds says whether key has any balance, also ETH that has no price right now
+// and so counts for nothing in Balance.
+func (b *Billing) Holds(key string) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.st.Balances[key] > 0 || b.st.ETH[key] > 0
+}
+
 // Release gives back a hold once the request's real cost is charged.
 func (b *Billing) Release(key string, h int64) {
 	if b == nil || h <= 0 {
@@ -521,9 +532,16 @@ func (inv *Invoice) over(now time.Time) bool { return !now.Before(inv.Expires.Ad
 // goes by block time and the watcher sees a block later, so an invoice stays
 // until a transfer sent within the grace must have been credited.
 func (b *Billing) pruneLocked(now time.Time) {
+	waits := map[int64]bool{} // amounts of transfers seen and not credited yet
+	for _, p := range b.st.Pending {
+		if v, ok := new(big.Int).SetString(strings.TrimPrefix(p.Log.Data, "0x"), 16); ok {
+			waits[v.Int64()] = true                                    // USDC units
+			waits[new(big.Int).Div(v, big.NewInt(1e9)).Int64()] = true // wei, invoiced in gwei
+		}
+	}
 	kept := b.st.Invoices[:0]
 	for _, inv := range b.st.Invoices {
-		if inv.PaidTx == "" && now.After(inv.Expires.Add(invoiceGrace+invoiceKeep)) {
+		if inv.PaidTx == "" && now.After(inv.Expires.Add(invoiceGrace+invoiceKeep)) && !waits[inv.Units] {
 			continue
 		}
 		if inv.PaidTx != "" && now.Sub(inv.PaidAt) > 90*24*time.Hour {
@@ -813,8 +831,9 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 		if !ok {
 			first = now
 		}
-		if noTime[l.TxHash+":"+l.LogIndex] {
+		if noTime[l.TxHash+":"+l.LogIndex] && now.Sub(first) > time.Hour {
 			first = now // confirmed: the day it may stay unconfirmed starts again
+			logger.Warn("a confirmed transfer waits: no RPC gives the time of its block", "chain", c.Name, "tx", l.TxHash)
 		}
 		if now.Sub(first) > 24*time.Hour {
 			// Never confirmed: a person decides (admin/unmatched shows it).

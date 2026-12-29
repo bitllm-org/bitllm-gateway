@@ -260,8 +260,8 @@ with `-chains`) to that one address, and keeps a prepaid balance per key in `bil
   20 (Base) confirmations, and rescans an overlap below its cursor every round, so an RPC node that
   lags once cannot lose a payment. A second RPC run by someone else must show the same transfer. It reads logs only; the gateway holds no private key.
 - Free tokens come first, counted per key, per client address (IPv6 by /48) and for all keys
-  together (`-free-pool`). A request reserves its input (estimated; for a key with a balance, at the bound above) and output
-  limit before it starts; a free request's `max_tokens` is lowered to what is left. Past them, a
+  together (`-free-pool`). A request reserves its input (estimated) and output limit before it starts, more
+  only where a small balance would not cover it; a free request's `max_tokens` is lowered to what is left. Past them, a
   key with a positive balance keeps going, gets `-paid-concurrent` slots and pays `-price-in`,
   `-price-cached`, `-price-out` per million tokens. A key owing more than a cent is refused until
   it prepays. A stream the client cuts is still charged for what it

@@ -645,7 +645,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			"tee/ models are not offered through the public gateway: the gateway would see the plaintext. Use your own node for end-to-end sealed requests")
 		return
 	}
-	freeOK := sp == nil || slices.ContainsFunc(cands, func(c string) bool { return sp.Models[c].Free })
+	freeOK := sp == nil || sp.Models[cands[0]].Free
 
 	if !g.acquire(k.ID, maxConc) {
 		w.Header().Set("Retry-After", "2")
@@ -687,14 +687,8 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	ip := "ip:" + g.ipBucket(r)
 	var freeLeft, allowedOut, reserved int64
 	var why string
-	if freeOK && paid {
-		out := outCap
-		if out <= 0 {
-			out = 32768 // no limit asked for: a long answer
-		}
-		_, _, reserved, _ = g.admitFree(k.ID, ip, daily, inBound, out, true)
-	} else if freeOK {
-		freeLeft, allowedOut, reserved, why = g.admitFree(k.ID, ip, daily, est, outCap, false)
+	if freeOK {
+		freeLeft, allowedOut, reserved, why = g.admitFree(k.ID, ip, daily, est, outCap, paid)
 	}
 	if !paid && reserved == 0 && daily <= 0 {
 		// Nothing resets at midnight for this key, so no 429 and no Retry-After:
@@ -736,11 +730,21 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if paid && g.billing != nil {
 		avail := g.billing.Available(k.ID)
 		outCaps = map[string]int64{}
+		full := outCap
+		if full <= 0 {
+			full = 32768 // no limit asked for: a long answer
+		}
 		var want int64
 		for _, c := range cands {
-			credit := reserved
-			if sp != nil && !sp.Models[c].Free {
-				credit = 0 // free tokens pay nothing at a partner
+			var credit int64
+			if sp == nil || sp.Models[c].Free { // free tokens pay nothing at a partner
+				if n, _, ok := g.afford(g.sellPriceIn(sp, c), avail, inBound, reserved, full); !ok || n < full {
+					// A small balance: free tokens for the worst case too, so
+					// that it does no worse than none. Only then, because
+					// other requests cannot use them meanwhile.
+					reserved += g.reserveMore(k.ID, ip, daily, inBound+full-reserved)
+				}
+				credit = reserved
 			}
 			if n, cost, ok := g.afford(g.sellPriceIn(sp, c), avail, inBound, credit, outCap); ok {
 				outCaps[c], want = n, max(want, cost)
@@ -868,7 +872,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			fwd = setMaxTokens(fwd, meta.MaxCompl > 0, n)
 		}
 		if ms := sp.model(cand); ms != nil && !ms.PassThrough && peerID != "" && slices.Contains(sp.Trusted, peerID) {
-			fwd = g.tagKey(fwd, r.URL.Path, k.ID, !paid && ms.Free)
+			fwd = g.tagKey(fwd, r.URL.Path, k.ID, !paid && ms.Free && !g.billing.Holds(k.ID))
 		}
 		r.Header.Del("X-Bitllm-Ask-Peer-Gw")
 		if peerID != "" {
@@ -1115,7 +1119,7 @@ func (g *Gateway) afford(p Price, avail, in, credit, outCap int64) (out, cost in
 // remainder. Left is the least of what remains to the key, to its client
 // address and to everyone today, after what requests in flight reserved;
 // why says which one binds. A paid request reserves what free tokens it may
-// use (its input at its bound and output limit, at most what is left). A free request
+// use (its input and output limit, at most what is left). A free request
 // needs room for its input and MinFreeOutput of answer; it reserves its
 // input plus an output limit lowered to what is left (allowedOut), or
 // nothing when it does not fit (reserved 0: refuse it).
@@ -1157,9 +1161,9 @@ func (g *Gateway) freeLeftLocked(key, ip string, daily int64) (left int64, why s
 	return max(0, left), why
 }
 
-// reserveMore takes up to n more free tokens for a finished request that used
-// more than it could reserve: with no output limit in the request, only its
-// input was known.
+// reserveMore takes up to n more free tokens: for a finished request that used
+// more than it could reserve (with no output limit in the request, only its
+// input was known), and for one that a small balance does not cover.
 func (g *Gateway) reserveMore(key, ip string, daily, n int64) int64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
