@@ -235,6 +235,17 @@ type pendingLog struct {
 	Chain string    `json:"chain"`
 	Log   logEntry  `json:"log"`
 	Since time.Time `json:"since"`
+	// Confirmed: it was confirmed once, only its block's time was missing.
+	Confirmed bool `json:"confirmed,omitempty"`
+}
+
+// pendingLimit is how long a transfer waits for the second RPC before a person
+// decides. One it has confirmed before is real: an outage must not end its wait.
+func pendingLimit(confirmed bool) time.Duration {
+	if confirmed {
+		return 30 * 24 * time.Hour
+	}
+	return 24 * time.Hour
 }
 
 const (
@@ -770,11 +781,11 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	b.mu.Lock()
 	retry := b.pendingOf(c.Name) // copied, not taken: a save meanwhile must keep them
 	b.mu.Unlock()
-	since := map[string]time.Time{}
+	since, wasOK := map[string]time.Time{}, map[string]bool{}
 	for _, p := range retry {
 		id := p.Log.TxHash + ":" + p.Log.LogIndex
 		if _, dup := since[id]; !dup {
-			since[id] = p.Since
+			since[id], wasOK[id] = p.Since, p.Confirmed
 			logs = append(logs, p.Log)
 		}
 	}
@@ -821,21 +832,25 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	changed := !started || len(retry) > 0
 	now := b.now()
 	seenNow := map[string]bool{}
+	for _, l := range logs { // a log can come twice, from Pending and from the overlap: once confirmed is enough
+		seenNow[c.Name+":"+l.TxHash+":"+l.LogIndex] = true
+	}
 	for _, l := range unconfirmed {
 		id := c.Name + ":" + l.TxHash + ":" + l.LogIndex
 		if b.st.Seen[id] || seenNow[id] {
 			continue
 		}
 		seenNow[id] = true
-		first, ok := since[l.TxHash+":"+l.LogIndex]
+		key := l.TxHash + ":" + l.LogIndex
+		first, ok := since[key]
 		if !ok {
 			first = now
 		}
-		if noTime[l.TxHash+":"+l.LogIndex] && now.Sub(first) > time.Hour {
+		if noTime[key] && now.Sub(first) > time.Hour {
 			first = now // confirmed: the day it may stay unconfirmed starts again
 			logger.Warn("a confirmed transfer waits: no RPC gives the time of its block", "chain", c.Name, "tx", l.TxHash)
 		}
-		if now.Sub(first) > 24*time.Hour {
+		if now.Sub(first) > pendingLimit(wasOK[key]) {
 			// Never confirmed: a person decides (admin/unmatched shows it).
 			b.st.Seen[id] = true
 			blk, _ := hexU(l.BlockNumber)
@@ -844,7 +859,7 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 			b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Tx: l.TxHash, From: "unconfirmed by " + c.VerifyRPC, Units: v.Int64(), At: now})
 			logger.Warn("transfer never confirmed by the second RPC", "chain", c.Name, "tx", l.TxHash)
 		} else {
-			b.st.Pending = append(b.st.Pending, pendingLog{Chain: c.Name, Log: l, Since: first})
+			b.st.Pending = append(b.st.Pending, pendingLog{Chain: c.Name, Log: l, Since: first, Confirmed: wasOK[key] || noTime[key]})
 		}
 		changed = true
 	}

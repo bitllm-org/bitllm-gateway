@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"time"
@@ -20,12 +21,7 @@ func (s *PoolSpec) model(name string) *ModelSpec {
 // the last good spec in force. Requests already running keep the spec they
 // started with; payouts use the pay recorded with each request.
 func (g *Gateway) watchSpec(ctx context.Context, path string, every time.Duration) {
-	st, err := os.Stat(path)
-	var mod time.Time
-	var size int64
-	if err == nil {
-		mod, size = st.ModTime(), st.Size()
-	}
+	var last []byte // the first look always loads: the file may have changed since the start read it
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -34,15 +30,17 @@ func (g *Gateway) watchSpec(ctx context.Context, path string, every time.Duratio
 			return
 		case <-t.C:
 		}
-		st, err := os.Stat(path)
+		// The content itself: a copy can keep the file's time, and a price can
+		// change without its size.
+		b, err := os.ReadFile(path)
 		if err != nil {
-			logger.Error("pool spec stat failed; keeping the last good spec", "path", path, "err", err)
+			logger.Error("pool spec read failed; keeping the last good spec", "path", path, "err", err)
 			continue
 		}
-		if st.ModTime().Equal(mod) && st.Size() == size {
+		if bytes.Equal(b, last) {
 			continue
 		}
-		mod, size = st.ModTime(), st.Size()
+		last = b
 		spec, err := LoadSpec(path)
 		if err == nil {
 			err = spec.checkPayCap(g.defaultSell)

@@ -108,7 +108,7 @@ func serve(args []string) error {
 	upstream := fs.String("upstream", env("BITLLM_GW_UPSTREAM", "http://127.0.0.1:7778"), "the node's gateway URL (env BITLLM_GW_UPSTREAM)")
 	upKey := fs.String("upstream-key", env("BITLLM_GW_UPSTREAM_KEY", ""), "the node's --gateway-key (env BITLLM_GW_UPSTREAM_KEY; prefer the env var: flags show in ps)")
 	conc := fs.Int("max-concurrent", int(envInt("BITLLM_GW_MAX_CONCURRENT", 2)), "concurrent requests per key (env BITLLM_GW_MAX_CONCURRENT)")
-	daily := fs.Int64("daily-tokens", envInt("BITLLM_GW_DAILY_TOKENS", 2_000_000), "tokens per key per UTC day (env BITLLM_GW_DAILY_TOKENS)")
+	daily := fs.Int64("daily-tokens", envInt("BITLLM_GW_DAILY_TOKENS", 2_000_000), "free tokens per key per UTC day (env BITLLM_GW_DAILY_TOKENS)")
 	netURL := fs.String("network-json", env("BITLLM_GW_NETWORK_JSON", "https://data.bitllm.org/network.json"), "public probe results; empty = no model filter")
 	ttl := fs.Duration("network-ttl", 2*time.Minute, "how long to cache network.json")
 	data := fs.String("data", defaultDataDir(), "directory for keys.json and usage.json")

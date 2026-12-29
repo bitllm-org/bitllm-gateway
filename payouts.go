@@ -126,6 +126,9 @@ func LoadSpec(path string) (*PoolSpec, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	for name, m := range s.Models {
+		if m == nil {
+			return nil, fmt.Errorf("%s: model %s is null", path, name)
+		}
 		if m.PassThrough {
 			if m.Sell.In <= 0 && m.Sell.Out <= 0 {
 				return nil, fmt.Errorf("%s: model %s passes its price through but sets no price_usd_per_m", path, name)

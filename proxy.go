@@ -831,6 +831,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			free = 0 // a fallback to a partner's model is never free
 		}
 		g.usage.Add(k.ID, in, out)
+		g.ipUsage.Add(freeKey(k.ID), free, 0) // paid tokens use up no free ones
 		g.ipUsage.Add(ip, free, 0)
 		g.free.add(time.Now(), free)
 		price := g.sellPriceIn(sp, served)
@@ -861,6 +862,10 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	for i, cand := range cands {
 		served = cand
 		provider = ""
+		if reserved > 0 && !slices.ContainsFunc(cands[i:], func(c string) bool { return sp == nil || sp.Models[c].Free }) {
+			g.unreserve(k.ID, ip, reserved) // no model left that takes free tokens: others may have them
+			reserved = 0
+		}
 		last := i == len(cands)-1
 		net, peerID := cand, ""
 		if sp != nil {
@@ -930,6 +935,10 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 				resp.ContentLength = int64(len(raw))
 				resp.Header.Set("Content-Length", strconv.Itoa(len(raw)))
 				return nil
+			}
+			if reserved > 0 && sp != nil && !sp.Models[cand].Free {
+				g.unreserve(k.ID, ip, reserved) // this one answers, and it takes no free tokens
+				reserved = 0
 			}
 			sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 			m = newMeter(resp.Body, sse, nil)
@@ -1153,9 +1162,12 @@ func (g *Gateway) admitFree(key, ip string, daily, est, outCap int64, paid bool)
 	return left, allowedOut, reserved, why
 }
 
+// freeKey is where ipUsage counts the free tokens of a key.
+func freeKey(id string) string { return "key:" + id }
+
 // freeLeftLocked: the free tokens nobody has used or reserved yet (g.mu held).
 func (g *Gateway) freeLeftLocked(key, ip string, daily int64) (left int64, why string) {
-	left = daily - g.usage.Today(key).Total() - g.resv[key]
+	left = daily - g.ipUsage.Today(freeKey(key)).Total() - g.resv[key]
 	why = fmt.Sprintf("for this key (%d a day)", daily)
 	if l := daily - g.ipUsage.Today(ip).Total() - g.resv[ip]; l < left {
 		left, why = l, fmt.Sprintf("for your address (%d a day, whatever the number of keys)", daily)

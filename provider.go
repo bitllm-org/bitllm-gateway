@@ -374,6 +374,9 @@ func (ob *OfferBook) Accept(o *Offer, now time.Time, serves func(model, node str
 	if old != nil && old.TS >= o.TS {
 		return errors.New("a newer offer from this node for this model is already in place")
 	}
+	if o.Withdraw && old == nil && o.PayTo != "" {
+		return errors.New("this node has no offer for this model, so nothing was changed; to change pay_to, name a model it has offered")
+	}
 	o.PayToTS = o.TS
 	if o.PayTo == "" { // the address this node named last, for whatever model
 		o.PayTo, o.PayToTS = ob.payToLocked(o.Node)

@@ -18,8 +18,8 @@ What it does:
   strips it, and sends the node's `--gateway-key` instead. It also strips
   `Origin`, `Referer`, `Cookie` and `X-Forwarded-*`, and sets `Host` to the
   upstream's, because the node refuses non-local hosts and cross-origin requests.
-- Applies per-key limits: max concurrent requests (default 2) and a daily token
-  cap (default 2,000,000, resets 00:00 UTC). Tokens are counted from the
+- Applies per-key limits: max concurrent requests (default 2) and a daily cap of free
+  tokens (default 2,000,000, resets 00:00 UTC). Tokens are counted from the
   response `usage` in both OpenAI and Anthropic shapes, streamed or not
   (Anthropic `cache_*_input_tokens` count as input). SSE is metered on a copy
   as it passes through: nothing is held back. A 2xx response that carries no
@@ -259,7 +259,7 @@ with `-chains`) to that one address, and keeps a prepaid balance per key in `bil
 - The watcher polls public RPCs every 30 s, credits after 12 (Ethereum), 40 (Arbitrum) or
   20 (Base) confirmations, and rescans an overlap below its cursor every round, so an RPC node that
   lags once cannot lose a payment. A second RPC run by someone else must show the same transfer. It reads logs only; the gateway holds no private key.
-- Free tokens come first, counted per key, per client address (IPv6 by /48) and for all keys
+- Free tokens come first, and tokens paid from the balance do not use them up. They are counted per key, per client address (IPv6 by /48) and for all keys
   together (`-free-pool`). A request reserves its input (estimated) and output limit before it starts, more
   only where a small balance would not cover it; a free request's `max_tokens` is lowered to what is left. Past them, a
   key with a positive balance keeps going, gets `-paid-concurrent` slots and pays `-price-in`,

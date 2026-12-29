@@ -64,7 +64,7 @@ func TestReviewSpentFreeOwnModelAffordable(t *testing.T) {
 	f.gw.setSpec(&PoolSpec{Routes: map[string][]string{"ds": {"ring", "lyber"}}, Models: map[string]*ModelSpec{
 		"ring":  {Free: true, Sell: Price{In: 0.15, Out: 0.6}},
 		"lyber": {PassThrough: true, Sell: Price{In: 3, Out: 15}}}})
-	f.gw.usage.Add(f.keyID, 5, 5)
+	f.gw.ipUsage.Add(freeKey(f.keyID), 10, 0)
 	setBalance(f, 900)
 	for _, m := range []string{"ring", "ds"} {
 		resp, b := f.do("POST", chatURL, `{"model":"`+m+`","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`, f.bearer())

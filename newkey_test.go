@@ -97,7 +97,7 @@ func TestWalletKeyWhereNewKeysGetNothing(t *testing.T) {
 	if resp, body := f.do("POST", chatURL, `{"model":"ring","max_tokens":8}`, h); resp.StatusCode != 200 {
 		t.Fatalf("free request: %d %s", resp.StatusCode, body)
 	}
-	r.g.usage.Add(m["id"].(string), 500, 0)
+	r.g.ipUsage.Add(freeKey(m["id"].(string)), 500, 0)
 	resp, body := f.do("POST", chatURL, `{"model":"ring","max_tokens":8}`, h)
 	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") == "" || !strings.Contains(body, "00:00 UTC") {
 		t.Errorf("allowance used up: %d %s", resp.StatusCode, body)

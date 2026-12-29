@@ -249,7 +249,6 @@ func (b *Billing) ethConfirmed(ctx context.Context, c ChainCfg, t ethTx) bool {
 }
 
 type ethBlock struct {
-	Timestamp    string                             `json:"timestamp"`
 	Transactions []ethTx                            `json:"transactions"`
 	Withdrawals  []struct{ Address, Amount string } `json:"withdrawals"`
 }
@@ -281,6 +280,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		t     ethTx
 		at    time.Time
 		since time.Time
+		wasOK bool // confirmed before, without its block's time
 	}
 	var got []found
 	done := cursor
@@ -300,14 +300,9 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 			scanErr = fmt.Errorf("block %d has a transaction without a hash", n)
 			break
 		}
-		ts, _ := hexU(blk.Timestamp)
-		var at time.Time // zero: not known
-		if ts > 0 {
-			at = time.Unix(int64(ts), 0)
-		}
 		for _, t := range blk.Transactions {
 			if strings.EqualFold(t.To, b.address) && !strings.EqualFold(t.From, b.address) { // not the pool to itself
-				got = append(got, found{t: t, at: at})
+				got = append(got, found{t: t})
 			}
 		}
 		// ETH from inside contract calls: the balance against what the block explains.
@@ -337,7 +332,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		switch in.Sign() {
 		case 1:
 			got = append(got, found{t: ethTx{Hash: fmt.Sprintf("%s%d", internalPrefix, n), From: "contract", To: b.address,
-				Value: "0x" + in.Text(16), BlockNumber: fmt.Sprintf("0x%x", n), Bal0: "0x" + prev.Text(16), Bal1: "0x" + cur.Text(16)}, at: at})
+				Value: "0x" + in.Text(16), BlockNumber: fmt.Sprintf("0x%x", n), Bal0: "0x" + prev.Text(16), Bal1: "0x" + cur.Text(16)}})
 		case -1:
 			logger.Warn("pool ETH balance fell more than its transactions explain", "block", n, "wei", in.String())
 		}
@@ -349,11 +344,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		if len(p.Log.Topics) == 3 {
 			t.Bal0, t.Bal1 = p.Log.Topics[1], p.Log.Topics[2]
 		}
-		f := found{t: t, since: p.Since}
-		if n, err := hexU(t.BlockNumber); err == nil {
-			f.at = b.blockTime(ctx, c, n)
-		}
-		got = append(got, f)
+		got = append(got, found{t: t, since: p.Since, wasOK: p.Confirmed})
 	}
 	type checked struct {
 		found
@@ -361,13 +352,22 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		noTime bool // confirmed, only its block's time is not known: it waits as long as it takes
 	}
 	var res []checked
+	times := map[uint64]time.Time{} // zero: not known
 	for _, f := range got {
 		v, ok := new(big.Int).SetString(strings.TrimPrefix(f.t.Value, "0x"), 16)
 		if !ok || v.Cmp(big.NewInt(minGwei*1e9)) < 0 || v.Cmp(new(big.Int).Mul(big.NewInt(maxUnits), big.NewInt(1e9))) > 0 {
 			continue
 		}
-		real, timed := b.ethConfirmed(ctx, c, f.t), !f.at.IsZero()
-		res = append(res, checked{f, real && timed, real && !timed})
+		if !b.ethConfirmed(ctx, c, f.t) {
+			res = append(res, checked{found: f})
+			continue
+		}
+		n, _ := hexU(f.t.BlockNumber)
+		if _, ok := times[n]; !ok {
+			times[n] = b.blockTime(ctx, c, n) // not from the block above: that RPC must not set it
+		}
+		f.at = times[n]
+		res = append(res, checked{f, !f.at.IsZero(), f.at.IsZero()})
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -380,11 +380,39 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		logger.Warn("ETH from contracts not checked: blocks too old for the RPC", "from", gaps[0], "to", gaps[len(gaps)-1])
 		changed = true
 	}
+	// A transfer comes twice when a round ended early and its block is read
+	// again: once from the block, once from Pending. Confirmed is enough once;
+	// if neither is, the block's copy waits on with what Pending knew.
+	type wait struct {
+		since         time.Time
+		wasOK, noTime bool
+	}
+	waits := map[string]wait{}
+	for _, r := range res {
+		id := strings.ToLower(r.t.Hash)
+		w := waits[id]
+		if w.since.IsZero() {
+			w.since = r.since
+		}
+		w.wasOK, w.noTime = w.wasOK || r.wasOK, w.noTime || r.noTime
+		waits[id] = w
+	}
+	slices.SortStableFunc(res, func(x, y checked) int {
+		switch {
+		case x.ok == y.ok:
+			return 0
+		case x.ok:
+			return -1
+		}
+		return 1
+	})
+	pended := map[string]bool{}
 	for _, r := range res {
 		id := name + ":" + strings.ToLower(r.t.Hash)
-		if b.st.Seen[id] {
+		if b.st.Seen[id] || pended[id] {
 			continue
 		}
+		pended[id] = !r.ok
 		v, _ := new(big.Int).SetString(strings.TrimPrefix(r.t.Value, "0x"), 16)
 		wei := new(big.Int).Set(v)
 		gwei := v.Div(v, big.NewInt(1e9))
@@ -394,20 +422,21 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		blk, _ := hexU(r.t.BlockNumber)
 		changed = true
 		if !r.ok {
-			since := r.since
+			w := waits[strings.ToLower(r.t.Hash)]
+			since := w.since
 			if since.IsZero() {
 				since = now
 			}
-			if r.noTime && now.Sub(since) > time.Hour {
+			if w.noTime && now.Sub(since) > time.Hour {
 				since = now // confirmed: the day it may stay unconfirmed starts again
 				logger.Warn("a confirmed ETH transfer waits: no RPC gives the time of its block", "tx", r.t.Hash)
 			}
-			if now.Sub(since) > 24*time.Hour {
+			if now.Sub(since) > pendingLimit(w.wasOK) {
 				b.st.Seen[id], b.st.SeenBlock[id] = true, blk
 				b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Currency: curETH, Tx: r.t.Hash, From: "unconfirmed by " + c.VerifyRPC, Units: gwei.Int64(), At: now})
 				logger.Warn("ETH transfer never confirmed by the second RPC", "tx", r.t.Hash)
 			} else {
-				b.st.Pending = append(b.st.Pending, pendingLog{Chain: name, Log: r.t.asLog(), Since: since})
+				b.st.Pending = append(b.st.Pending, pendingLog{Chain: name, Log: r.t.asLog(), Since: since, Confirmed: w.wasOK || w.noTime})
 			}
 			continue
 		}
