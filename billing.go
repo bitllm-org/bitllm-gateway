@@ -162,6 +162,9 @@ type Refund struct {
 	// Sending: set only in the admin list. settle's journal has a transfer for
 	// it that went out or may have, so it can no longer be stopped.
 	Sending string `json:"sending,omitempty"`
+	// Failed: set only in the admin list. That transfer failed on chain and
+	// waits for a person (settle_failed.go).
+	Failed bool `json:"failed_on_chain,omitempty"`
 }
 
 // Gas a refund's transfer may use: a USDC transfer, a plain ETH transfer.
@@ -1204,8 +1207,8 @@ func (b *Billing) requestRefund(key, chain, address string, byPerson bool) ([]*R
 	return out, nil
 }
 
-// CancelRefund puts a refund that was not sent back on its key's balance, fee
-// included. The journal lock keeps settle from starting it meanwhile.
+// CancelRefund puts a refund that was not sent, or whose transfer certainly
+// failed on chain, back on its key's balance, fee included. The journal lock keeps settle from starting it meanwhile.
 func (b *Billing) CancelRefund(id string) error {
 	dir := filepath.Dir(b.path)
 	unlock, err := lockJournal(dir)
@@ -1217,8 +1220,13 @@ func (b *Billing) CancelRefund(id string) error {
 	if err != nil {
 		return err
 	}
-	if e, ok := j["refund:"+id]; ok && e.Stage != "failed" {
-		return fmt.Errorf("refund %s went out or may have (%s %s): it cannot be cancelled", id, e.Stage, e.Tx)
+	if e, ok := j["refund:"+id]; ok && (e.Stage != "failed" || e.Tx != "") {
+		if e.Stage != "failed" && e.Stage != "broadcast" {
+			return fmt.Errorf("refund %s went out or may have (%s %s): it cannot be cancelled", id, e.Stage, e.Tx)
+		}
+		if err := failedOnChain(b.rpc, b.chainNamed(e.Chain), e.Tx); err != nil {
+			return fmt.Errorf("refund %s went out or may have (%s %s): it cannot be cancelled: %v", id, e.Stage, e.Tx, err)
+		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1249,6 +1257,33 @@ func (b *Billing) CancelRefund(id string) error {
 
 // MarkRefundPaid records the transaction that paid a refund.
 func (b *Billing) MarkRefundPaid(id, tx string) error {
+	tx = strings.TrimSpace(tx)
+	if tx == "" {
+		return fmt.Errorf("no transaction given")
+	}
+	dir := filepath.Dir(b.path)
+	j, err := readJournal(dir)
+	if err != nil {
+		return err
+	}
+	chain := ""
+	b.mu.Lock()
+	for _, rf := range b.st.Refunds {
+		if rf.ID == id {
+			chain = rf.Chain
+		}
+	}
+	b.mu.Unlock()
+	_, failed := readFailed(dir)[strings.ToLower(tx)]
+	if e := j["refund:"+id]; !failed && e.Stage != "sent" { // marked by hand
+		if strings.EqualFold(e.Tx, tx) {
+			return fmt.Errorf("%s is settle's own transfer: settle marks refund %s paid once its receipt shows success", tx, id)
+		}
+		failed = failedOnChain(b.rpc, b.chainNamed(chain), tx) == nil
+	}
+	if failed {
+		return fmt.Errorf("%s failed on chain, it did not pay refund %s", tx, id)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, rf := range b.st.Refunds {
@@ -1257,7 +1292,10 @@ func (b *Billing) MarkRefundPaid(id, tx string) error {
 				return fmt.Errorf("refund %s already paid by %s", id, rf.PaidTx)
 			}
 			rf.PaidTx = tx
-			b.saveLocked()
+			if err := b.saveErrLocked(); err != nil {
+				rf.PaidTx = ""
+				return fmt.Errorf("could not save, refund %s is not marked paid; try again before settle runs", id)
+			}
 			return nil
 		}
 	}
@@ -1317,6 +1355,7 @@ func (b *Billing) Keep(tx string) (Unmatched, error) {
 // this listener does not answer), and assign needs JSON and a real key.
 func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.Handler {
 	mux := http.NewServeMux()
+	b.failedRoutes(mux)
 	mux.HandleFunc("GET /admin/unmatched", func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		u := append([]Unmatched(nil), b.st.Unmatched...)
@@ -1342,9 +1381,11 @@ func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.H
 		if b.KeysPath != "" && len(open) > 0 {
 			held = refundHolds(b.KeysPath)
 		}
+		told := readFailed(filepath.Dir(b.path))
 		for i, rf := range open {
 			if e, ok := j["refund:"+rf.ID]; ok && e.Stage != "failed" {
 				open[i].Sending = strings.TrimSpace(e.Stage + " " + e.Tx)
+				_, open[i].Failed = told[strings.ToLower(e.Tx)]
 			} else {
 				open[i].Held = !rf.ByPerson && held(rf.Key)
 			}

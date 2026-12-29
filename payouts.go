@@ -518,6 +518,13 @@ func payoutsCmd(args []string) error {
 		}
 		to = t
 	}
+	if *commit {
+		unlock, err := lockPayouts(*data)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	st, ledger, ledgerPath, err := prepareStatement(*data, *specPath, *node, to)
 	if err != nil {
 		return err

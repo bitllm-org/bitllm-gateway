@@ -1,0 +1,310 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Transfers that were mined but failed on chain. They moved no money. settle
+// does not send them again by itself: the same transfer would mostly fail
+// again and cost gas each time. It tells a person once, who has it sent again
+// or, for a refund, puts it back on the key's balance.
+//
+// The journal keeps such a transfer as "broadcast", as before, so any version
+// of settle reads it as one that may have gone out: not paid, not to be sent.
+// Whether it failed is read from the chain each time it matters.
+
+// rpcFunc is Billing.rpc.
+type rpcFunc func(ctx context.Context, url, method string, params any, out any) error
+
+// failedOnChain is nil only when a transaction certainly failed: both of the
+// chain's RPCs show its receipt with status 0, in the same block, and both
+// call that block final. No receipt, an error, a transaction that was replaced
+// or still waits all mean "not known".
+func failedOnChain(rpc rpcFunc, c ChainCfg, tx string) error {
+	if len(tx) != 66 || !strings.HasPrefix(tx, "0x") {
+		return errors.New("no transaction is on record for it")
+	}
+	if c.RPC == "" || c.VerifyRPC == "" {
+		return fmt.Errorf("%s has no second RPC to check with", c.Name)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second) // a person waits for the answer
+	defer cancel()
+	block := ""
+	for i, url := range []string{c.RPC, c.VerifyRPC} {
+		var rc struct{ TransactionHash, Status, BlockHash, BlockNumber string }
+		if err := rpc(ctx, url, "eth_getTransactionReceipt", []any{tx}, &rc); err != nil {
+			return fmt.Errorf("RPC %d gives no receipt: %v", i+1, err)
+		}
+		if !strings.EqualFold(rc.TransactionHash, tx) || rc.BlockHash == "" {
+			return fmt.Errorf("RPC %d has no receipt for it", i+1)
+		}
+		if rc.Status != "0x0" {
+			return fmt.Errorf("RPC %d does not show it as failed (status %q)", i+1, rc.Status)
+		}
+		at, err := hexU(rc.BlockNumber)
+		if err != nil {
+			return fmt.Errorf("RPC %d: cannot read the receipt's block", i+1)
+		}
+		if block != "" && !strings.EqualFold(block, rc.BlockHash) {
+			return errors.New("the two RPCs show it in different blocks")
+		}
+		block = rc.BlockHash
+		var fin struct{ Number string }
+		if err := rpc(ctx, url, "eth_getBlockByNumber", []any{"finalized", false}, &fin); err != nil {
+			return fmt.Errorf("RPC %d gives no final block: %v", i+1, err)
+		}
+		if n, err := hexU(fin.Number); err != nil || n < at {
+			return fmt.Errorf("RPC %d: its block is not final yet", i+1)
+		}
+	}
+	return nil
+}
+
+// lockPayouts keeps what is owed, sending it and the ledger together: a second
+// run, or a statement committed by hand meanwhile, would work on an old ledger.
+func lockPayouts(data string) (unlock func(), err error) {
+	unlock, err = lockFile(filepath.Join(data, "settle-payouts.lock"), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		return nil, fmt.Errorf("another payout run is under way: %w", err)
+	}
+	return unlock, nil
+}
+
+func lockFile(path string, how int) (unlock func(), err error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { f.Close() }, nil // closing drops the lock
+}
+
+func failedPath(data string) string { return filepath.Join(data, "settle-failed.json") }
+
+// readFailed: the transactions known to have failed, and when a person was
+// told (zero: not yet). Only a note, for telling once and for the admin
+// lists: nothing is paid or cancelled on it.
+func readFailed(data string) map[string]time.Time {
+	m := map[string]time.Time{}
+	if b, err := os.ReadFile(failedPath(data)); err == nil && json.Unmarshal(b, &m) != nil || m == nil {
+		return map[string]time.Time{}
+	}
+	return m
+}
+
+// tellFailed tells a person, once per transaction, of open refunds and
+// payouts whose transfer failed on chain. BITLLM_GW_ALERT names a program
+// that is given the text; without it the log line is all.
+func (c *settleCfg) tellFailed(j map[string]journalEntry, open []Refund) {
+	if c.dryRun || c.sendFn != nil {
+		return
+	}
+	unlock, err := lockFile(failedPath(c.data)+".lock", syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		return // another run is at it
+	}
+	defer unlock()
+	isOpen := map[string]bool{}
+	for _, rf := range open {
+		isOpen["refund:"+rf.ID] = true
+	}
+	l, err := loadLedger(filepath.Join(c.data, "payouts-ledger.json"))
+	if err != nil {
+		logger.Error("payouts ledger", "err", err)
+		return
+	}
+	done := l.txs()
+	told := readFailed(c.data)
+	rpc := (&Billing{client: &http.Client{Timeout: 15 * time.Second}}).rpc
+	for k, e := range j {
+		if e.Stage != "broadcast" || e.Kind == "refund" && !isOpen[k] || done[strings.ToLower(e.Tx)] {
+			continue
+		}
+		tx := strings.ToLower(e.Tx)
+		at, known := told[tx]
+		if !at.IsZero() {
+			continue
+		}
+		if !known {
+			ch, ok := chainByName(e.Chain)
+			if !ok || failedOnChain(rpc, ch, tx) != nil {
+				continue
+			}
+			// Noted first: where no note can be written, nobody is told
+			// again and again.
+			told[tx] = time.Time{}
+			if err := writeJSONAtomic(failedPath(c.data), told); err != nil {
+				logger.Error("cannot note a transfer that failed on chain, will try again next run", "err", err)
+				return
+			}
+		}
+		text := "BitLLM: a refund's transfer failed on chain, no money moved. Send it again or cancel it: see GET /admin/refunds"
+		if e.Kind == "payout" {
+			text = "BitLLM: a provider payout's transfer failed on chain, no money moved. Send it again: see GET /admin/payouts"
+		}
+		logger.Error(text)
+		if p := os.Getenv("BITLLM_GW_ALERT"); p != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err := exec.CommandContext(ctx, p, text).Run()
+			cancel()
+			if err != nil {
+				logger.Error("the alert program failed, will try again next run", "err", err)
+				continue
+			}
+		}
+		told[tx] = time.Now().UTC()
+		if err := writeJSONAtomic(failedPath(c.data), told); err != nil {
+			logger.Error("cannot note that a person was told", "err", err)
+			return
+		}
+	}
+}
+
+func (b *Billing) chainNamed(name string) ChainCfg {
+	if c, ok := b.chains[name]; ok {
+		return c
+	}
+	c, _ := chainByName(name)
+	return c
+}
+
+// resend sets a transfer that failed on chain to be sent again by the next
+// settle run, for kind "refund" or "payout". It names the failed transaction,
+// so a click that comes twice or late counts once. again is true when it was
+// set already.
+func (b *Billing) resend(kind, id, tx string) (again bool, err error) {
+	dir := filepath.Dir(b.path)
+	unlock, err := lockJournal(dir)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	j, err := readJournal(dir)
+	if err != nil {
+		return false, err
+	}
+	e, ok := j[kind+":"+id]
+	if !ok || e.Tx == "" || !strings.EqualFold(e.Tx, tx) {
+		return false, fmt.Errorf("%s %s has no transfer %s waiting", kind, id, tx)
+	}
+	if kind == "refund" {
+		var rf Refund
+		b.mu.Lock()
+		for _, x := range b.st.Refunds {
+			if x.ID == id && x.PaidTx == "" {
+				rf = *x
+			}
+		}
+		b.mu.Unlock()
+		if rf.ID == "" {
+			return false, fmt.Errorf("refund %s is paid or cancelled", id)
+		}
+		if b.KeysPath != "" && !rf.ByPerson && refundHolds(b.KeysPath)(rf.Key) {
+			return false, fmt.Errorf("refund %s is held: its key was ended as leaked, or with no reason on file; cancel it and refund the owner", id)
+		}
+	}
+	switch e.Stage {
+	case "failed":
+		return true, nil
+	case "broadcast":
+	default:
+		return false, fmt.Errorf("%s %s is %s: it cannot be sent again", kind, id, e.Stage)
+	}
+	if err := failedOnChain(b.rpc, b.chainNamed(e.Chain), e.Tx); err != nil {
+		return false, fmt.Errorf("%s %s may still have paid: %v", kind, id, err)
+	}
+	e.Stage, e.At = "failed", time.Now().UTC() // what settle sends (again)
+	if err := appendJournal(dir, e); err != nil {
+		return false, err
+	}
+	logger.Warn("a transfer that failed on chain will be sent again", "kind", kind)
+	return false, nil
+}
+
+// txs: every transaction in the ledger, lowercase.
+func (l *Ledger) txs() map[string]bool {
+	done := map[string]bool{}
+	for _, r := range l.Runs {
+		for _, txs := range []map[string]string{r.Txs, r.TxsETH} {
+			for _, tx := range txs {
+				done[strings.ToLower(tx)] = true
+			}
+		}
+	}
+	return done
+}
+
+// openPayout is a payout transfer with no known good end.
+type openPayout struct {
+	journalEntry
+	Failed bool `json:"failed_on_chain,omitempty"`
+}
+
+func (b *Billing) openPayouts() ([]openPayout, error) {
+	dir := filepath.Dir(b.path)
+	j, err := readJournal(dir)
+	if err != nil {
+		return nil, err
+	}
+	l, err := loadLedger(filepath.Join(dir, "payouts-ledger.json"))
+	if err != nil {
+		return nil, err
+	}
+	done := l.txs()
+	told := readFailed(dir)
+	out := []openPayout{}
+	for _, e := range j {
+		if e.Kind == "payout" && e.Stage != "failed" && (e.Tx == "" || !done[strings.ToLower(e.Tx)]) {
+			_, failed := told[strings.ToLower(e.Tx)]
+			out = append(out, openPayout{e, failed})
+		}
+	}
+	return out, nil
+}
+
+func (b *Billing) failedRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /admin/payouts", func(w http.ResponseWriter, r *http.Request) {
+		out, err := b.openPayouts()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
+	})
+	for _, kind := range []string{"refund", "payout"} {
+		mux.HandleFunc("POST /admin/"+kind+"s/retry", func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+				http.Error(w, "Content-Type: application/json", 415)
+				return
+			}
+			var req struct{ ID, Tx string }
+			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req) != nil || req.ID == "" || req.Tx == "" {
+				http.Error(w, `send {"id": "...", "tx": "0x..."}, the transfer that failed`, 400)
+				return
+			}
+			again, err := b.resend(kind, req.ID, req.Tx)
+			switch {
+			case err != nil:
+				http.Error(w, err.Error(), 409)
+			case again:
+				fmt.Fprintln(w, "this was asked for before; nothing changed")
+			default:
+				fmt.Fprintln(w, "the next settle run sends it again")
+			}
+		})
+	}
+}

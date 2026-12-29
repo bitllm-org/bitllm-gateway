@@ -201,15 +201,7 @@ func appendJournal(data string, e journalEntry) error {
 // lockJournal keeps "is this refund still to be sent" and the journal line
 // that starts it together, against CancelRefund in the gateway.
 func lockJournal(data string) (unlock func(), err error) {
-	f, err := os.OpenFile(journalPath(data)+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return func() { f.Close() }, nil // closing drops the lock
+	return lockFile(journalPath(data)+".lock", syscall.LOCK_EX)
 }
 
 // startRefund writes the intent line if the refund is still to be sent. The
@@ -440,13 +432,12 @@ func settleRefunds(c *settleCfg) error {
 	if err := c.adminDo("GET", "/admin/refunds", nil, &open); err != nil {
 		return err
 	}
-	if len(open) == 0 {
-		return nil
-	}
 	j, err := readJournal(c.data)
 	if err != nil {
 		return err
 	}
+	c.tellFailed(j, open) // first: a transfer below can take long
+	told := readFailed(c.data)
 	for _, rf := range open {
 		chain, ok := chainByName(rf.Chain)
 		if !ok {
@@ -459,6 +450,10 @@ func settleRefunds(c *settleCfg) error {
 				if err := c.adminDo("POST", "/admin/refunds/paid", map[string]string{"id": rf.ID, "tx": e.Tx}, nil); err != nil {
 					return err
 				}
+				continue
+			}
+			if _, ok := told[strings.ToLower(e.Tx)]; ok && e.Stage == "broadcast" {
+				logger.Info("a refund that failed on chain waits for a person")
 				continue
 			}
 			if e.Stage == "broadcast" && c.mined(chain, e.Tx) {
@@ -537,6 +532,11 @@ func chainByName(name string) (ChainCfg, bool) {
 // the transaction, so it is never paid twice. Unclaimed nodes and small
 // amounts stay unsettled and carry over.
 func settlePayouts(c *settleCfg, to time.Time) error {
+	unlock, err := lockPayouts(c.data)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	st, ledger, ledgerPath, err := prepareStatement(c.data, c.specPath, c.node, to)
 	if err != nil {
 		return err
@@ -684,7 +684,7 @@ func settleCmd(args []string) error {
 	if v := os.Getenv("BITLLM_GW_SETTLE_RPC"); v != "" { // a local fork, for testing
 		ch.RPC = v
 		for i := range defaultChains {
-			defaultChains[i].RPC = v
+			defaultChains[i].RPC, defaultChains[i].VerifyRPC = v, v
 		}
 	}
 	c.chain = ch

@@ -384,7 +384,8 @@ nothing here: ask for a signature from the wallet that paid the top-up, or from 
 address the key was given to. Then, on the admin listener:
 
 1. `POST /admin/refunds/cancel {"id"}` for each held refund puts it back on the balance. One with
-   `"sending"` went out or may have, so it cannot be cancelled. Check its transaction (without one, the pool
+   `"sending"` went out or may have, so it cannot be cancelled unless its transfer failed on chain (below).
+   Check its transaction (without one, the pool
    wallet's history). Only if it certainly did not pay and can no longer land, add
    `{"kind":"refund","id":"...","stage":"failed"}` as a line to `settle-journal.jsonl`, then cancel it. Do not
    pay the owner before that is certain.
@@ -418,5 +419,11 @@ wallet's 12 words, which are never logged):
 
 A journal (`settle-journal.jsonl`) records each transfer before and after it is sent. A transfer
 that never left (no gas, RPC down) is retried next time; one that left with an unknown result is
-never resent, and counts once its receipt shows success. Without gas on a chain nothing is sent
+never resent, and counts once its receipt shows success. One that failed on chain (both RPCs show
+status 0 in the same, final block) moved no money and waits for a person, who is told once (the
+program named in `BITLLM_GW_ALERT` gets the text; without it only the log). `GET /admin/refunds` and
+`GET /admin/payouts` show it with `"failed_on_chain": true` and its transaction. Then
+`POST /admin/refunds/retry {"id","tx"}` or `POST /admin/payouts/retry {"id","tx"}` has the next settle
+run send it again, or `POST /admin/refunds/cancel {"id"}` puts a refund back on the key's balance. Each
+looks at the chain again first, and refuses while the outcome is not certain. Without gas on a chain nothing is sent
 on it. `GET /payouts` publishes every settled statement with its transactions.
