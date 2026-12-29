@@ -739,10 +739,15 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			var credit int64
 			if sp == nil || sp.Models[c].Free { // free tokens pay nothing at a partner
 				if n, _, ok := g.afford(g.sellPriceIn(sp, c), avail, inBound, reserved, full); !ok || n < full {
-					// A small balance: free tokens for the worst case too, so
-					// that it does no worse than none. Only then, because
-					// other requests cannot use them meanwhile.
-					reserved += g.reserveMore(k.ID, ip, daily, inBound+full-reserved)
+					// A small balance: free tokens for the worst case too.
+					// Only then, because other requests cannot use them
+					// meanwhile.
+					more := g.reserveMore(k.ID, ip, daily, inBound+full-reserved)
+					if _, _, ok := g.afford(g.sellPriceIn(sp, c), avail, inBound, reserved+more, outCap); ok {
+						reserved += more
+					} else { // still not enough: this one is not tried
+						g.unreserve(k.ID, ip, more)
+					}
 				}
 				credit = reserved
 			}
