@@ -199,6 +199,9 @@ func (s *ethNodes) signedBy(ctx context.Context, addr, msg string, sig []byte) (
 		if errors.As(err, &re) && re.reverted() {
 			return false, nil
 		}
+		if err == nil && (len(raw) == 0 || string(raw) == "null") { // it does not know, as in ask
+			err = errors.New("a node gave no answer to eth_call")
+		}
 		if last = err; err == nil {
 			return string(raw) == `"0x`+magic+strings.Repeat("0", 56)+`"`, nil
 		}

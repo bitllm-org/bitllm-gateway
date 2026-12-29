@@ -727,7 +727,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// the balance does not cover is not tried.
 	var held int64
 	var outCaps map[string]int64 // paid requests: the output limit at each candidate
-	if paid && g.billing != nil {
+	for try := 1; paid && g.billing != nil; try++ {
 		avail := g.billing.Available(k.ID)
 		outCaps = map[string]int64{}
 		full := outCap
@@ -755,8 +755,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 				outCaps[c], want = n, max(want, cost)
 			}
 		}
-		cands = slices.DeleteFunc(cands, func(c string) bool { _, ok := outCaps[c]; return !ok })
-		if len(cands) == 0 {
+		if len(outCaps) == 0 {
 			g.unreserve(k.ID, ip, reserved)
 			apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
 				"the balance ($%.4f) does not cover this request (about %d input tokens) at this model's price; prepay: POST /billing/invoice", float64(avail)/1e6, est))
@@ -766,10 +765,16 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		// check above and overdraw together.
 		if held = g.billing.Hold(k.ID, want); held < want {
 			g.billing.Release(k.ID, held)
+			held = 0
+			if try < 5 {
+				continue // another one took part of it meanwhile: look again at what is left
+			}
 			g.unreserve(k.ID, ip, reserved)
 			apiError(w, r, http.StatusPaymentRequired, "quota", "the balance not held by this key's other requests in flight does not cover this one; wait for them or prepay: POST /billing/invoice")
 			return
 		}
+		cands = slices.DeleteFunc(cands, func(c string) bool { _, ok := outCaps[c]; return !ok })
+		break
 	}
 
 	// One prefix cache per key on servers that partition theirs (vLLM

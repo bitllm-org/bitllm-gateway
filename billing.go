@@ -52,9 +52,10 @@ type Billing struct {
 
 	mu     sync.Mutex
 	st     billingState
-	holds  map[string]int64  // micro-USD held by paid requests in flight, per key
-	dirty  bool              // balances changed by Charge, saved by Flush
-	window map[string]uint64 // blocks per eth_getLogs call, halved on errors
+	holds  map[string]int64    // micro-USD held by paid requests in flight, per key
+	dirty  bool                // balances changed by Charge, saved by Flush
+	window map[string]uint64   // blocks per eth_getLogs call, halved on errors
+	redo   map[string]*scanGap // blocks whose second look failed
 
 	gasMu    sync.Mutex // never held with mu
 	gasCache map[string]gasQuote
@@ -491,7 +492,7 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 	if b.MaxBalance > 0 {
 		pending := int64(0)
 		for _, inv := range b.st.Invoices {
-			if inv.Key == key && inv.PaidTx == "" && !inv.over(now) {
+			if inv.Key == key && inv.PaidTx == "" && (!inv.over(now) || b.paidSoonLocked(inv)) {
 				pending += worth(inv)
 			}
 		}
@@ -531,7 +532,7 @@ func (b *Billing) holdsETHLocked(key string) bool {
 		return true
 	}
 	for _, inv := range b.st.Invoices {
-		if inv.Key == key && inv.PaidTx == "" && inv.Currency == curETH && !inv.over(b.now()) {
+		if inv.Key == key && inv.PaidTx == "" && inv.Currency == curETH && (!inv.over(b.now()) || b.paidSoonLocked(inv)) {
 			return true
 		}
 	}
@@ -540,6 +541,21 @@ func (b *Billing) holdsETHLocked(key string) bool {
 
 // over: a transfer sent now no longer pays the invoice.
 func (inv *Invoice) over(now time.Time) bool { return !now.Before(inv.Expires.Add(invoiceGrace)) }
+
+// paidSoonLocked: a transfer for just this invoice was seen and waits.
+func (b *Billing) paidSoonLocked(inv *Invoice) bool {
+	name, unit := inv.Chain, big.NewInt(1)
+	if inv.Currency == curETH {
+		name, unit = inv.Chain+":eth", big.NewInt(1e9) // wei, invoiced in gwei
+	}
+	want := new(big.Int).Mul(big.NewInt(inv.Units), unit)
+	for _, p := range b.st.Pending {
+		if v, ok := new(big.Int).SetString(strings.TrimPrefix(p.Log.Data, "0x"), 16); ok && p.Chain == name && v.Cmp(want) == 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // pruneLocked drops unpaid invoices some time past their grace, which also
 // frees their amounts for reuse, and paid ones older than 90 days. The grace
@@ -692,6 +708,76 @@ func (b *Billing) confirmed(ctx context.Context, c ChainCfg, l logEntry) bool {
 	return false
 }
 
+// scanGap: blocks (lo, hi] below the cursor that had no second look, read
+// win at a time.
+type scanGap struct {
+	lo, hi, win uint64
+	fails       int // small reads refused in a row
+}
+
+const (
+	gapReads = 4       // reads of a gap per round
+	gapFails = 5       // small reads refused in a row before giving up a part
+	gapMax   = 500_000 // blocks; the oldest beyond it are given up
+)
+
+// readGap keeps the chain's gap up to date after a second look at (from,
+// cursor] that got to upTo, and, when that worked, reads a little of what is
+// missing. Where an RPC refuses, it tries smaller reads, then gives up the
+// older half: an RPC that no longer has those blocks must not hold up the rest.
+func (b *Billing) readGap(chain string, from, upTo, cursor, safe, win uint64, failed error, fetch func(lo, hi uint64) ([]logEntry, uint64, error)) []logEntry {
+	b.mu.Lock()
+	g := b.redo[chain]
+	b.mu.Unlock()
+	if g == nil {
+		if failed == nil {
+			return nil
+		}
+		g = &scanGap{lo: upTo, win: maxWindow}
+	}
+	n := *g // the lock is not held while reading
+	if failed != nil {
+		n.hi = cursor
+	} else {
+		n.hi = min(n.hi, from) // the rest has just been read
+	}
+	if n.hi > n.lo+gapMax {
+		logger.Warn("blocks not read a second time", "chain", chain, "from", n.lo+1, "to", n.hi-gapMax)
+		n.lo = n.hi - gapMax
+	}
+	var out []logEntry
+	for i := 0; failed == nil && i < gapReads && n.lo < n.hi && n.hi <= safe; i++ {
+		size := min(n.win, win)
+		part, _, err := fetch(n.lo, min(n.hi, n.lo+size))
+		if err == nil {
+			out = append(out, part...)
+			n.lo = min(n.hi, n.lo+size)
+			n.win, n.fails = min(2*size, maxWindow), 0
+			continue
+		}
+		if size > 100 {
+			n.win = size / 2
+		} else if n.fails++; n.fails >= gapFails {
+			n.fails = 0
+			skip := (n.hi - n.lo + 1) / 2
+			logger.Warn("blocks not read a second time", "chain", chain, "from", n.lo+1, "to", n.lo+skip, "err", err)
+			n.lo += skip
+		}
+		break
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n.lo >= n.hi {
+		delete(b.redo, chain)
+		return out
+	}
+	if b.redo == nil {
+		b.redo = map[string]*scanGap{}
+	}
+	b.redo[chain] = &n
+	return out
+}
+
 // scan reads Transfer logs to the pool address on a chain: Overlap blocks
 // below the cursor again (a lagging RPC may have returned nothing for them),
 // then up to one window past it, in chunks of at most the window, so the
@@ -745,14 +831,15 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 		return out, done, nil
 	}
 	// The overlap below the cursor is a second look; an error there is
-	// logged but does not hold the cursor back. Only the new range does.
+	// logged but does not hold the cursor back. Only the new range does. The
+	// blocks it did not reach are kept as a gap and read a few at a time.
 	var logs []logEntry
 	if started && from < cursor {
-		old, _, oerr := fetch(from, cursor)
+		old, upTo, oerr := fetch(from, cursor)
 		if oerr != nil {
 			logger.Warn("chain rescan failed", "chain", c.Name, "err", oerr)
 		}
-		logs = old
+		logs = append(old, b.readGap(c.Name, from, upTo, cursor, safe, win, oerr, fetch)...)
 	}
 	fresh, done, err := fetch(cursor, to)
 	logs = append(logs, fresh...)
@@ -891,6 +978,9 @@ func (b *Billing) scan(ctx context.Context, c ChainCfg) error {
 	}
 	// Forget seen logs well below what any rescan can reach again.
 	floor := b.st.Cursor[c.Name] - min(b.st.Cursor[c.Name], 2*c.Overlap+maxWindow)
+	if g := b.redo[c.Name]; g != nil {
+		floor = min(floor, g.lo) // these blocks are read again: what was credited must stay known
+	}
 	for id, blk := range b.st.SeenBlock {
 		if strings.HasPrefix(id, c.Name+":") && blk < floor {
 			delete(b.st.SeenBlock, id)
