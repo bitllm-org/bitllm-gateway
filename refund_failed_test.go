@@ -24,6 +24,9 @@ type failNode struct {
 	final    uint64            // the finalized block; the receipts are in block 100
 	down     bool
 	head     uint64
+	age      int64 // of blocks, in seconds
+	waiting  bool  // a transfer of the wallet is not mined
+	pays     map[string]failPay
 	receipts int
 }
 
@@ -32,28 +35,65 @@ func (n *failNode) set(f func()) { n.mu.Lock(); f(); n.mu.Unlock() }
 func (n *failNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.down {
-		http.Error(w, "busy", 503)
-		return
-	}
 	var q struct {
 		Method string
 		Params []any
 	}
 	json.NewDecoder(r.Body).Decode(&q)
+	if n.down && q.Method != "eth_getTransactionCount" { // down once a transfer is out
+		http.Error(w, "busy", 503)
+		return
+	}
 	var res any
 	switch q.Method {
 	case "eth_getTransactionReceipt":
 		n.receipts++
 		if st, ok := n.status[q.Params[0].(string)]; ok {
 			res = map[string]string{"transactionHash": q.Params[0].(string), "status": st, "blockHash": n.block, "blockNumber": "0x64"}
+			if p, ok := n.pays[q.Params[0].(string)]; ok && !p.eth {
+				res = map[string]any{"transactionHash": q.Params[0], "status": st, "blockHash": n.block, "blockNumber": "0x64", "logs": usdcLogs(p.to, p.units)}
+			}
 		}
 	case "eth_getBlockByNumber":
-		res = map[string]string{"number": fmt.Sprintf("0x%x", n.final), "hash": "0xf1"}
+		res = map[string]string{"number": fmt.Sprintf("0x%x", n.final), "hash": "0xf1", "timestamp": fmt.Sprintf("0x%x", time.Now().Unix()-n.age)}
 	case "eth_blockNumber":
 		res = fmt.Sprintf("0x%x", n.head)
+	case "eth_getTransactionByHash":
+		if p, ok := n.pays[q.Params[0].(string)]; ok && p.eth {
+			res = map[string]string{"hash": q.Params[0].(string), "to": p.to, "value": fmt.Sprintf("0x%x", p.units*1e9)}
+		}
+	case "eth_getTransactionCount":
+		res = "0x7"
+		if q.Params[1] == "pending" && n.waiting {
+			res = "0x8"
+		}
 	}
 	json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
+}
+
+// failPay: what a transaction sends.
+type failPay struct {
+	to    string
+	units int64
+	eth   bool
+}
+
+func usdcLogs(to string, units int64) []logEntry {
+	pad := "0x000000000000000000000000"
+	return []logEntry{{Address: defaultChains[0].Token, Topics: []string{transferSig, pad + testPayTo[2:], pad + strings.ToLower(to[2:])}, Data: fmt.Sprintf("0x%064x", units)}}
+}
+
+// pays: transaction n succeeded and sends this.
+func (r *failRig) pays(n int, to string, units int64, eth bool) {
+	r.chain(n, "0x1")
+	for _, x := range []*failNode{r.n1, r.n2} {
+		x.set(func() {
+			if x.pays == nil {
+				x.pays = map[string]failPay{}
+			}
+			x.pays[failTx(n)] = failPay{to, units, eth}
+		})
+	}
 }
 
 type failRig struct {
@@ -446,6 +486,8 @@ func TestFailedMarkPaidNotSaved(t *testing.T) {
 	r.settle("-refunds")
 	id := r.refund().ID
 	r.post("/admin/refunds/retry", map[string]string{"id": id, "tx": failTx(1)})
+	r.post("/admin/refunds/hand", map[string]string{"id": id})
+	r.pays(77, failTo, 3_000_000, false)
 	good := r.b.path
 	r.b.mu.Lock()
 	r.b.path = filepath.Join(r.dir, "nodir", "billing.json")
@@ -511,31 +553,6 @@ func TestFailedLeakedKeyRetry(t *testing.T) {
 	}
 	if code == 200 && strings.Contains(m, "sends it again") {
 		t.Errorf("held refund, but the answer is %q", m)
-	}
-}
-
-func TestFailedCommitDuringSettle(t *testing.T) {
-	c, _ := settleFixture(t)
-	n := 0
-	c.sendFn = func(ChainCfg, string, int64, bool) (string, bool, error) {
-		n++
-		if n == 1 {
-			if err := payoutsCmd([]string{"-data", c.data, "-spec", c.specPath, "-node", c.node, "-commit"}); err != nil {
-				t.Log("commit refused:", err)
-				n = 100
-			}
-			return "", false, os.ErrDeadlineExceeded // this run could not send it
-		}
-		return "0x2", true, nil
-	}
-	day := time.Now().UTC().Truncate(24 * time.Hour)
-	settlePayouts(c, day)
-	if n >= 100 {
-		return
-	}
-	settlePayouts(c, day)
-	if n > 1 {
-		t.Fatal("work committed as paid by hand was paid again")
 	}
 }
 

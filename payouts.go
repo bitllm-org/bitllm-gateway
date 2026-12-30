@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -507,8 +508,12 @@ func payoutsCmd(args []string) error {
 	node := fs.String("node", env("BITLLM_GW_UPSTREAM", "http://127.0.0.1:7778"), "the pool's own node, for /audits and /credits")
 	toS := fs.String("to", "", "pay work before this date YYYY-MM-DD (UTC); default today 00:00 UTC")
 	asJSON := fs.Bool("json", false, "print the statement as JSON")
-	commit := fs.Bool("commit", false, "after you have paid it: record the statement in payouts-ledger.json, so its work is not paid again")
+	commit := fs.Bool("commit", false, "gone: see -hand and -paid")
+	hand := addHandFlags(fs)
 	fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%q is not a flag of payouts", fs.Arg(0))
+	}
 
 	to := time.Now().UTC().Truncate(24 * time.Hour)
 	if *toS != "" {
@@ -519,13 +524,12 @@ func payoutsCmd(args []string) error {
 		to = t
 	}
 	if *commit {
-		unlock, err := lockPayouts(*data)
-		if err != nil {
-			return err
-		}
-		defer unlock()
+		return errors.New("-commit is gone: it recorded work as paid that settle could be paying too. Before paying by hand: -hand ADDRESS; after: -paid ID -tx 0x...")
 	}
-	st, ledger, ledgerPath, err := prepareStatement(*data, *specPath, *node, to)
+	if done, err := hand.run(*data, *specPath, *node, to); done {
+		return err
+	}
+	st, _, _, err := prepareStatement(*data, *specPath, *node, to)
 	if err != nil {
 		return err
 	}
@@ -537,18 +541,6 @@ func payoutsCmd(args []string) error {
 		}
 	} else {
 		printStatement(st, to)
-	}
-	if *commit {
-		for pm, t := range st.Settle {
-			if t.After(ledger.Settled[pm]) {
-				ledger.Settled[pm] = t
-			}
-		}
-		ledger.Runs = append(ledger.Runs, LedgerRun{At: time.Now().UTC(), To: to, PayTo: st.PayTo, PayToETH: st.PayToETH})
-		if err := writeJSONAtomic(ledgerPath, ledger); err != nil {
-			return err
-		}
-		fmt.Println("\ncommitted to", ledgerPath)
 	}
 	return nil
 }

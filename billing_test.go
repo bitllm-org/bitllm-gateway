@@ -349,13 +349,17 @@ func TestRefundFlow(t *testing.T) {
 	if len(open) != 1 || open[0].Units != 6_000_000-19_501 || open[0].Fee != 19_501 {
 		t.Fatalf("admin refunds: %s", rr.Body.String())
 	}
-	if err := b.MarkRefundPaid(open[0].ID, "0xpaid"); err != nil {
+	bothConfirm(b, open[0].Address)
+	if _, err := b.RefundByHand(open[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, body := f.do("GET", "/billing", "", f.bearer()); !strings.Contains(body, `"status":"sent"`) || !strings.Contains(body, `"tx":"0xpaid"`) {
+	if err := b.MarkRefundPaid(open[0].ID, failTx(5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, body := f.do("GET", "/billing", "", f.bearer()); !strings.Contains(body, `"status":"sent"`) || !strings.Contains(body, `"tx":"`+failTx(5)+`"`) {
 		t.Fatalf("a paid refund: %s", body)
 	}
-	if err := b.MarkRefundPaid(open[0].ID, "0xagain"); err == nil {
+	if err := b.MarkRefundPaid(open[0].ID, failTx(6)); err == nil {
 		t.Fatal("paid twice")
 	}
 }

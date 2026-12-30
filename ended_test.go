@@ -288,7 +288,11 @@ func TestRefundChangedDuringSettle(t *testing.T) {
 		if err := b.CancelRefund(b.st.Refunds[2].ID); err != nil {
 			t.Error(err)
 		}
-		if err := b.MarkRefundPaid(b.st.Refunds[2].ID, "0xbyhand"); err != nil {
+		bothConfirm(b, "0x"+strings.Repeat("ee", 20))
+		if _, err := b.RefundByHand(b.st.Refunds[2].ID); err != nil {
+			t.Error(err)
+		}
+		if err := b.MarkRefundPaid(b.st.Refunds[2].ID, failTx(5)); err != nil {
 			t.Error(err)
 		}
 		return "0x1", true, http.ErrHandlerTimeout // out, result unknown

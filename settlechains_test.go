@@ -25,7 +25,7 @@ func bhCast(t *testing.T) (*settleCfg, string) {
 	if err := os.WriteFile(cast, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return &settleCfg{cast: cast, mnemonic: filepath.Join(dir, "account.words")}, log
+	return &settleCfg{data: dir, cast: cast, mnemonic: filepath.Join(dir, "account.words")}, log
 }
 
 // A buyer's ETH held on ethereum is money in the ethereum wallet, not in the

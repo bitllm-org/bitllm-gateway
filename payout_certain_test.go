@@ -236,12 +236,17 @@ func TestUnknownOutcomeIsToldOnce(t *testing.T) {
 	if a := p.alertLines(); a[0] != "" {
 		t.Fatalf("told at once: %q", a)
 	}
-	b, _ := os.ReadFile(journalPath(p.dir)) // two hours pass
-	for _, d := range []int{0, 1} {
-		h := time.Now().UTC().Add(-time.Duration(d) * time.Hour).Format("T15:")
-		b = []byte(strings.ReplaceAll(string(b), h, time.Now().UTC().Add(-3*time.Hour).Format("T15:")))
+	j, err := readJournal(p.dir) // three hours pass
+	if err != nil || len(j) != 1 {
+		t.Fatal(j, err)
 	}
-	os.WriteFile(journalPath(p.dir), b, 0o600)
+	os.Remove(journalPath(p.dir))
+	for _, en := range j {
+		en.At = en.At.Add(-3 * time.Hour)
+		if err := appendJournal(p.dir, en); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for range 3 {
 		p.settle("-refunds")
 	}
@@ -273,18 +278,7 @@ func TestPayoutCrashBeforeTheLedger(t *testing.T) {
 // bothShowPaid: for fake casts, both RPCs of every chain show any
 // transaction as paid. It returns their URL.
 func bothShowPaid(t *testing.T) string {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var q struct {
-			Method string
-			Params []any
-		}
-		json.NewDecoder(r.Body).Decode(&q)
-		var res any = "0x1000"
-		if q.Method == "eth_getTransactionReceipt" {
-			res = map[string]any{"transactionHash": q.Params[0], "status": "0x1", "blockHash": "0xb1", "blockNumber": "0x1"}
-		}
-		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
-	}))
+	srv := httptest.NewServer(http.HandlerFunc(showPaid))
 	old := append([]ChainCfg(nil), defaultChains...)
 	t.Cleanup(func() { copy(defaultChains, old); srv.Close() })
 	for i := range defaultChains {
@@ -491,4 +485,20 @@ func TestNoted(t *testing.T) {
 			t.Error(tx, ok)
 		}
 	}
+}
+
+func showPaid(w http.ResponseWriter, r *http.Request) {
+	var q struct {
+		Method string
+		Params []any
+	}
+	json.NewDecoder(r.Body).Decode(&q)
+	var res any = "0x1000"
+	switch q.Method {
+	case "eth_getBlockByNumber":
+		res = map[string]any{"number": "0x1", "timestamp": fmt.Sprintf("0x%x", time.Now().Unix())}
+	case "eth_getTransactionReceipt":
+		res = map[string]any{"transactionHash": q.Params[0], "status": "0x1", "blockHash": "0xb1", "blockNumber": "0x1"}
+	}
+	json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": res})
 }

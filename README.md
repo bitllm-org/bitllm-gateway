@@ -196,11 +196,15 @@ Each answered request adds one line to `work.jsonl` in the data directory: model
 provider (time to first token and tokens per second, for streams). It has the key id, no prompt and no text.
 
     bitllm-gateway payouts -spec pool.json              # what is owed now
-    bitllm-gateway payouts -spec pool.json -commit      # after paying it: record it
+    bitllm-gateway payouts -spec pool.json -hand 0xADDR # before paying an address by hand: register it
+    bitllm-gateway payouts -paid ID -tx 0x...           # after: its transaction, into the ledger
+    bitllm-gateway payouts -undo ID -not-sent           # nobody sent it: settle pays it
 
-prints what each provider is owed for all unsettled work before `-to` (default today), and with
-`-commit` records in `payouts-ledger.json` how far each provider and model is paid, so no work is
-paid twice and held work comes back in a later statement. `pool.example.json` shows the spec: the pool's standard models
+prints what each provider is owed for all unsettled work before `-to` (default today). `payouts-ledger.json`
+has how far each provider and model is paid, so no work is
+paid twice and held work comes back in a later statement. **Never pay by hand what is not registered**: settle
+could be paying it too. What is registered settle leaves alone, and `-paid` needs both RPCs to confirm the
+transaction and that it sends the amount to the address in one plain transfer. Give `-hand` the same `-data`, `-spec` and `-node` as settle, and one transaction per payout. `pool.example.json` shows the spec: the pool's standard models
 (weights hash, quant, engine family: MLX 4-bit and NVFP4 of the same weights are separate entries),
 pay per million tokens in the fast and economy lane, and the fast bar (max time to first token, min
 tokens per second). A running gateway reloads the `-spec` file within ~5 s of a save, no restart: a
@@ -373,7 +377,9 @@ Reports are counted per node and per address (20 a day each) and for the pool (5
   is `abuse` (what the abuse checks write) or `closed`; `leaked`, or no reason on file, needs a person
   (below). `POST /admin/assign` works for revoked keys. The hourly `settle -refunds` run pays refunds
   from the pool wallet (below); by hand it is
-  `GET /admin/refunds`, then `POST /admin/refunds/paid {"id","tx"}`. This is a promise, not a
+  `GET /admin/refunds`, then by hand: `POST /admin/refunds/hand {"id"}` (settle leaves it alone from then on),
+  send it, `POST /admin/refunds/paid {"id","tx"}`; not sent after all: `/admin/refunds/hand
+  {"id","undo":true,"not_sent":true}`. This is a promise, not a
   contract guarantee; the contract escrow (x402 batch-settlement) is the plan once there are paying users.
 
 ### Refunding a leaked key
@@ -421,7 +427,12 @@ A journal (`settle-journal.jsonl`) records each transfer before and after it is 
 that never left (no gas, RPC down) is retried next time; one that left with an unknown result is
 never resent, and counts as paid once both RPCs show its receipt with success, in the same block and
 deep enough; a later run then writes it into the ledger. Until that is known the work it was for is not
-paid again, whatever address its provider names meanwhile, and a person is told once after an hour.
+paid again, whatever address its provider names meanwhile, and a person is told once after an hour, as of
+one that was started an hour ago and has no transaction (a run was cut short, or a person is paying it by hand).
+A run waits ten minutes at most for a transfer to be mined. The next one goes out only when both RPCs show the
+wallet's earlier transfers mined or gone, so a stuck one delays the rest on its chain but is never doubled; a
+person is told once when nothing could be sent there for an hour. To free it, send 0 ETH from the wallet to itself
+with the stuck transfer's nonce and a higher fee; the stuck payment itself stays held.
 `settle-owed.json` says whose work each open payout is for. A payout of a version before it has no such
 note: a person is told, and unpaid work from before that payout waits until a note is added by hand, under the
 payout's id from `GET /admin/payouts`: `{"who": address, "amount": its units in USD or ETH, "to": the day,

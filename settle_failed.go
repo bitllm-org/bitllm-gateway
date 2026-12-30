@@ -112,7 +112,8 @@ func failedPath(data string) string { return filepath.Join(data, "settle-failed.
 
 // readFailed: the transactions known to have failed, and when a person was
 // told (zero: not yet); "unknown:" before one tells of no known end, "whose:"
-// before a payout that does not say whose work it was for. Only a note, for
+// before a payout that does not say whose work it was for, "started:" before
+// one with no transaction, "blocked ..." before a chain where nothing can be sent. Only a note, for
 // telling once and for the admin lists: nothing is paid or cancelled on it.
 func readFailed(data string) map[string]time.Time {
 	m := map[string]time.Time{}
@@ -154,10 +155,34 @@ func (c *settleCfg) tellFailed(j map[string]journalEntry, open []Refund) {
 	done := l.txs()
 	told := readFailed(c.data)
 	rpc := ownRPC()
+	for _, ch := range defaultChains { // also when nothing tries to send meanwhile
+		if _, ok := told["blocked last:"+ch.Name]; !ok {
+			continue
+		}
+		free, err := lockFile(filepath.Join(c.data, "settle-send.lock"), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err != nil {
+			continue // a run is sending: its own transfer waits, that is no trouble
+		}
+		for try := 1; ; try++ { // one bad answer is none either
+			if _, err = c.lookNonce(ch); err == nil || try == 3 {
+				break
+			}
+			time.Sleep(min(confirmWait, 3*time.Second))
+		}
+		free()
+		if err != nil {
+			c.stillBlocked(told, ch.Name, "")
+		} else {
+			c.free(told, ch.Name)
+		}
+	}
 	for k, e := range j {
 		tx := strings.ToLower(e.Tx)
 		if _, ok := noted(owed, e); err == nil && e.Kind == "payout" && !ok && e.Stage != "failed" && !done[tx] {
 			c.tell(told, "whose:"+cmp.Or(tx, e.ID), "BitLLM: a provider payout of an older version is not in the ledger and does not say whose work it was for. Older unpaid work waits until a person settles it: see GET /admin/payouts and the README")
+		}
+		if _, ok := noted(owed, e); e.Stage == "intent" && (ok || e.Kind == "refund") && time.Since(e.At) > unknownAfter && (e.Kind == "payout" || isOpen[k]) {
+			c.tell(told, "started:"+k+e.At.Format(time.RFC3339), "BitLLM: a "+e.Kind+" was started over an hour ago and has no transaction on record: a run was cut short, or a person is paying it by hand. It is held and nothing is sent for it: see GET /admin/"+e.Kind+"s and the README")
 		}
 		if e.Stage != "broadcast" || e.Kind == "refund" && !isOpen[k] || done[tx] {
 			continue
@@ -312,6 +337,7 @@ func (b *Billing) openPayouts() ([]openPayout, error) {
 }
 
 func (b *Billing) failedRoutes(mux *http.ServeMux) {
+	b.handRoutes(mux)
 	mux.HandleFunc("GET /admin/payouts", func(w http.ResponseWriter, r *http.Request) {
 		out, err := b.openPayouts()
 		if err != nil {

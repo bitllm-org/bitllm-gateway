@@ -1,0 +1,423 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"math"
+	"math/big"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Paying by hand uses settle's journal and locks: a person first registers
+// what they will pay, which settle then takes as under way and leaves alone,
+// and afterwards names the transaction, which both RPCs must confirm.
+
+// settle-hand.json: "kind:id" -> when it was registered, which is also the
+// time of its journal line. Only a line with that very time is by hand.
+// "first:kind:id": when it was registered first.
+func handPath(data string) string { return filepath.Join(data, "settle-hand.json") }
+
+func readHand(data string) (map[string]time.Time, error) {
+	m := map[string]time.Time{}
+	b, err := os.ReadFile(handPath(data))
+	if os.IsNotExist(err) {
+		return m, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, fmt.Errorf("%s: %w", handPath(data), err)
+	}
+	if m == nil {
+		m = map[string]time.Time{}
+	}
+	return m, nil
+}
+
+// byHand: the journal's last word on e is that a person is paying it.
+func byHand(hand map[string]time.Time, e journalEntry) bool {
+	at, ok := hand[e.Kind+":"+e.ID]
+	return ok && e.Stage == "intent" && e.Tx == "" && at.Equal(e.At)
+}
+
+// startByHand registers e. The caller holds lockJournal and has checked that
+// nothing of it is under way.
+func startByHand(data string, e journalEntry) error {
+	hand, err := readHand(data)
+	if err != nil {
+		return err
+	}
+	e.Stage, e.Tx, e.At = "intent", "", time.Now().UTC()
+	hand[e.Kind+":"+e.ID] = e.At
+	if first := "first:" + e.Kind + ":" + e.ID; hand[first].IsZero() {
+		hand[first] = e.At // it may be paid, undone by mistake and registered again
+	}
+	if err := writeJSONAtomic(handPath(data), hand); err != nil {
+		return err
+	}
+	return appendJournal(data, e)
+}
+
+// undoByHand gives e back to settle: the person did not pay it.
+func undoByHand(data, kind, id string) error {
+	unlock, err := lockJournal(data)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	j, err := readJournal(data)
+	if err != nil {
+		return err
+	}
+	hand, err := readHand(data)
+	if err != nil {
+		return err
+	}
+	e := j[kind+":"+id]
+	if !byHand(hand, e) {
+		return fmt.Errorf("%s %s is not registered as paid by hand", kind, id)
+	}
+	e.Stage, e.At = "failed", time.Now().UTC()
+	return appendJournal(data, e)
+}
+
+// paidByHand notes the transaction that paid e. The caller holds lockJournal.
+func paidByHand(data string, rpc rpcFunc, c ChainCfg, j map[string]journalEntry, e journalEntry, tx string) error {
+	hand, err := readHand(data)
+	if err != nil {
+		return err
+	}
+	if !byHand(hand, e) {
+		return fmt.Errorf("not registered as paid by hand: register it before paying, so that settle does not send it too")
+	}
+	l, err := loadLedger(filepath.Join(data, "payouts-ledger.json"))
+	if err != nil {
+		return err
+	}
+	used := l.txs()[strings.ToLower(tx)]
+	for _, o := range j {
+		used = used || strings.EqualFold(o.Tx, tx)
+	}
+	if used {
+		return fmt.Errorf("%s is on record for something else", tx)
+	}
+	if failedOnChain(rpc, c, tx) == nil {
+		return fmt.Errorf("%s failed on chain, it paid nothing", tx)
+	}
+	if err := paidOnChain(rpc, c, tx); err != nil {
+		return fmt.Errorf("%s is not confirmed by both RPCs, try again later: %v", tx, err)
+	}
+	if err := paysFor(rpc, c, tx, e); err != nil {
+		return err
+	}
+	at, err := minedAt(rpc, c, tx)
+	if err != nil {
+		return fmt.Errorf("cannot read when %s was mined, try again later: %v", tx, err)
+	}
+	if at.Before(hand["first:"+e.Kind+":"+e.ID].Add(-10 * time.Minute)) {
+		return fmt.Errorf("%s is older than the registration: it paid something else", tx)
+	}
+	e.Stage, e.Tx, e.At = "sent", tx, time.Now().UTC()
+	return appendJournal(data, e)
+}
+
+// paysFor: the transaction itself sends e's amount to e's address, as a plain
+// ETH transfer or a transfer of the chain's USDC. The caller knows it succeeded.
+func paysFor(rpc rpcFunc, c ChainCfg, tx string, e journalEntry) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	got := new(big.Int)
+	want := big.NewInt(e.Units)
+	for _, url := range []string{c.RPC, c.VerifyRPC} {
+		got.SetInt64(0)
+		if e.Currency == curETH {
+			var t ethTx
+			if err := rpc(ctx, url, "eth_getTransactionByHash", []any{tx}, &t); err != nil {
+				return fmt.Errorf("cannot read %s, try again later: %v", tx, err)
+			}
+			if strings.EqualFold(t.To, e.To) {
+				got.Div(hexBig(t.Value), big.NewInt(1e9))
+			}
+		} else {
+			var rc struct{ Logs []logEntry }
+			if err := rpc(ctx, url, "eth_getTransactionReceipt", []any{tx}, &rc); err != nil {
+				return fmt.Errorf("cannot read %s, try again later: %v", tx, err)
+			}
+			topic := "0x000000000000000000000000" + strings.ToLower(strings.TrimPrefix(e.To, "0x"))
+			for _, l := range rc.Logs {
+				if strings.EqualFold(l.Address, c.Token) && isTransferTo(l, topic) {
+					got.Add(got, hexBig(l.Data))
+				}
+			}
+		}
+		if got.Cmp(want) < 0 {
+			return fmt.Errorf("%s does not send the amount to the address this is for (in one plain transfer, the right currency and chain)", tx)
+		}
+	}
+	return nil
+}
+
+func minedAt(rpc rpcFunc, c ChainCfg, tx string) (time.Time, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var rc struct{ BlockNumber string }
+	if err := rpc(ctx, c.RPC, "eth_getTransactionReceipt", []any{tx}, &rc); err != nil {
+		return time.Time{}, err
+	}
+	var blk struct{ Timestamp string }
+	if err := rpc(ctx, c.RPC, "eth_getBlockByNumber", []any{rc.BlockNumber, false}, &blk); err != nil {
+		return time.Time{}, err
+	}
+	n, err := hexU(blk.Timestamp)
+	return time.Unix(int64(n), 0), err
+}
+
+// RefundByHand registers an open refund as one a person will pay.
+func (b *Billing) RefundByHand(id string) (*Refund, error) {
+	dir := filepath.Dir(b.path)
+	unlock, err := lockJournal(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	j, err := readJournal(dir)
+	if err != nil {
+		return nil, err
+	}
+	var rf Refund
+	b.mu.Lock()
+	for _, x := range b.st.Refunds {
+		if x.ID == id && x.PaidTx == "" {
+			rf = *x
+		}
+	}
+	b.mu.Unlock()
+	if rf.ID == "" {
+		return nil, fmt.Errorf("no open refund %s", id)
+	}
+	if e, ok := j["refund:"+id]; ok && e.Stage != "failed" {
+		return nil, fmt.Errorf("refund %s is under way (%s %s): do not pay it", id, e.Stage, e.Tx)
+	}
+	if b.KeysPath != "" && !rf.ByPerson && refundHolds(b.KeysPath)(rf.Key) {
+		return nil, fmt.Errorf("refund %s is held: its key was ended as leaked, or with no reason on file; cancel it and refund the owner", id)
+	}
+	return &rf, startByHand(dir, journalEntry{Kind: "refund", ID: id, To: rf.Address, Units: rf.Units, Currency: rf.Currency, Chain: rf.Chain})
+}
+
+func (b *Billing) handRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /admin/refunds/hand", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "Content-Type: application/json", 415)
+			return
+		}
+		var req struct {
+			ID      string
+			Undo    bool
+			NotSent bool `json:"not_sent"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req) != nil || req.ID == "" {
+			http.Error(w, `send {"id": "..."}, or with "undo": true, "not_sent": true if you did not pay it`, 400)
+			return
+		}
+		if req.Undo {
+			if !req.NotSent {
+				http.Error(w, `settle would pay it again. Only if nobody sent it: {"id": "...", "undo": true, "not_sent": true}`, 409)
+				return
+			}
+			if err := undoByHand(filepath.Dir(b.path), "refund", req.ID); err != nil {
+				http.Error(w, err.Error(), 409)
+				return
+			}
+			fmt.Fprintln(w, "settle pays it again")
+			return
+		}
+		rf, err := b.RefundByHand(req.ID)
+		if err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(struct {
+			*Refund
+			Note string `json:"note"`
+		}{rf, "send exactly units (micro-USDC, or gwei with currency ETH) to address in one plain transfer from an ordinary wallet; ETH from a contract wallet or an exchange cannot be confirmed"})
+	})
+}
+
+// payoutByHand registers what the statement owes an address as paid by hand
+// and says what to send. The caller holds lockPayouts.
+func (c *settleCfg) payoutByHand(addr string, to time.Time) error {
+	addr = strings.ToLower(strings.TrimSpace(addr))
+	if to.After(time.Now()) {
+		return errors.New("-to is in the future: work done until then would count as paid")
+	}
+	if !validPayTo(addr) {
+		return errors.New("-hand needs the payout address")
+	}
+	if err := c.recordPayouts(); err != nil {
+		return err
+	}
+	st, ledger, _, err := prepareStatement(c.data, c.specPath, c.node, to)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockJournal(c.data)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	j, err := readJournal(c.data)
+	if err != nil {
+		return err
+	}
+	owed, err := readOwed(c.data)
+	if err != nil {
+		return err
+	}
+	unsettled := unrecordedPayouts(j, ledger, owed, to)
+	held := c.heldBack(j, ledger, owed, st)
+	st.without(held)
+	n := 0
+	for _, part := range []struct {
+		pay  map[string]float64
+		end  string
+		unit float64
+		cur  string
+	}{{st.PayTo, "", 1e6, ""}, {st.PayToETH, ":eth", 1e9, curETH}} {
+		for who, v := range part.pay {
+			units := int64(math.Floor(v * part.unit))
+			if strings.ToLower(who) != addr || units == 0 {
+				continue
+			}
+			id := to.Format(time.DateOnly) + ":" + addr + part.end
+			if tx := unsettled[addr+part.end]; tx != "" {
+				return fmt.Errorf("an earlier payout to this address is not settled (%s): do not pay it", tx)
+			}
+			if e, ok := j["payout:"+id]; ok && e.Stage != "failed" {
+				return fmt.Errorf("a payout to this address is under way or was made today (%s %s): do not pay it", e.Stage, e.Tx)
+			}
+			if err := c.noteOwed(id, owedPayout{Who: who, Amount: v, To: to, Chain: c.chain.Name, Settle: covers(st, held, addr, part.end != "")}); err != nil {
+				return err
+			}
+			if err := startByHand(c.data, journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Currency: part.cur, Chain: c.chain.Name}); err != nil {
+				return err
+			}
+			n++
+			fmt.Printf("registered %s\n  send %.*f %s to %s on %s, then: payouts -paid %s -tx 0x...\n  in one plain transfer from an ordinary wallet: ETH from a contract wallet or an exchange cannot be confirmed\n  not paying it: payouts -undo %s -not-sent\n",
+				id, int(math.Log10(part.unit)), float64(units)/part.unit, map[bool]string{true: "ETH", false: "USDC"}[part.end != ""], who, c.chain.Name, id, id)
+		}
+	}
+	if n == 0 {
+		return errors.New("nothing to pay to this address")
+	}
+	return nil
+}
+
+// payoutPaid notes the transaction of a payout made by hand and writes it
+// into the ledger. The caller holds lockPayouts.
+func (c *settleCfg) payoutPaid(id, tx string) error {
+	tx = strings.TrimSpace(tx)
+	unlock, err := lockJournal(c.data)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	j, err := readJournal(c.data)
+	if err != nil {
+		return err
+	}
+	e := j["payout:"+id]
+	if e.Stage == "sent" && tx != "" && strings.EqualFold(e.Tx, tx) {
+		return c.recordPayouts() // cut short last time
+	}
+	ch, ok := chainByName(e.Chain)
+	if !ok {
+		return fmt.Errorf("no payout %s", id)
+	}
+	if err := paidByHand(c.data, ownRPC(), ch, j, e, tx); err != nil {
+		return err
+	}
+	return c.recordPayouts()
+}
+
+// once is a flag that may be given one time: of "-hand A -hand B" only B
+// would be registered.
+type once struct {
+	v     string
+	given bool
+}
+
+func (o *once) String() string { return o.v }
+
+func (o *once) Set(v string) error {
+	if o.given {
+		return errors.New("given twice")
+	}
+	if o.v, o.given = strings.TrimSpace(v), true; o.v == "" {
+		return errors.New("empty")
+	}
+	return nil
+}
+
+// handFlags are payouts' flags for paying by hand.
+type handFlags struct {
+	hand, paid, tx, undo once
+	chain                *string
+	notSent              *bool
+}
+
+func addHandFlags(fs *flag.FlagSet) *handFlags {
+	h := &handFlags{
+		chain:   fs.String("chain", "ethereum", "chain you pay on, for -hand"),
+		notSent: fs.Bool("not-sent", false, "with -undo: nobody sent it, settle may pay it"),
+	}
+	fs.Var(&h.hand, "hand", "before paying this `address` by hand: register it, so that settle does not pay it too")
+	fs.Var(&h.paid, "paid", "after paying by hand: the `id` -hand gave; with -tx")
+	fs.Var(&h.tx, "tx", "the `transaction` that paid it")
+	fs.Var(&h.undo, "undo", "the `id` -hand gave, if nobody sent it; with -not-sent")
+	return h
+}
+
+// run does what the flags ask for; false = none was given.
+func (h *handFlags) run(data, specPath, node string, to time.Time) (bool, error) {
+	n := 0
+	for _, o := range []once{h.hand, h.paid, h.undo} {
+		if o.given {
+			n++
+		}
+	}
+	if n == 0 && !h.tx.given && !*h.notSent {
+		return false, nil
+	}
+	if n != 1 || h.tx.given != h.paid.given {
+		return true, errors.New("give one of -hand ADDRESS, -paid ID -tx 0x..., -undo ID -not-sent")
+	}
+	if h.undo.given && !*h.notSent {
+		return true, errors.New("settle would pay it again: add -not-sent, only if nobody sent it")
+	}
+	ch, ok := chainByName(*h.chain)
+	if !ok {
+		return true, fmt.Errorf("unknown chain %q", *h.chain)
+	}
+	unlock, err := lockPayouts(data)
+	if err != nil {
+		return true, err
+	}
+	defer unlock()
+	c := &settleCfg{data: data, specPath: specPath, node: node, chain: ch}
+	switch {
+	case h.hand.v != "":
+		return true, c.payoutByHand(h.hand.v, to)
+	case h.paid.v != "":
+		return true, c.payoutPaid(h.paid.v, h.tx.v)
+	}
+	return true, undoByHand(data, "payout", h.undo.v)
+}

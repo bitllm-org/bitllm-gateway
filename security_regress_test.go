@@ -141,7 +141,7 @@ func secCast(t *testing.T, failSign, failPublish bool) (*settleCfg, string) {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(dir, "address"), []byte(testPayTo), 0o600)
-	return &settleCfg{cast: cast, mnemonic: filepath.Join(dir, "account.words")}, args
+	return &settleCfg{data: dir, cast: cast, mnemonic: filepath.Join(dir, "account.words")}, args
 }
 
 func secCalls(t *testing.T, args, verb string) []string {
@@ -185,13 +185,16 @@ func TestSecSendHasGasLimit(t *testing.T) {
 // sent": settle would sign a new one and pay twice. A failure while signing
 // is.
 func TestSecPublishFailureIsBroadcast(t *testing.T) {
+	chain := secChain
+	chain.VerifyRPC = bothShowPaid(t)
+	chain.RPC = chain.VerifyRPC
 	c, _ := secCast(t, false, true)
-	tx, broadcast, err := c.send(secChain, "0x"+strings.Repeat("cd", 20), 1000, false)
+	tx, broadcast, err := c.send(chain, "0x"+strings.Repeat("cd", 20), 1000, false)
 	if err == nil || !broadcast || tx != "0x"+strings.Repeat("a", 64) {
 		t.Fatalf("publish failure: tx %q broadcast %v err %v", tx, broadcast, err)
 	}
 	c, args := secCast(t, true, false)
-	tx, broadcast, err = c.send(secChain, "0x"+strings.Repeat("cd", 20), 1000, false)
+	tx, broadcast, err = c.send(chain, "0x"+strings.Repeat("cd", 20), 1000, false)
 	if err == nil || broadcast || tx != "" || len(secCalls(t, args, "publish")) != 0 {
 		t.Fatalf("sign failure: tx %q broadcast %v err %v", tx, broadcast, err)
 	}

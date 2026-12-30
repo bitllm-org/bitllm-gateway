@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -39,6 +40,7 @@ type settleCfg struct {
 	sendFn                                  func(chain ChainCfg, addr string, units int64, eth bool) (string, bool, error) // tests replace it
 	walletFn                                func(chain ChainCfg) (usdc, gwei int64, err error)                             // tests replace it
 	onSign                                  func(tx string) error                                                          // told the hash before a transfer goes out; an error stops it
+	stuck                                   map[string]error                                                               // chains where an earlier transfer holds up the next
 	gasFn                                   func(chain ChainCfg) (gwei float64, err error)                                 // tests replace it
 }
 
@@ -235,12 +237,15 @@ func (c *settleCfg) gasOn(chain ChainCfg) (bool, string) {
 	}
 	_, own, err := c.poolOwn(chain)
 	if err != nil {
+		c.unread(chain)
 		return false, err.Error()
 	}
 	gwei, err := c.gasPrice(chain)
 	if err != nil {
+		c.unread(chain)
 		return false, "cannot read the gas price: " + err.Error()
 	}
+	c.unblock(chain.Name + " (reading the wallet)")
 	// Gas is paid from the pool's own ETH, never from buyers' ETH.
 	if need := max(0.00002, 3*transferGas*gwei/1e9); float64(own)/1e9 < need { // a few transfers
 		return false, fmt.Sprintf("the pool wallet has %.6f ETH of its own on %s (beyond buyers' ETH) and needs %.6f: add a little for gas", float64(own)/1e9, chain.Name, need)
@@ -313,6 +318,17 @@ const sendGasUSDC = 100_000
 // transaction, and signing a new one would pay twice. (Publishing the same
 // signed transaction again is always safe: it carries its nonce.)
 func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx string, broadcast bool, err error) {
+	// One transfer at a time, whichever run it is of: two would take the same
+	// nonce, and only one of them could land.
+	unlock, err := lockFile(filepath.Join(c.data, "settle-send.lock"), syscall.LOCK_EX)
+	if err != nil {
+		return "", false, err
+	}
+	defer unlock()
+	nonce, err := c.nonce(chain)
+	if err != nil {
+		return "", false, err // nothing sent
+	}
 	args := []string{"mktx", chain.Token, "transfer(address,uint256)(bool)", addr, strconv.FormatInt(units, 10),
 		"--gas-limit", strconv.Itoa(sendGasUSDC)}
 	if eth {
@@ -322,9 +338,11 @@ func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx
 		// transfer needs 21000; a contract that needs more just fails.
 		args = []string{"mktx", addr, "--value", strconv.FormatInt(units, 10) + "000000000", "--gas-limit", strconv.Itoa(refundGasETH)}
 	}
-	args = append(args, "--mnemonic", c.mnemonic, "--rpc-url", chain.RPC)
+	args = append(args, "--nonce", strconv.FormatUint(nonce, 10), "--mnemonic", c.mnemonic, "--rpc-url", chain.RPC)
 	var stderr bytes.Buffer
-	mk := exec.Command(c.cast, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), castWait)
+	defer cancel()
+	mk := exec.CommandContext(ctx, c.cast, args...)
 	mk.Stderr = &stderr
 	out, err := mk.Output()
 	raw := strings.TrimSpace(string(out))
@@ -341,14 +359,32 @@ func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx
 			return "", false, fmt.Errorf("cannot note the transfer: %w", err) // nothing sent
 		}
 	}
-	stderr.Reset()
-	pub := exec.Command(c.cast, "publish", raw, "--rpc-url", chain.RPC, "--async")
-	pub.Stderr = &stderr
-	out, err = pub.Output()
-	if got := strings.TrimSpace(string(out)); err != nil || !strings.EqualFold(got, tx) {
-		return tx, true, fmt.Errorf("publish %s: %v %q: %s; it may have gone out, a person must check (never sign a new one for it)", tx, err, got, strings.TrimSpace(stderr.String()))
+	// Publishing the same signed transfer again is safe. Without a node that has
+	// it the run stops on this chain, or the rest would end up unknown as well.
+	for try := 1; ; try++ {
+		stderr.Reset()
+		pctx, pcancel := context.WithTimeout(context.Background(), castWait)
+		pub := exec.CommandContext(pctx, c.cast, "publish", raw, "--rpc-url", chain.RPC, "--async")
+		pub.Stderr = &stderr
+		out, err = pub.Output()
+		pcancel()
+		got := strings.TrimSpace(string(out))
+		if err == nil && strings.EqualFold(got, tx) || c.knownTx(chain, tx) {
+			c.unblock(chain.Name + " (publishing)")
+			break
+		}
+		if try == 3 {
+			err = fmt.Errorf("publish %s: %v %q: %s; it may have gone out, a person must check (never sign a new one for it)", tx, err, got, strings.TrimSpace(stderr.String()))
+			c.block(chain.Name, " (publishing)", err)
+			return tx, true, err
+		}
+		time.Sleep(min(confirmWait, 5*time.Second))
 	}
-	rc := exec.Command(c.cast, "receipt", tx, "status", "--rpc-url", chain.RPC, "--confirmations", "1")
+	// Some transfers never land: dropped, or the fee is too low. Then this run
+	// stops waiting, and the next transfer goes out once nonce finds the way free.
+	rctx, rcancel := context.WithTimeout(context.Background(), receiptWait)
+	defer rcancel()
+	rc := exec.CommandContext(rctx, c.cast, "receipt", tx, "status", "--rpc-url", chain.RPC, "--confirmations", "1")
 	st, err := rc.Output()
 	if err != nil {
 		return tx, true, fmt.Errorf("sent %s, no receipt yet: %v", tx, err)
@@ -365,6 +401,151 @@ func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx
 		if time.Now().After(end) {
 			return tx, true, fmt.Errorf("sent %s, not confirmed by both RPCs yet: %v", tx, err)
 		}
+	}
+}
+
+// castWait: how long signing or publishing may take; receiptWait: how long a
+// run waits for a transfer to be mined.
+var castWait, receiptWait = 2 * time.Minute, 10 * time.Minute
+
+// nonce of the next transfer. It errs while an earlier transfer still waits to
+// be mined (this one could not land before it, and with the same nonce would
+// push it out or be refused), or while the RPCs disagree. After a transfer was
+// dropped its nonce is free again: should both land, only one can.
+func (c *settleCfg) nonce(chain ChainCfg) (uint64, error) {
+	if err := c.stuck[chain.Name]; err != nil {
+		return 0, err
+	}
+	for end := time.Now().Add(confirmWait); ; time.Sleep(min(confirmWait, 5*time.Second)) {
+		n, err := c.lookNonce(chain)
+		if err == nil {
+			c.unblock(chain.Name)
+			return n, nil
+		}
+		if time.Now().After(end) {
+			c.block(chain.Name, "", err)
+			return 0, err
+		}
+	}
+}
+
+// lookNonce: the wallet's next nonce if every RPC says the same, with nothing waiting.
+func (c *settleCfg) lookNonce(chain ChainCfg) (uint64, error) {
+	rpc, who := ownRPC(), c.walletAddress()
+	var seen []uint64
+	for i, url := range []string{chain.RPC, chain.VerifyRPC} {
+		for _, tag := range []string{"latest", "pending"} {
+			if url == "" {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			var h string
+			err := rpc(ctx, url, "eth_getTransactionCount", []any{who, tag}, &h)
+			cancel()
+			if err != nil {
+				return 0, fmt.Errorf("RPC %d does not give the wallet's nonce: %v", i+1, err)
+			}
+			n, err := hexU(h)
+			if err != nil {
+				return 0, fmt.Errorf("RPC %d: cannot read the wallet's nonce", i+1)
+			}
+			seen = append(seen, n)
+		}
+	}
+	for _, n := range seen {
+		if n != seen[0] {
+			return 0, fmt.Errorf("an earlier transfer on %s still waits to be mined, or the RPCs disagree (nonces %v)", chain.Name, seen)
+		}
+	}
+	return seen[0], nil
+}
+
+// knownTx: a node of the chain has the transaction.
+func (c *settleCfg) knownTx(chain ChainCfg, tx string) bool {
+	rpc := ownRPC()
+	for _, url := range []string{chain.RPC, chain.VerifyRPC} {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		var t struct{ Hash string }
+		err := rpc(ctx, url, "eth_getTransactionByHash", []any{tx}, &t)
+		cancel()
+		if err == nil && strings.EqualFold(t.Hash, tx) {
+			return true
+		}
+	}
+	return false
+}
+
+// block: this run sends nothing more on the chain.
+func (c *settleCfg) block(chain, what string, why error) {
+	if c.stuck == nil {
+		c.stuck = map[string]error{}
+	}
+	c.stuck[chain] = why
+	c.note(chain, what)
+}
+
+// unread: the wallet or the gas price could not be read, so one payment waits.
+// The others of this run still try.
+func (c *settleCfg) unread(chain ChainCfg) {
+	what := " (reading the wallet)"
+	if _, err := c.lookNonce(chain); err != nil {
+		what = "" // the same trouble, looked at again every hour
+	}
+	c.note(chain.Name, what)
+}
+
+func (c *settleCfg) note(chain, what string) {
+	if c.dryRun {
+		return
+	}
+	unlock, err := lockFile(failedPath(c.data)+".lock", syscall.LOCK_EX)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	c.stillBlocked(readFailed(c.data), chain, what)
+}
+
+// stillBlocked notes that nothing can be sent on the chain now; what tells
+// apart what is broken. A person is told once when that has been so for an hour.
+// The caller holds the lock
+// of settle-failed.json. A last time long ago was another matter: runs look
+// every hour while it lasts.
+func (c *settleCfg) stillBlocked(told map[string]time.Time, chain, what string) {
+	key := chain + what
+	now := time.Now().UTC()
+	if last := told["blocked last:"+key]; now.Sub(last) > 3*unknownAfter {
+		delete(told, "blocked told:"+key)
+		told["blocked since:"+key] = now
+	}
+	told["blocked last:"+key] = now
+	if err := writeJSONAtomic(failedPath(c.data), told); err != nil {
+		logger.Error("cannot note that a chain is blocked", "err", err)
+		return
+	}
+	if now.Sub(told["blocked since:"+key]) > unknownAfter {
+		c.tell(told, "blocked told:"+key, "BitLLM: nothing can be sent on "+chain+" for over an hour, refunds and payouts there wait: an earlier transfer is not mined yet, or an RPC does not answer. See the log of settle and the README")
+	}
+}
+
+func (c *settleCfg) unblock(key string) {
+	if _, ok := readFailed(c.data)["blocked last:"+key]; !ok {
+		return
+	}
+	unlock, err := lockFile(failedPath(c.data)+".lock", syscall.LOCK_EX)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	c.free(readFailed(c.data), key)
+}
+
+func (c *settleCfg) free(told map[string]time.Time, key string) {
+	for _, k := range []string{"since:", "last:", "told:"} {
+		delete(told, "blocked "+k+key)
+	}
+	if err := writeJSONAtomic(failedPath(c.data), told); err != nil {
+		logger.Error("cannot note that a chain is free again", "err", err)
 	}
 }
 
@@ -455,6 +636,7 @@ func settleRefunds(c *settleCfg) error {
 	}
 	c.tellFailed(j, open) // first: a transfer below can take long
 	told := readFailed(c.data)
+	var late error // paid, but the gateway could not note it yet
 	for _, rf := range open {
 		chain, ok := chainByName(rf.Chain)
 		if !ok {
@@ -465,7 +647,7 @@ func settleRefunds(c *settleCfg) error {
 		if e, seen := j[key]; seen && e.Stage != "failed" {
 			if e.Stage == "sent" { // sent before, not marked: just mark it
 				if err := c.adminDo("POST", "/admin/refunds/paid", map[string]string{"id": rf.ID, "tx": e.Tx}, nil); err != nil {
-					return err
+					late = err // the next run marks it
 				}
 				continue
 			}
@@ -518,11 +700,12 @@ func settleRefunds(c *settleCfg) error {
 		}
 		appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "sent", Tx: tx, At: time.Now().UTC()})
 		if err := c.adminDo("POST", "/admin/refunds/paid", map[string]string{"id": rf.ID, "tx": tx}, nil); err != nil {
-			return err
+			late = err
+			continue
 		}
 		logger.Info("refund paid", "id", rf.ID, "currency", rf.Currency, "units", rf.Units, "to", rf.Address, "tx", tx)
 	}
-	return nil
+	return late
 }
 
 // mined: both RPCs show that a transaction succeeded.
@@ -741,7 +924,8 @@ func settleCmd(args []string) error {
 		}
 	}
 	c.chain = ch
-	if *refunds { // each looks at the gas on its own chain
+	var failed error // of the refunds: the payouts do not wait for them
+	if *refunds {    // each looks at the gas on its own chain
 		if !c.dryRun {
 			if unlock, err := lockPayouts(c.data); err == nil {
 				if err := c.recordPayouts(); err != nil {
@@ -750,18 +934,16 @@ func settleCmd(args []string) error {
 				unlock()
 			}
 		}
-		if err := settleRefunds(c); err != nil {
-			return err
-		}
+		failed = settleRefunds(c)
 	}
 	if *payouts {
 		if ok, why := c.gasOK(); !ok && !c.dryRun {
 			logger.Warn("settle: paying nobody", "why", why)
 			c.dryRun = true
 		}
-		return settlePayouts(c, time.Now().UTC().Truncate(24*time.Hour))
+		return errors.Join(failed, settlePayouts(c, time.Now().UTC().Truncate(24*time.Hour)))
 	}
-	return nil
+	return failed
 }
 
 // servePayouts publishes every settled statement: what each address was

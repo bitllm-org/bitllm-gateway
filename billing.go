@@ -1345,51 +1345,65 @@ func (b *Billing) CancelRefund(id string) error {
 	return fmt.Errorf("no refund %s", id)
 }
 
-// MarkRefundPaid records the transaction that paid a refund.
+// MarkRefundPaid records the transaction that paid a refund: settle's own, or
+// one a person registered first (RefundByHand).
 func (b *Billing) MarkRefundPaid(id, tx string) error {
 	tx = strings.TrimSpace(tx)
 	if tx == "" {
 		return fmt.Errorf("no transaction given")
 	}
 	dir := filepath.Dir(b.path)
+	unlock, err := lockJournal(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	j, err := readJournal(dir)
 	if err != nil {
 		return err
 	}
-	chain := ""
 	b.mu.Lock()
-	for _, rf := range b.st.Refunds {
-		if rf.ID == id {
-			chain = rf.Chain
+	var rf *Refund
+	for _, x := range b.st.Refunds {
+		if x.ID == id {
+			rf = x
 		}
 	}
 	b.mu.Unlock()
-	_, failed := readFailed(dir)[strings.ToLower(tx)]
-	if e := j["refund:"+id]; !failed && e.Stage != "sent" { // marked by hand
-		if strings.EqualFold(e.Tx, tx) {
-			return fmt.Errorf("%s is settle's own transfer: settle marks refund %s paid once its receipt shows success", tx, id)
-		}
-		failed = failedOnChain(b.rpc, b.chainNamed(chain), tx) == nil
+	if rf == nil {
+		return fmt.Errorf("no refund %s", id)
 	}
-	if failed {
-		return fmt.Errorf("%s failed on chain, it did not pay refund %s", tx, id)
+	b.mu.Lock()
+	for _, x := range b.st.Refunds {
+		if x.ID != id && strings.EqualFold(x.PaidTx, tx) {
+			b.mu.Unlock()
+			return fmt.Errorf("%s paid refund %s", tx, x.ID)
+		}
+	}
+	b.mu.Unlock()
+	e := j["refund:"+id]
+	switch own := strings.EqualFold(e.Tx, tx); {
+	case e.Stage == "sent" && own:
+	case own:
+		return fmt.Errorf("%s is settle's own transfer: settle marks refund %s paid once its receipt shows success", tx, id)
+	case e.Stage == "sent":
+		return fmt.Errorf("refund %s was paid by %s", id, e.Tx)
+	default:
+		if err := paidByHand(dir, b.rpc, b.chainNamed(rf.Chain), j, e, tx); err != nil {
+			return fmt.Errorf("refund %s: %w", id, err)
+		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, rf := range b.st.Refunds {
-		if rf.ID == id {
-			if rf.PaidTx != "" {
-				return fmt.Errorf("refund %s already paid by %s", id, rf.PaidTx)
-			}
-			rf.PaidTx = tx
-			if err := b.saveErrLocked(); err != nil {
-				rf.PaidTx = ""
-				return fmt.Errorf("could not save, refund %s is not marked paid; try again before settle runs", id)
-			}
-			return nil
-		}
+	if rf.PaidTx != "" {
+		return fmt.Errorf("refund %s already paid by %s", id, rf.PaidTx)
 	}
-	return fmt.Errorf("no refund %s", id)
+	rf.PaidTx = tx
+	if err := b.saveErrLocked(); err != nil {
+		rf.PaidTx = ""
+		return fmt.Errorf("could not save, refund %s is not marked paid; try again before settle runs", id)
+	}
+	return nil
 }
 
 // --- admin, on a separate listener that the public tunnel does not reach ---
