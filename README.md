@@ -216,7 +216,13 @@ served, and a file that does not load keeps the last good spec. Rules:
   Non-standard model, or no provider named: forfeited. The pool's own hardware
   (`trusted_providers`) is paid without checks or holdback.
 - Holdback: work from the last `holdback_days` is held, not paid. A provider that fails spot checks
-  for any model forfeits everything in the statement. A 1% spot check only deters a cheat that saves
+  for any model forfeits everything in the statement. That includes its attested (`tee`)
+  and `trusted` models and held work; `trusted_providers`, the pool's own hardware, are not affected. Nobody is
+  paid while the pool's node does not report spot checks (it needs `--audit`).
+- `settle-forfeits.json` keeps the failed checks and what was forfeited for them: the work, the amounts in USD
+  and ETH, and an id. A person is told. If it was a mistake, `payouts -restore ID` registers those amounts to be
+  paid by hand, as `-hand` does; after an `-undo`, run `-restore` again.
+- A 1% spot check only deters a cheat that saves
   a little on every request (a coarser quant, a cut context) if getting caught costs far more than
   the one checked request.
 - Payout address = the node's claimed owner (`GET /credits`); unclaimed nodes are listed by node id.

@@ -100,6 +100,9 @@ type Price struct {
 
 // FastBar: a streamed request counts as fast when its first token came within
 // MaxTTFTms and it then ran at MinTokS or more. Anything else is economy.
+// reasonFailedChecks: see settle_forfeits.go.
+const reasonFailedChecks = "failed spot checks"
+
 type FastBar struct {
 	MaxTTFTms int64   `json:"max_ttft_ms"`
 	MinTokS   float64 `json:"min_tok_s"`
@@ -233,9 +236,11 @@ const (
 type auditDoc struct {
 	Enabled bool `json:"enabled"`
 	Peers   []struct {
-		Peer  string `json:"peer"`
-		Model string `json:"model"`
-		State string `json:"state"`
+		Peer   string            `json:"peer"`
+		Model  string            `json:"model"`
+		State  string            `json:"state"`
+		Until  time.Time         `json:"until"` // of "fail": when the node uses it again
+		Checks []json.RawMessage `json:"checks"`
 	} `json:"peers"`
 }
 
@@ -277,6 +282,10 @@ type Statement struct {
 	// ethSuffix, how far its ETH part is (USDC and ETH settle apart, so that
 	// one transfer failing never pays the other twice).
 	Settle map[string]time.Time `json:"-"`
+
+	ownersErr error                     // the owner table could not be read
+	auditsErr error                     // the audit states could not be read: pay nothing by this
+	failed    map[string][]checkFailure // the failures it counts, per provider
 }
 
 // BuildStatement turns work lines into what each provider is owed.
@@ -297,7 +306,8 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 	// a margin so a long stream still running at "to" is not settled past.
 	to = to.Add(-settleMargin)
 	// A provider that failed spot checks for any model forfeits all its
-	// unsettled work, held or not: that is what makes a 1% check bite.
+	// unsettled work, held or not, attested or not: that is what makes a 1%
+	// check bite. Not so the pool's own hardware.
 	failed := map[string]bool{}
 	for k, st := range audits {
 		if st == "fail" {
@@ -334,17 +344,17 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 			k.lane, k.status, k.reason = "-", statusForfeited, "not a standard model of this pool"
 		case w.Provider == "":
 			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, "node did not name the provider"
+		case failed[w.Provider] && !trusted[w.Provider]:
+			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, reasonFailedChecks
 		case ownHW:
 			k.lane, k.status, k.reason = ms.lane(w), statusPaid, "trusted: "+map[bool]string{true: "pool's own hardware", false: ms.Verify}[trusted[w.Provider]]
-		case failed[w.Provider]:
-			k.lane, k.status, k.reason = ms.lane(w), statusForfeited, "failed spot checks"
 		default:
 			k.lane = ms.lane(w)
 			st := audits[pm]
 			if ok && ms.NetModel != "" { // an offer is listed as model@node; the node that checks it knows the model
 				st = audits[w.Provider+"\x00"+ms.NetModel]
 			}
-			if ok && ms.Verify == "time" && st != "fail" {
+			if ok && ms.Verify == "time" && st != auditFailedBefore {
 				st = "pass" // paid on time alone; the holdback below still applies
 			}
 			switch st {
@@ -535,7 +545,7 @@ func payoutsCmd(args []string) error {
 	if done, err := hand.run(*data, *specPath, *node, to); done {
 		return err
 	}
-	st, _, _, err := prepareStatement(*data, *specPath, *node, to)
+	st, _, _, err := prepareStatement(*data, *specPath, *node, to, 0)
 	if err != nil {
 		return err
 	}
@@ -587,7 +597,7 @@ func printStatement(st Statement, to time.Time) {
 
 // prepareStatement loads the spec (with offers), the ledger, the work log,
 // the pool node's audit states and owner table, and builds the statement.
-func prepareStatement(data, specPath, node string, to time.Time) (Statement, *Ledger, string, error) {
+func prepareStatement(data, specPath, node string, to time.Time, wait time.Duration) (Statement, *Ledger, string, error) {
 	spec, err := LoadSpec(specPath)
 	if err != nil {
 		return Statement{}, nil, "", err
@@ -608,24 +618,37 @@ func prepareStatement(data, specPath, node string, to time.Time) (Statement, *Le
 	if err != nil {
 		return Statement{}, nil, "", err
 	}
-	base := strings.TrimSuffix(node, "/")
-	audits := map[string]string{}
-	var ad auditDoc
-	if err := fetchJSON(base+"/audits", &ad); err != nil {
-		fmt.Fprintln(os.Stderr, "warning: no audit states, every line is held:", err)
-	} else {
-		if !ad.Enabled {
-			fmt.Fprintln(os.Stderr, "warning: the pool's node runs without --audit, so nothing is spot-checked and every line is held")
-		}
-		for _, p := range ad.Peers {
-			audits[p.Peer+"\x00"+p.Model] = p.State
-		}
+	fb, err := readForfeits(data)
+	if err != nil {
+		return Statement{}, nil, "", err
+	}
+	ad, auditsErr := fetchAudits(node, wait)
+	if auditsErr != nil {
+		fmt.Fprintln(os.Stderr, "warning: no audit states, nothing is paid by this:", auditsErr)
+	}
+	fb.add(ad.failures(time.Now().UTC()))
+	owners, err := payoutOwners(data, node)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warning: no owner table, paying by node id:", err)
+	}
+	st := BuildStatement(spec, work, to, fb.states(&ad, ledger), owners, ledger.Settled)
+	st.auditsErr, st.ownersErr, st.failed = auditsErr, err, fb.pending(ledger)
+	for _, p := range spec.Trusted {
+		delete(st.failed, p)
+	}
+	return st, ledger, ledgerPath, nil
+}
+
+// payoutOwners: a node's payout address and name. With an error the addresses
+// that nodes signed themselves are there all the same.
+func payoutOwners(data, node string) (map[string][2]string, error) {
+	ob, err := OpenOfferBook(filepath.Join(data, "offers.json"))
+	if err != nil {
+		return map[string][2]string{}, err
 	}
 	owners := map[string][2]string{}
 	var od ownerDoc
-	if err := fetchJSON(base+"/credits", &od); err != nil {
-		fmt.Fprintln(os.Stderr, "warning: no owner table, paying by node id:", err)
-	}
+	err = fetchJSON(strings.TrimSuffix(node, "/")+"/credits", &od)
 	for _, o := range od {
 		for _, n := range o.Nodes {
 			if o.Owner != "" && validPayTo(o.Owner) { // it goes to cast as an argument
@@ -636,6 +659,5 @@ func prepareStatement(data, specPath, node string, to time.Time) (Statement, *Le
 	for node, addr := range ob.PayTo() { // signed by the node itself: wins over the linked account
 		owners[node] = [2]string{addr, owners[node][1]}
 	}
-	st := BuildStatement(spec, work, to, audits, owners, ledger.Settled)
-	return st, ledger, ledgerPath, nil
+	return owners, err
 }

@@ -349,9 +349,12 @@ func (c *settleCfg) payoutByHand(addr string, to time.Time) error {
 	if err := c.recordPayouts(); err != nil {
 		return err
 	}
-	st, ledger, _, err := prepareStatement(c.data, c.specPath, c.node, to)
+	st, ledger, _, err := prepareStatement(c.data, c.specPath, c.node, to, auditsWait)
 	if err != nil {
 		return err
+	}
+	if st.auditsErr != nil {
+		return fmt.Errorf("cannot read the audit states, try again later: %w", st.auditsErr)
 	}
 	unlock, err := lockJournal(c.data)
 	if err != nil {
@@ -395,14 +398,19 @@ func (c *settleCfg) payoutByHand(addr string, to time.Time) error {
 				return err
 			}
 			n++
-			fmt.Printf("registered %s\n  send %.*f %s to %s on %s, then: payouts -paid %s -tx 0x...\n  in one plain transfer from an ordinary wallet: ETH from a contract wallet or an exchange cannot be confirmed\n  not paying it: payouts -undo %s -not-sent\n",
-				id, int(math.Log10(part.unit)), float64(units)/part.unit, map[bool]string{true: "ETH", false: "USDC"}[part.end != ""], who, c.chain.Name, id, id)
+			sayByHand(id, units, part.unit, who, c.chain.Name)
 		}
 	}
 	if n == 0 {
 		return errors.New("nothing to pay to this address")
 	}
 	return nil
+}
+
+// sayByHand tells a person what to send for a payout they registered.
+func sayByHand(id string, units int64, unit float64, who, chain string) {
+	fmt.Printf("registered %s\n  send %.*f %s to %s on %s, then: payouts -paid %s -tx 0x...\n  in one plain transfer from an ordinary wallet: ETH from a contract wallet or an exchange cannot be confirmed\n  not paying it: payouts -undo %s -not-sent\n",
+		id, int(math.Log10(unit)), float64(units)/unit, map[bool]string{true: "ETH", false: "USDC"}[unit == 1e9], who, chain, id, id)
 }
 
 // payoutPaid notes the transaction of a payout made by hand and writes it
@@ -473,9 +481,9 @@ func (o *once) Set(v string) error {
 
 // handFlags are payouts' flags for paying by hand.
 type handFlags struct {
-	hand, paid, tx, undo once
-	chain                *string
-	notSent              *bool
+	hand, paid, tx, undo, restore once
+	chain                         *string
+	notSent                       *bool
 }
 
 func addHandFlags(fs *flag.FlagSet) *handFlags {
@@ -487,13 +495,14 @@ func addHandFlags(fs *flag.FlagSet) *handFlags {
 	fs.Var(&h.paid, "paid", "after paying by hand: the `id` -hand gave; with -tx")
 	fs.Var(&h.tx, "tx", "the `transaction` that paid it")
 	fs.Var(&h.undo, "undo", "the `id` -hand gave, if nobody sent it; with -not-sent")
+	fs.Var(&h.restore, "restore", "pay after all what a provider forfeited by mistake: the `id` in settle-forfeits.json; registers it as -hand does")
 	return h
 }
 
 // run does what the flags ask for; false = none was given.
 func (h *handFlags) run(data, specPath, node string, to time.Time) (bool, error) {
 	n := 0
-	for _, o := range []once{h.hand, h.paid, h.undo} {
+	for _, o := range []once{h.hand, h.paid, h.undo, h.restore} {
 		if o.given {
 			n++
 		}
@@ -502,7 +511,7 @@ func (h *handFlags) run(data, specPath, node string, to time.Time) (bool, error)
 		return false, nil
 	}
 	if n != 1 || h.tx.given != h.paid.given {
-		return true, errors.New("give one of -hand ADDRESS, -paid ID -tx 0x..., -undo ID -not-sent")
+		return true, errors.New("give one of -hand ADDRESS, -restore ID, -paid ID -tx 0x..., -undo ID -not-sent")
 	}
 	if h.undo.given && !*h.notSent {
 		return true, errors.New("settle would pay it again: add -not-sent, only if nobody sent it")
@@ -518,6 +527,8 @@ func (h *handFlags) run(data, specPath, node string, to time.Time) (bool, error)
 	defer unlock()
 	c := &settleCfg{data: data, specPath: specPath, node: node, chain: ch}
 	switch {
+	case h.restore.v != "":
+		return true, c.restore(h.restore.v)
 	case h.hand.v != "":
 		return true, c.payoutByHand(h.hand.v, to)
 	case h.paid.v != "":

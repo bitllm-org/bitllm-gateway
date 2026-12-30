@@ -762,9 +762,18 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 			return err
 		}
 	}
-	st, ledger, ledgerPath, err := prepareStatement(c.data, c.specPath, c.node, to)
+	st, ledger, ledgerPath, err := prepareStatement(c.data, c.specPath, c.node, to, auditsWait)
 	if err != nil {
+		if _, bad := readForfeits(c.data); bad != nil && !c.dryRun {
+			c.tellForfeitsUnreadable()
+		}
 		return err
+	}
+	if st.auditsErr != nil {
+		if !c.dryRun {
+			c.tellOnce("no audits:"+to.Format(time.DateOnly), "BitLLM: this week's payouts wait: the pool's node does not say which providers failed spot checks. Once it answers, start the payouts again")
+		}
+		return fmt.Errorf("no payouts: cannot read the audit states: %w", st.auditsErr)
 	}
 	j, err := readJournal(c.data)
 	if err != nil {
@@ -885,9 +894,13 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 			owedETH[l.Provider] = true
 		}
 	}
+	wait, err := c.forfeit(st, ledger, held, run.At)
+	if err != nil {
+		return err
+	}
 	for pm, t := range st.Settle {
 		provider, _, _ := strings.Cut(pm, "\x00")
-		if held[settledProvider(pm)] {
+		if wait[provider] || held[settledProvider(pm)] {
 			continue
 		}
 		if strings.HasSuffix(pm, ethSuffix) {
@@ -902,7 +915,11 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 		}
 	}
 	ledger.Runs = append(ledger.Runs, run)
-	return writeJSONAtomic(ledgerPath, ledger)
+	if err := writeJSONAtomic(ledgerPath, ledger); err != nil {
+		return err
+	}
+	c.tellForfeits()
+	return nil
 }
 
 func settleCmd(args []string) error {
@@ -947,6 +964,10 @@ func settleCmd(args []string) error {
 				if err := c.recordPayouts(); err != nil {
 					logger.Error("payouts not written into the ledger", "err", err)
 				}
+				if err := c.noteFailures(); err != nil {
+					logger.Warn("cannot note failed spot checks, next run looks again", "err", err)
+				}
+				c.tellForfeits()
 				unlock()
 			}
 		}

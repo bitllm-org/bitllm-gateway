@@ -117,7 +117,7 @@ func (c *settleCfg) heldBack(j map[string]journalEntry, ledger *Ledger, owed map
 		logger.Error("a payout with no known end does not say whose work it was for: older work in its currency waits until a person settles it", "eth", eth)
 		lines, day := st.Lines, strings.SplitN(e.ID, ":", 2)[0]
 		if to, err := time.Parse(time.DateOnly, day); err == nil {
-			if then, _, _, err := prepareStatement(c.data, c.specPath, c.node, to); err == nil {
+			if then, _, _, err := prepareStatement(c.data, c.specPath, c.node, to, 0); err == nil {
 				lines = then.Lines
 			}
 		}

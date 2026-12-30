@@ -52,7 +52,7 @@ func TestOfferSameWeightsAuditPaid(t *testing.T) {
 	defer srv.Close()
 
 	to := time.Now().UTC().Truncate(24 * time.Hour)
-	st, _, _, err := prepareStatement(dir, filepath.Join(dir, "pool.json"), srv.URL, to)
+	st, _, _, err := prepareStatement(dir, filepath.Join(dir, "pool.json"), srv.URL, to, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
