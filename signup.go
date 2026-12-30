@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -23,14 +23,13 @@ type Signup struct {
 	// CF-Connecting-IP behind a Cloudflare tunnel). Empty = the TCP peer.
 	TrustProxyHeader string
 	now              func() time.Time
-
-	mu    sync.Mutex
-	byIP  map[string]time.Time // hashed IP -> last key issued
-	today string
+	*signupSeen
 }
 
 func NewSignup(keysPath, proxyHeader string) *Signup {
-	return &Signup{keysPath: keysPath, TrustProxyHeader: proxyHeader, now: time.Now, byIP: map[string]time.Time{}}
+	s := &Signup{keysPath: keysPath, TrustProxyHeader: proxyHeader, now: time.Now}
+	s.signupSeen = openSignupSeen(filepath.Dir(keysPath), func() time.Time { return s.now() })
+	return s
 }
 
 func (s *Signup) clientIP(r *http.Request) string { return clientIP(r, s.TrustProxyHeader) }
@@ -82,27 +81,14 @@ func (g *Gateway) serveSignup(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusMethodNotAllowed, "invalid", "POST /keys to get a key")
 		return
 	}
-	ipKey := hashedBucket(s.clientIP(r)) // never store the address itself
-	s.mu.Lock()
-	now := s.now()
-	if last, ok := s.byIP[ipKey]; ok && now.Sub(last) < 24*time.Hour {
-		s.mu.Unlock()
-		g.signupWait(w, r, 24*time.Hour-now.Sub(last))
+	wait, undo := s.take(s.clientIP(r))
+	if wait > 0 {
+		g.signupWait(w, r, wait)
 		return
 	}
-	s.byIP[ipKey] = now
-	if d := now.UTC().Format(time.DateOnly); d != s.today { // forget old entries once a day
-		for k, t := range s.byIP {
-			if now.Sub(t) >= 24*time.Hour {
-				delete(s.byIP, k)
-			}
-		}
-		s.today = d
-	}
-	s.mu.Unlock()
-
 	k, tok, err := CreateKey(s.keysPath, "anon", "")
 	if err != nil {
+		undo()
 		logger.Error("signup failed", "err", err)
 		apiError(w, r, http.StatusInternalServerError, "upstream", "could not create a key, try again later")
 		return

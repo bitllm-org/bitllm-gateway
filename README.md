@@ -54,7 +54,9 @@ What it does:
   notes and excerpts for 30 days. The gateway marks those requests for it (`tagKey`); requests of a
   key with a balance are not marked and not read: see `privacy.go`.
 - `POST /keys` a second time within a day gets 429 `signup_limit`, with the time left
-  in `Retry-After`. In `/v1/models`, `free_tokens_for` says whose keys `free_tokens`
+  in `Retry-After`, also after a restart. For that the gateway keeps an HMAC of the address (IPv6:
+  of its /48) and the time in `signup-seen.json` and deletes both after a day. The secret is
+  `signup.secret` in the data directory. In `/v1/models`, `free_tokens_for` says whose keys `free_tokens`
   is for, where new keys have no allowance.
 - Adds to each provider in `/v1/models` the public Hugging Face repo of its
   weights at a commit (`weights`) and their `weights_sha256`. Anyone can

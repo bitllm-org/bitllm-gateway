@@ -122,7 +122,7 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 			needPay = true
 			continue
 		}
-		if g.hosts.down(n) {
+		if g.hostDown(n) {
 			down = true
 			continue
 		}
@@ -144,12 +144,12 @@ func (g *Gateway) candidates(model string, p ProviderPrefs, freeOnly bool) ([]st
 	key := func(n string) float64 {
 		switch p.Sort {
 		case "throughput":
-			if st, ok := g.stats.get(n); ok && st.tokS > 0 {
+			if st, ok := g.stats.get(hostID(n, g.sp().model(n))); ok && st.tokS > 0 {
 				return -st.tokS
 			}
 			return 0
 		case "latency":
-			if st, ok := g.stats.get(n); ok && st.ttftMS > 0 {
+			if st, ok := g.stats.get(hostID(n, g.sp().model(n))); ok && st.ttftMS > 0 {
 				return st.ttftMS
 			}
 			return 1e12

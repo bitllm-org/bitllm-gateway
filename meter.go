@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -67,6 +68,11 @@ type meter struct {
 	bodyIn     int64     // input estimate from the request size, for answers that report no usage
 	lastByte   time.Time
 	now        func() time.Time
+}
+
+// isEventStream: a media type means the same in upper and lower case.
+func isEventStream(contentType string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "text/event-stream")
 }
 
 func newMeter(body io.ReadCloser, sse bool, onClose func(*meter)) *meter {

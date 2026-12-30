@@ -168,6 +168,8 @@ func serve(args []string) error {
 	g.defaultSell = Price{In: *priceIn, Cached: *priceCached, Out: *priceOut}
 	if *openSignup {
 		g.signup = NewSignup(filepath.Join(*data, "keys.json"), *ipHeader)
+	} else {
+		os.Remove(filepath.Join(*data, "signup-seen.json")) // nobody would tidy it
 	}
 	if *stakersF != "" {
 		if *freePoolF <= 0 { // thousands of keys: without a shared cap they own the hardware
@@ -269,6 +271,9 @@ func serve(args []string) error {
 		go g.watchSpec(ctx, *specF, 5*time.Second)
 	}
 	go g.watchHosts(ctx)
+	if g.signup != nil {
+		go g.signup.keepTidy(ctx)
+	}
 	if *payTo != "" {
 		var cs []ChainCfg
 		known := defaultChains

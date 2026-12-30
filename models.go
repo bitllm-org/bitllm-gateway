@@ -251,7 +251,7 @@ func (g *Gateway) addPricing(body []byte) ([]byte, error) {
 			if ms.WeightsSHA256 != "" {
 				pr["weights_sha256"] = ms.WeightsSHA256
 			}
-			if st, ok := g.stats.get(c); ok {
+			if st, ok := g.stats.get(hostID(c, ms)); ok {
 				if st.tokS > 0 {
 					pr["throughput_tok_s"] = math.Round(st.tokS*10) / 10
 				}

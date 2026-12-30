@@ -2,9 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // zeroDaily is a gateway whose new keys get no free tokens (-daily-tokens 0),
@@ -143,7 +143,7 @@ func TestTextsWithoutAllowance(t *testing.T) {
 			t.Errorf("home with an allowance misses %q", want)
 		}
 	}
-	r.g.signup = NewSignup(filepath.Join(r.dir, "keys.json"), "")
+	r.g.signup.now = func() time.Time { return time.Now().Add(25 * time.Hour) } // this address may again
 	if _, body = f.do("POST", "/keys", "", nil); !strings.Contains(body, "Past the free allowance") {
 		t.Errorf("signup with an allowance: %s", body)
 	}

@@ -822,7 +822,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			m.cached = min(m.cached, in)
 		}
 		if m.text.n > 0 {
-			g.hosts.answered(served, time.Now())
+			g.hosts.answered(hostID(served, sp.model(served)), time.Now())
 		}
 		total := in + out
 		if paid && (sp == nil || sp.Models[served].Free) { // also after a fallback to a free model
@@ -870,7 +870,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			}
 			rec.TTFTms, rec.TokS = wk.TTFTms, wk.TokS
 			g.work.Add(wk)
-			g.stats.add(served, wk.TokS, wk.TTFTms)
+			g.stats.add(hostID(served, sp.model(served)), wk.TokS, wk.TTFTms)
 		}
 	}()
 	for i, cand := range cands {
@@ -930,7 +930,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			if resp.StatusCode/100 != 2 {
 				// errors carry no usage and are not charged
 				if resp.StatusCode/100 == 5 || resp.StatusCode == 403 || resp.StatusCode == 404 {
-					g.hosts.failed(cand)
+					g.hosts.failed(hostID(cand, sp.model(cand)))
 				}
 				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 				resp.Body.Close()
@@ -954,7 +954,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 				g.unreserve(k.ID, ip, reserved) // this one answers, and it takes no free tokens
 				reserved = 0
 			}
-			sse := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+			sse := isEventStream(resp.Header.Get("Content-Type"))
 			m = newMeter(resp.Body, sse, nil)
 			m.bodyIn = est
 			m.text.tools = tools

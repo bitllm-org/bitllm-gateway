@@ -42,10 +42,21 @@ type hostState struct {
 
 type hostBook struct {
 	mu    sync.Mutex
-	m     map[string]*hostState // by the name in the spec
+	m     map[string]*hostState // by hostID
 	day   string
 	total int
 }
+
+// hostID names what the book is about: a model on one host. A model that the
+// spec moves to another host keeps its name there, but not its record.
+func hostID(name string, ms *ModelSpec) string {
+	if ms != nil && ms.Peer != "" && ms.NetModel != "" {
+		return offerName(ms.NetModel, ms.Peer)
+	}
+	return name
+}
+
+func (g *Gateway) hostDown(name string) bool { return g.hosts.down(hostID(name, g.sp().model(name))) }
 
 // up says whether the host of a model answers the pool. known is false when
 // nothing recent tells: then the public probe decides.
@@ -87,7 +98,7 @@ func (b *hostBook) failed(name string) {
 	}
 }
 
-// look takes in which hosts the network shows, by name in the spec, forgets
+// look takes in which hosts the network shows, by hostID, forgets
 // those no longer in it, and returns the names to ask now.
 func (b *hostBook) look(shown map[string]bool, now time.Time) []string {
 	b.mu.Lock()
@@ -101,9 +112,14 @@ func (b *hostBook) look(shown map[string]bool, now time.Time) []string {
 	if b.m == nil {
 		b.m = map[string]*hostState{}
 	}
-	for name := range b.m {
-		if _, ok := shown[name]; !ok {
+	for name, s := range b.m {
+		if _, ok := shown[name]; ok {
+			continue
+		}
+		if s.today == 0 {
 			delete(b.m, name)
+		} else { // it may come back today: only how often it was asked still counts
+			*s = hostState{today: s.today}
 		}
 	}
 	var ask []string
@@ -195,10 +211,11 @@ func (g *Gateway) lookAtHosts(ctx context.Context, now time.Time) {
 	if err != nil {
 		return // the pool's own node: no host's fault
 	}
-	shown := map[string]bool{}
+	shown, models := map[string]bool{}, map[string]*ModelSpec{}
 	for name, ms := range sp.Models {
 		if ms.Peer != "" && ms.NetModel != "" {
-			shown[name] = serving[offerName(ms.NetModel, ms.Peer)]
+			id := hostID(name, ms)
+			shown[id], models[id] = serving[id], ms
 		}
 	}
 	var wg sync.WaitGroup
@@ -207,7 +224,7 @@ func (g *Gateway) lookAtHosts(ctx context.Context, now time.Time) {
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			err := g.askHost(ctx, sp.Models[name])
+			err := g.askHost(ctx, models[name])
 			var node *url.Error
 			if ctx.Err() != nil || errors.As(err, &node) && !node.Timeout() {
 				return // stopping, or the pool's own node did not take it
@@ -298,7 +315,7 @@ func (g *Gateway) serving(ctx context.Context) (map[string]bool, error) {
 // listed says whether buyers see a model of the spec: what the pool's node
 // knows of its host decides, else the public probe (nil: unknown, show it).
 func (g *Gateway) listed(name string, ms *ModelSpec, probed map[string]bool) bool {
-	if up, known := g.hosts.up(name, time.Now()); known {
+	if up, known := g.hosts.up(hostID(name, ms), time.Now()); known {
 		return up
 	}
 	if ms.NetModel != "" {
