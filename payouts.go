@@ -111,6 +111,9 @@ const (
 )
 
 func (s *ModelSpec) lane(w Work) string {
+	if w.Lane == laneFast || w.Lane == laneEconomy {
+		return w.Lane // what it was when the work was served
+	}
 	if w.Stream && w.TTFTms > 0 && w.TTFTms <= s.Fast.MaxTTFTms && w.TokS >= s.Fast.MinTokS {
 		return laneFast
 	}
@@ -312,7 +315,10 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 		pm := w.Provider + "\x00" + w.Model
 		ms, ok := spec.Models[w.Model]
 		inUSD := !w.TS.Before(settled[pm])
-		inETH := ok && ms.PassThrough && w.ETHGwei > 0 && !w.TS.Before(settled[pm+ethSuffix])
+		// What the work itself recorded goes first: the spec may have changed
+		// since. Work of a pass-through model has a price, other work a lane.
+		passThrough := ok && (w.Price != nil || ms.PassThrough && (w.Pay == nil || w.Lane == ""))
+		inETH := passThrough && w.ETHGwei > 0 && !w.TS.Before(settled[pm+ethSuffix])
 		if !w.TS.Before(to) || (!inUSD && !inETH) {
 			continue
 		}
@@ -369,7 +375,7 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 			if lp, ok := w.Pay[k.lane]; ok {
 				p = lp
 			}
-			if ms.PassThrough {
+			if passThrough {
 				p = ms.Sell
 				if w.Price != nil {
 					p = *w.Price
@@ -380,7 +386,7 @@ func BuildStatement(spec *PoolSpec, work []Work, to time.Time, audits map[string
 			if w.Charged != nil {
 				v = min(v, float64(*w.Charged)/1e6) // never more than the buyer paid
 			}
-			if ms.PassThrough && w.ETHGwei > 0 && v > 0 { // the buyer paid part of it in ETH: that part is paid in ETH
+			if passThrough && w.ETHGwei > 0 && v > 0 { // the buyer paid part of it in ETH: that part is paid in ETH
 				v *= 1 - min(1, float64(w.ETHMicros)/1e6/v)
 				if inETH {
 					l.ETH += float64(w.ETHGwei) / 1e9

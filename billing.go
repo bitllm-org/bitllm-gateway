@@ -162,7 +162,8 @@ type Refund struct {
 	Held bool `json:"held,omitempty"`
 	// Sending: set only in the admin list. settle's journal has a transfer for
 	// it that went out or may have, so it can no longer be stopped.
-	Sending string `json:"sending,omitempty"`
+	Sending   string  `json:"sending,omitempty"`
+	SendNonce *uint64 `json:"nonce,omitempty"` // with Sending: the nonce of its transfer
 	// Failed: set only in the admin list. That transfer failed on chain and
 	// waits for a person (settle_failed.go).
 	Failed bool `json:"failed_on_chain,omitempty"`
@@ -1298,8 +1299,11 @@ func (b *Billing) requestRefund(key, chain, address string, byPerson bool) ([]*R
 }
 
 // CancelRefund puts a refund that was not sent, or whose transfer certainly
-// failed on chain, back on its key's balance, fee included. The journal lock keeps settle from starting it meanwhile.
-func (b *Billing) CancelRefund(id string) error {
+// moved no money and never will, back on its key's balance, fee included. by is the
+// transaction that took the nonce of one that was dropped. The journal lock keeps
+// settle, and a person who has it sent again, from starting it meanwhile. One
+// write of billing.json decides: the refund goes and the balance grows, or neither.
+func (b *Billing) CancelRefund(id, by string) error {
 	dir := filepath.Dir(b.path)
 	unlock, err := lockJournal(dir)
 	if err != nil {
@@ -1310,12 +1314,27 @@ func (b *Billing) CancelRefund(id string) error {
 	if err != nil {
 		return err
 	}
+	if again, err := resent(dir, id); err != nil {
+		return err
+	} else if again {
+		return fmt.Errorf("refund %s was set to be sent again: it can no longer be cancelled", id)
+	}
 	if e, ok := j["refund:"+id]; ok && (e.Stage != "failed" || e.Tx != "") {
 		if e.Stage != "failed" && e.Stage != "broadcast" {
 			return fmt.Errorf("refund %s went out or may have (%s %s): it cannot be cancelled", id, e.Stage, e.Tx)
 		}
-		if err := failedOnChain(b.rpc, b.chainNamed(e.Chain), e.Tx); err != nil {
+		evidence, err := b.gone(j, e, by)
+		if err != nil {
 			return fmt.Errorf("refund %s went out or may have (%s %s): it cannot be cancelled: %v", id, e.Stage, e.Tx, err)
+		}
+		if evidence != "" { // the same line once more: by itself it changes nothing
+			if !b.isOpen(id) {
+				return fmt.Errorf("refund %s is paid or cancelled", id)
+			}
+			e.Evidence = "a person asked to cancel: " + evidence
+			if err := appendJournal(dir, e); err != nil {
+				return err
+			}
 		}
 	}
 	b.mu.Lock()
@@ -1343,6 +1362,12 @@ func (b *Billing) CancelRefund(id string) error {
 		return nil
 	}
 	return fmt.Errorf("no refund %s", id)
+}
+
+func (b *Billing) isOpen(id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.ContainsFunc(b.st.Refunds, func(rf *Refund) bool { return rf.ID == id && rf.PaidTx == "" })
 }
 
 // MarkRefundPaid records the transaction that paid a refund: settle's own, or
@@ -1389,7 +1414,12 @@ func (b *Billing) MarkRefundPaid(id, tx string) error {
 	case e.Stage == "sent":
 		return fmt.Errorf("refund %s was paid by %s", id, e.Tx)
 	default:
-		if err := paidByHand(dir, b.rpc, b.chainNamed(rf.Chain), j, e, tx); err != nil {
+		e.Currency = rf.Currency // settle's own lines do not say it
+		paid, err := paidByHand(dir, b.rpc, b.chainNamed(rf.Chain), j, e, tx)
+		if err == nil {
+			err = appendJournal(dir, paid)
+		}
+		if err != nil {
 			return fmt.Errorf("refund %s: %w", id, err)
 		}
 	}
@@ -1489,6 +1519,7 @@ func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.H
 		for i, rf := range open {
 			if e, ok := j["refund:"+rf.ID]; ok && e.Stage != "failed" {
 				open[i].Sending = strings.TrimSpace(e.Stage + " " + e.Tx)
+				open[i].SendNonce = e.Nonce
 				_, open[i].Failed = told[strings.ToLower(e.Tx)]
 			} else {
 				open[i].Held = !rf.ByPerson && held(rf.Key)
@@ -1502,12 +1533,15 @@ func (b *Billing) AdminHandler(token string, keyExists func(string) bool) http.H
 			http.Error(w, "Content-Type: application/json", 415)
 			return
 		}
-		var req struct{ ID string }
+		var req struct {
+			ID string
+			By string `json:"replaced_by"`
+		}
 		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil || req.ID == "" {
-			http.Error(w, `send {"id": "..."}`, 400)
+			http.Error(w, `send {"id": "..."}; one whose transfer was dropped needs "replaced_by": "0x...", the transaction that took its nonce`, 400)
 			return
 		}
-		if err := b.CancelRefund(req.ID); err != nil {
+		if err := b.CancelRefund(req.ID, strings.TrimSpace(req.By)); err != nil {
 			http.Error(w, err.Error(), 409)
 			return
 		}

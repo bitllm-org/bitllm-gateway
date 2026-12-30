@@ -28,6 +28,10 @@ type failNode struct {
 	waiting  bool  // a transfer of the wallet is not mined
 	pays     map[string]failPay
 	receipts int
+	half     bool // receipts without hashes
+	noLogs   bool
+	txs      map[string]map[string]string // whole transactions
+	code     map[string]bool              // addresses that are contracts
 }
 
 func (n *failNode) set(f func()) { n.mu.Lock(); f(); n.mu.Unlock() }
@@ -49,18 +53,36 @@ func (n *failNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "eth_getTransactionReceipt":
 		n.receipts++
 		if st, ok := n.status[q.Params[0].(string)]; ok {
-			res = map[string]string{"transactionHash": q.Params[0].(string), "status": st, "blockHash": n.block, "blockNumber": "0x64"}
+			res = map[string]any{"transactionHash": q.Params[0], "status": st, "blockHash": n.block, "blockNumber": "0x64", "logs": []logEntry{}}
 			if p, ok := n.pays[q.Params[0].(string)]; ok && !p.eth {
 				res = map[string]any{"transactionHash": q.Params[0], "status": st, "blockHash": n.block, "blockNumber": "0x64", "logs": usdcLogs(p.to, p.units)}
 			}
+		}
+		if m, ok := res.(map[string]any); ok && n.half {
+			delete(m, "transactionHash")
+			delete(m, "blockHash")
+		}
+		if m, ok := res.(map[string]any); ok && n.noLogs {
+			delete(m, "logs")
 		}
 	case "eth_getBlockByNumber":
 		res = map[string]string{"number": fmt.Sprintf("0x%x", n.final), "hash": "0xf1", "timestamp": fmt.Sprintf("0x%x", time.Now().Unix()-n.age)}
 	case "eth_blockNumber":
 		res = fmt.Sprintf("0x%x", n.head)
+	case "eth_getCode":
+		res = "0x"
+		if n.code[strings.ToLower(q.Params[0].(string))] {
+			res = "0x6001"
+		}
 	case "eth_getTransactionByHash":
-		if p, ok := n.pays[q.Params[0].(string)]; ok && p.eth {
-			res = map[string]string{"hash": q.Params[0].(string), "to": p.to, "value": fmt.Sprintf("0x%x", p.units*1e9)}
+		if t, ok := n.txs[q.Params[0].(string)]; ok {
+			res = t
+			break
+		}
+		if p, ok := n.pays[q.Params[0].(string)]; ok && !p.eth {
+			res = map[string]string{"hash": q.Params[0].(string), "from": "0x00000000000000000000000000000000000000cc", "nonce": "0x1"}
+		} else if ok {
+			res = map[string]string{"from": "0x00000000000000000000000000000000000000cc", "nonce": "0x1", "hash": q.Params[0].(string), "to": p.to, "value": fmt.Sprintf("0x%x", p.units*1e9)}
 		}
 	case "eth_getTransactionCount":
 		res = "0x7"

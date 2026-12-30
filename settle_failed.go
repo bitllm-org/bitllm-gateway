@@ -242,11 +242,11 @@ func (b *Billing) chainNamed(name string) ChainCfg {
 	return c
 }
 
-// resend sets a transfer that failed on chain to be sent again by the next
-// settle run, for kind "refund" or "payout". It names the failed transaction,
-// so a click that comes twice or late counts once. again is true when it was
-// set already.
-func (b *Billing) resend(kind, id, tx string) (again bool, err error) {
+// resend sets a transfer to be sent again by the next settle run, for kind
+// "refund" or "payout": one that failed on chain, or one that can no longer land
+// because the transaction by took its nonce. It names the transfer, so a click
+// that comes twice or late counts once. again is true when it was set already.
+func (b *Billing) resend(kind, id, tx, by string) (again bool, err error) {
 	dir := filepath.Dir(b.path)
 	unlock, err := lockJournal(dir)
 	if err != nil {
@@ -284,15 +284,87 @@ func (b *Billing) resend(kind, id, tx string) (again bool, err error) {
 	default:
 		return false, fmt.Errorf("%s %s is %s: it cannot be sent again", kind, id, e.Stage)
 	}
-	if err := failedOnChain(b.rpc, b.chainNamed(e.Chain), e.Tx); err != nil {
-		return false, fmt.Errorf("%s %s may still have paid: %v", kind, id, err)
+	evidence, err := b.gone(j, e, by)
+	if err != nil {
+		return false, fmt.Errorf("%s %s may still have paid, or may still land: %v", kind, id, err)
 	}
+	e.Evidence = evidence
 	e.Stage, e.At = "failed", time.Now().UTC() // what settle sends (again)
 	if err := appendJournal(dir, e); err != nil {
 		return false, err
 	}
-	logger.Warn("a transfer that failed on chain will be sent again", "kind", kind)
+	logger.Warn("a transfer that moved no money will be sent again", "kind", kind)
 	return false, nil
+}
+
+// resent: a person had this refund's dropped transfer sent again.
+func resent(data, id string) (bool, error) {
+	b, err := os.ReadFile(journalPath(data))
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		var e journalEntry
+		if json.Unmarshal([]byte(line), &e) == nil && e.Kind == "refund" && e.ID == id && e.Stage == "failed" && e.Evidence != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// gone: settle's transfer e moved no money and never will. It failed on chain
+// (no evidence needed, the chain keeps it), or the transaction by took its nonce.
+// The caller holds lockJournal.
+func (b *Billing) gone(j map[string]journalEntry, e journalEntry, by string) (evidence string, err error) {
+	c := b.chainNamed(e.Chain)
+	if err := failedOnChain(b.rpc, c, e.Tx); err == nil || by == "" {
+		return "", err
+	}
+	same, evidence, err := replacedBy(b.rpc, c, e, by)
+	if err != nil || !same {
+		return evidence, err
+	}
+	// It went to the same address. Only when it is on record as having paid
+	// another debt there, and did pay exactly that one, was it not for this.
+	other := ""
+	l, err := loadLedger(filepath.Join(filepath.Dir(b.path), "payouts-ledger.json"))
+	if err != nil {
+		return "", err
+	}
+	done := l.txs() // a payout confirmed late is in the ledger, its line stays "broadcast"
+	for k, o := range j {
+		if k == e.Kind+":"+e.ID || !strings.EqualFold(o.Tx, by) {
+			continue
+		}
+		if other != "" {
+			return "", fmt.Errorf("%s is on record for more than one payment", by)
+		}
+		other = k
+		if o.Kind == "refund" { // its journal lines do not say the currency
+			b.mu.Lock()
+			known := false
+			for _, rf := range b.st.Refunds {
+				if rf.ID == o.ID && strings.EqualFold(rf.PaidTx, by) {
+					o.Currency, known = rf.Currency, true
+				}
+			}
+			b.mu.Unlock()
+			if !known {
+				return "", fmt.Errorf("%s is not marked paid by %s yet", k, by)
+			}
+		}
+		paid := o.Stage == "sent" || o.Kind == "payout" && o.Stage == "broadcast" && done[strings.ToLower(by)]
+		if !paid || o.Chain != e.Chain || !strings.EqualFold(o.To, e.To) {
+			return "", fmt.Errorf("%s is on record for %s, which is not confirmed as paid to this address", by, k)
+		}
+		if err := paysFor(b.rpc, c, by, o, true); err != nil {
+			return "", fmt.Errorf("%s is on record for %s: %v", by, k, err)
+		}
+	}
+	if other == "" {
+		return "", fmt.Errorf("%s went to the same address and is on record for nothing else. If it was this payment with a higher fee, record it as paid by that transaction", by)
+	}
+	return evidence + ", for " + other, nil
 }
 
 // txs: every transaction in the ledger, lowercase.
@@ -353,12 +425,15 @@ func (b *Billing) failedRoutes(mux *http.ServeMux) {
 				http.Error(w, "Content-Type: application/json", 415)
 				return
 			}
-			var req struct{ ID, Tx string }
+			var req struct {
+				ID, Tx string
+				By     string `json:"replaced_by"`
+			}
 			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req) != nil || req.ID == "" || req.Tx == "" {
-				http.Error(w, `send {"id": "...", "tx": "0x..."}, the transfer that failed`, 400)
+				http.Error(w, `send {"id": "...", "tx": "0x..."}, the transfer that failed; one that was dropped needs "replaced_by": "0x...", the transaction that took its nonce`, 400)
 				return
 			}
-			again, err := b.resend(kind, req.ID, req.Tx)
+			again, err := b.resend(kind, req.ID, req.Tx, strings.TrimSpace(req.By))
 			switch {
 			case err != nil:
 				http.Error(w, err.Error(), 409)

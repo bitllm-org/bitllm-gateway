@@ -31,6 +31,9 @@ type Work struct {
 	// Pay: on the pool's own (non pass-through) models, the spec's pay per
 	// lane when it was served, so a price change applies from then on only.
 	Pay map[string]Price `json:"pay,omitempty"`
+	// Lane: with Pay, the lane it earned by the fast bar of that moment. Lines
+	// from before have none: today's bar decides.
+	Lane string `json:"lane,omitempty"`
 	// The part of the charge paid from the buyer's ETH: gwei, and what it was
 	// worth in micro-USD then. On a pass-through model the provider is paid
 	// that ETH, and only the rest in USDC.

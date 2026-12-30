@@ -39,6 +39,7 @@ type settleCfg struct {
 	skip                                    map[string]bool                                                                // owner addresses paid to themselves: settled, not sent
 	sendFn                                  func(chain ChainCfg, addr string, units int64, eth bool) (string, bool, error) // tests replace it
 	walletFn                                func(chain ChainCfg) (usdc, gwei int64, err error)                             // tests replace it
+	signed                                  *uint64                                                                        // the nonce of the transfer onSign is told of
 	onSign                                  func(tx string) error                                                          // told the hash before a transfer goes out; an error stops it
 	stuck                                   map[string]error                                                               // chains where an earlier transfer holds up the next
 	gasFn                                   func(chain ChainCfg) (gwei float64, err error)                                 // tests replace it
@@ -146,6 +147,12 @@ type journalEntry struct {
 	Stage    string    `json:"stage"` // intent | sent
 	Tx       string    `json:"tx,omitempty"`
 	At       time.Time `json:"at"`
+	// Of a transfer that settle signed: the wallet and its nonce, by which it
+	// can be shown later that the transfer can no longer land.
+	From  string  `json:"from,omitempty"`
+	Nonce *uint64 `json:"nonce,omitempty"`
+	// Evidence: what a person's decision about the transfer was based on.
+	Evidence string `json:"evidence,omitempty"`
 }
 
 func journalPath(data string) string { return filepath.Join(data, "settle-journal.jsonl") }
@@ -199,6 +206,14 @@ func appendJournal(data string, e journalEntry) error {
 		return err
 	}
 	return f.Sync()
+}
+
+// noteBroadcast writes the line of a transfer that is about to go out.
+func (c *settleCfg) noteBroadcast(e journalEntry) error {
+	if c.signed != nil {
+		e.From, e.Nonce = c.walletAddress(), c.signed
+	}
+	return appendJournal(c.data, e)
 }
 
 // lockJournal keeps "is this refund still to be sent" and the journal line
@@ -354,6 +369,7 @@ func (c *settleCfg) send(chain ChainCfg, addr string, units int64, eth bool) (tx
 	if err != nil || !strings.HasPrefix(tx, "0x") || len(tx) != 66 {
 		return "", false, fmt.Errorf("cast keccak: %v", err) // nothing sent
 	}
+	c.signed = &nonce
 	if c.onSign != nil {
 		if err := c.onSign(tx); err != nil {
 			return "", false, fmt.Errorf("cannot note the transfer: %w", err) // nothing sent
@@ -683,7 +699,7 @@ func settleRefunds(c *settleCfg) error {
 			continue
 		}
 		c.onSign = func(tx string) error {
-			return appendJournal(c.data, journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Chain: rf.Chain, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
+			return c.noteBroadcast(journalEntry{Kind: "refund", ID: rf.ID, To: rf.Address, Units: rf.Units, Currency: rf.Currency, Chain: rf.Chain, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
 		}
 		tx, out, err := c.transfer(chain, rf.Address, rf.Units, rf.Currency == curETH)
 		if !out {
@@ -831,7 +847,7 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 			if err := c.noteOwed(id, note); err != nil {
 				return err
 			}
-			return appendJournal(c.data, journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Chain: c.chain.Name, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
+			return c.noteBroadcast(journalEntry{Kind: "payout", ID: id, To: addr, Units: units, Chain: c.chain.Name, Stage: "broadcast", Tx: tx, At: time.Now().UTC()})
 		}
 		tx, out, err := c.transfer(c.chain, addr, units, false)
 		if !out {
@@ -1035,7 +1051,7 @@ func (c *settleCfg) payETH(st Statement, to time.Time, j map[string]journalEntry
 			if err := c.noteOwed(id, note); err != nil {
 				return err
 			}
-			return appendJournal(c.data, entry("broadcast", tx))
+			return c.noteBroadcast(entry("broadcast", tx))
 		}
 		tx, out, err := c.transfer(c.chain, addr, units, true)
 		switch {

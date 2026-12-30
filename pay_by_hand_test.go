@@ -323,13 +323,13 @@ func TestByHandChecksTheTransfer(t *testing.T) {
 	e := journalEntry{To: ownrA, Units: 2_000_000, Currency: curETH}
 	ch, _ := chainByName("ethereum")
 	p.pays(71, ownrA, 2_000_000, true)
-	if err := paysFor(ownRPC(), ch, failTx(71), e); err != nil {
+	if err := paysFor(ownRPC(), ch, failTx(71), e, false); err != nil {
 		t.Error(err)
 	}
 	p.pays(72, ownrA, 1_999_999, true)
 	p.pays(73, ownrA, 2_000_000, false)
 	for _, n := range []int{72, 73, 74} {
-		if paysFor(ownRPC(), ch, failTx(n), e) == nil {
+		if paysFor(ownRPC(), ch, failTx(n), e, false) == nil {
 			t.Error(n, "counts as the payment")
 		}
 	}

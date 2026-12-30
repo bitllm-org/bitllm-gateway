@@ -83,12 +83,12 @@ Nothing is decided by hand. It follows from what can be checked:
 
 | Your model | Check | Paid |
 |---|---|---|
-| The same weights (same hash) as a model the pool already runs | spot checks: another node with the same weights scores your answers | after 14 days, if checks pass |
+| A model the pool itself runs: the same name and the same weights (same hash) | spot checks: another node with the same weights scores your answers | after 14 days, if checks pass |
 | Sealed in an attested TEE (`tee/...`) | attestation on every request | at the next weekly payout |
-| Public weights that no other node runs yet | none possible until someone does | after 30 days without a failed check |
+| Any other public weights | spot checks once another provider serves the same weights | after 30 days without a failed check |
 
-A failed spot check forfeits everything not yet paid. Once anyone else serves the same weights,
-the two of you can score each other and you move to the first row.
+A failed spot check forfeits everything not yet paid. Once another provider serves the same weights,
+the two of you can score each other; work is still paid after 30 days.
 
 Payouts: weekly, on Ethereum mainnet, to your `-pay-to` address, with a statement of the tokens you
 served (measured per request by the pool). Each job also has a receipt your node signed: compare.

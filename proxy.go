@@ -865,6 +865,9 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			wk.measure(start, m)
+			if wk.Pay != nil {
+				wk.Lane = sp.model(served).lane(wk)
+			}
 			rec.TTFTms, rec.TokS = wk.TTFTms, wk.TokS
 			g.work.Add(wk)
 			g.stats.add(served, wk.TokS, wk.TTFTms)

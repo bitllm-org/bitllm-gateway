@@ -89,49 +89,124 @@ func undoByHand(data, kind, id string) error {
 	return appendJournal(data, e)
 }
 
-// paidByHand notes the transaction that paid e. The caller holds lockJournal.
-func paidByHand(data string, rpc rpcFunc, c ChainCfg, j map[string]journalEntry, e journalEntry, tx string) error {
+// paidByHand checks that tx paid e, and gives the journal line that says so:
+// either e was registered as paid by hand, or tx took the place of settle's own
+// transfer (a person raised its fee in the wallet). The caller holds lockJournal.
+func paidByHand(data string, rpc rpcFunc, c ChainCfg, j map[string]journalEntry, e journalEntry, tx string) (journalEntry, error) {
+	e, err := checkPaidByHand(data, rpc, c, j, e, tx)
+	if err != nil {
+		return journalEntry{}, err
+	}
+	e.Stage, e.Tx, e.At = "sent", tx, time.Now().UTC()
+	return e, nil
+}
+
+func checkPaidByHand(data string, rpc rpcFunc, c ChainCfg, j map[string]journalEntry, e journalEntry, tx string) (none journalEntry, err error) {
 	hand, err := readHand(data)
 	if err != nil {
-		return err
+		return none, err
 	}
-	if !byHand(hand, e) {
-		return fmt.Errorf("not registered as paid by hand: register it before paying, so that settle does not send it too")
+	registered := byHand(hand, e)
+	if !registered && e.Stage != "broadcast" {
+		return none, fmt.Errorf("not registered as paid by hand: register it before paying, so that settle does not send it too")
 	}
 	l, err := loadLedger(filepath.Join(data, "payouts-ledger.json"))
 	if err != nil {
-		return err
+		return none, err
 	}
 	used := l.txs()[strings.ToLower(tx)]
 	for _, o := range j {
 		used = used || strings.EqualFold(o.Tx, tx)
 	}
 	if used {
-		return fmt.Errorf("%s is on record for something else", tx)
+		return none, fmt.Errorf("%s is on record for something else", tx)
+	}
+	if !registered {
+		same, evidence, err := replacedBy(rpc, c, e, tx)
+		if err != nil {
+			return none, err
+		}
+		if !same {
+			return none, fmt.Errorf("%s took the place of the transfer but did not pay this address", tx)
+		}
+		// A payment to this address that a person has under way may be what it was.
+		for k, o := range j {
+			if k != e.Kind+":"+e.ID && o.Stage == "intent" && strings.EqualFold(o.To, e.To) {
+				return none, fmt.Errorf("%s %s to the same address is under way: settle that one first", o.Kind, o.ID)
+			}
+		}
+		e.Evidence = evidence
 	}
 	if failedOnChain(rpc, c, tx) == nil {
-		return fmt.Errorf("%s failed on chain, it paid nothing", tx)
+		return none, fmt.Errorf("%s failed on chain, it paid nothing", tx)
 	}
 	if err := paidOnChain(rpc, c, tx); err != nil {
-		return fmt.Errorf("%s is not confirmed by both RPCs, try again later: %v", tx, err)
+		return none, fmt.Errorf("%s is not confirmed by both RPCs, try again later: %v", tx, err)
 	}
-	if err := paysFor(rpc, c, tx, e); err != nil {
-		return err
+	if err := paysFor(rpc, c, tx, e, !registered); err != nil {
+		return none, err
+	}
+	if !registered {
+		return e, nil
+	}
+	if k, err := standsFor(rpc, c, j, tx); err != nil {
+		return none, err
+	} else if k != "" {
+		return none, fmt.Errorf("%s took the place of settle's transfer for %s and pays exactly that: record it there, and name the transaction that paid %s %s, or undo this one if there is none", tx, k, e.Kind, e.ID)
 	}
 	at, err := minedAt(rpc, c, tx)
 	if err != nil {
-		return fmt.Errorf("cannot read when %s was mined, try again later: %v", tx, err)
+		return none, fmt.Errorf("cannot read when %s was mined, try again later: %v", tx, err)
 	}
 	if at.Before(hand["first:"+e.Kind+":"+e.ID].Add(-10 * time.Minute)) {
-		return fmt.Errorf("%s is older than the registration: it paid something else", tx)
+		return none, fmt.Errorf("%s is older than the registration: it paid something else", tx)
 	}
-	e.Stage, e.Tx, e.At = "sent", tx, time.Now().UTC()
-	return appendJournal(data, e)
+	return e, nil
 }
+
+// standsFor: the open transfer of settle whose nonce tx took and whose exact
+// amount it sends to that address, "" if none: its fee was raised, most likely.
+func standsFor(rpc rpcFunc, c ChainCfg, j map[string]journalEntry, tx string) (string, error) {
+	open := map[string]journalEntry{}
+	for k, o := range j {
+		if o.Stage == "broadcast" && o.Nonce != nil && o.Chain == c.Name {
+			open[k] = o
+		}
+	}
+	if len(open) == 0 {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	for _, url := range []string{c.RPC, c.VerifyRPC} {
+		var t struct{ Hash, From, Nonce string }
+		if err := rpc(ctx, url, "eth_getTransactionByHash", []any{tx}, &t); err != nil {
+			return "", fmt.Errorf("cannot read %s, try again later: %v", tx, err)
+		}
+		n, err := hexU(t.Nonce)
+		if err != nil || !strings.EqualFold(t.Hash, tx) {
+			return "", fmt.Errorf("cannot read the nonce of %s, try again later", tx)
+		}
+		for k, o := range open {
+			if *o.Nonce != n || !strings.EqualFold(o.From, t.From) {
+				continue
+			}
+			if err := paysFor(rpc, c, tx, o, true); err == nil {
+				return k, nil
+			} else if !errors.Is(err, errPaysOther) {
+				return "", err // not known
+			}
+		}
+	}
+	return "", nil
+}
+
+var errPaysOther = errors.New("does not send the amount to the address this is for (in one plain transfer, the right currency and chain)")
 
 // paysFor: the transaction itself sends e's amount to e's address, as a plain
 // ETH transfer or a transfer of the chain's USDC. The caller knows it succeeded.
-func paysFor(rpc rpcFunc, c ChainCfg, tx string, e journalEntry) error {
+// exact: not more either, as when only the fee of settle's transfer was raised.
+func paysFor(rpc rpcFunc, c ChainCfg, tx string, e journalEntry, exact bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	got := new(big.Int)
@@ -143,13 +218,22 @@ func paysFor(rpc rpcFunc, c ChainCfg, tx string, e journalEntry) error {
 			if err := rpc(ctx, url, "eth_getTransactionByHash", []any{tx}, &t); err != nil {
 				return fmt.Errorf("cannot read %s, try again later: %v", tx, err)
 			}
+			if !strings.EqualFold(t.Hash, tx) {
+				return fmt.Errorf("an RPC does not show %s, try again later", tx)
+			}
 			if strings.EqualFold(t.To, e.To) {
 				got.Div(hexBig(t.Value), big.NewInt(1e9))
 			}
 		} else {
-			var rc struct{ Logs []logEntry }
+			var rc struct {
+				TransactionHash string
+				Logs            []logEntry
+			}
 			if err := rpc(ctx, url, "eth_getTransactionReceipt", []any{tx}, &rc); err != nil {
 				return fmt.Errorf("cannot read %s, try again later: %v", tx, err)
+			}
+			if !strings.EqualFold(rc.TransactionHash, tx) {
+				return fmt.Errorf("an RPC has no receipt of %s, try again later", tx)
 			}
 			topic := "0x000000000000000000000000" + strings.ToLower(strings.TrimPrefix(e.To, "0x"))
 			for _, l := range rc.Logs {
@@ -158,8 +242,8 @@ func paysFor(rpc rpcFunc, c ChainCfg, tx string, e journalEntry) error {
 				}
 			}
 		}
-		if got.Cmp(want) < 0 {
-			return fmt.Errorf("%s does not send the amount to the address this is for (in one plain transfer, the right currency and chain)", tx)
+		if d := got.Cmp(want); d < 0 || exact && d != 0 {
+			return fmt.Errorf("%s %w", tx, errPaysOther)
 		}
 	}
 	return nil
@@ -342,7 +426,27 @@ func (c *settleCfg) payoutPaid(id, tx string) error {
 	if !ok {
 		return fmt.Errorf("no payout %s", id)
 	}
-	if err := paidByHand(c.data, ownRPC(), ch, j, e, tx); err != nil {
+	paid, err := paidByHand(c.data, ownRPC(), ch, j, e, tx)
+	if err != nil {
+		return err
+	}
+	if e.Stage == "broadcast" { // the note names the transfer that was replaced
+		owed, err := readOwed(c.data)
+		if err != nil {
+			return err
+		}
+		o, ok := noted(owed, e)
+		if !ok {
+			if o, ok = noted(owed, paid); !ok { // cut short last time
+				return fmt.Errorf("payout %s does not say whose work it was for", id)
+			}
+		}
+		o.Tx = tx
+		if err := c.noteOwed(id, o); err != nil {
+			return err
+		}
+	}
+	if err := appendJournal(c.data, paid); err != nil {
 		return err
 	}
 	return c.recordPayouts()

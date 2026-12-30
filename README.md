@@ -203,7 +203,7 @@ provider (time to first token and tokens per second, for streams). It has the ke
 prints what each provider is owed for all unsettled work before `-to` (default today). `payouts-ledger.json`
 has how far each provider and model is paid, so no work is
 paid twice and held work comes back in a later statement. **Never pay by hand what is not registered**: settle
-could be paying it too. What is registered settle leaves alone, and `-paid` needs both RPCs to confirm the
+could be paying it too. No answer to an undo or a registration (the gateway stopped): do not pay, look at the lists first. What is registered settle leaves alone, and `-paid` needs both RPCs to confirm the
 transaction and that it sends the amount to the address in one plain transfer. Give `-hand` the same `-data`, `-spec` and `-node` as settle, and one transaction per payout. `pool.example.json` shows the spec: the pool's standard models
 (weights hash, quant, engine family: MLX 4-bit and NVFP4 of the same weights are separate entries),
 pay per million tokens in the fast and economy lane, and the fast bar (max time to first token, min
@@ -433,6 +433,13 @@ A run waits ten minutes at most for a transfer to be mined. The next one goes ou
 wallet's earlier transfers mined or gone, so a stuck one delays the rest on its chain but is never doubled; a
 person is told once when nothing could be sent there for an hour. To free it, send 0 ETH from the wallet to itself
 with the stuck transfer's nonce and a higher fee; the stuck payment itself stays held.
+A transfer that was dropped, and whose nonce another transaction of the wallet has used, can no longer land. A person can
+have it sent again by naming that transaction: `POST /admin/refunds/retry` or `/admin/payouts/retry
+{"id","tx","replaced_by"}` (the lists below show the transfer's nonce). It is refused unless both RPCs show the other transaction with
+that nonce and final, and no receipt of the transfer. A refund can be cancelled instead on the same proof, `POST /admin/refunds/cancel
+{"id","replaced_by"}`: one or the other, never both. If the other transaction went to the same address, both are refused, unless it is on
+record as having paid exactly another refund or payout there. If it was this payment with a higher fee, record it with `POST /admin/refunds/paid {"id","tx"}` or `payouts -paid ID -tx`, with the
+transaction that landed. The journal keeps the evidence. Transfers of a version before this have no nonce on record and stay held.
 `settle-owed.json` says whose work each open payout is for. A payout of a version before it has no such
 note: a person is told, and unpaid work from before that payout waits until a note is added by hand, under the
 payout's id from `GET /admin/payouts`: `{"who": address, "amount": its units in USD or ETH, "to": the day,

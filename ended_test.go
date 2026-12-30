@@ -248,7 +248,7 @@ func TestLeakedKeyPendingRefundIsHeld(t *testing.T) {
 	if got := b.Balance(k.ID); got != 3_000_000 {
 		t.Fatalf("balance %d after the cancel", got)
 	}
-	if err := b.CancelRefund(made[0].ID); err == nil {
+	if err := b.CancelRefund(made[0].ID, ""); err == nil {
 		t.Fatal("cancelled a refund that was sent")
 	}
 	if !refundHolds(filepath.Join(c.data, "gone.json"))(k.ID) {
@@ -285,7 +285,7 @@ func TestRefundChangedDuringSettle(t *testing.T) {
 		if err := RevokeKey(path, ids[1], whyLeaked); err != nil {
 			t.Error(err)
 		}
-		if err := b.CancelRefund(b.st.Refunds[2].ID); err != nil {
+		if err := b.CancelRefund(b.st.Refunds[2].ID, ""); err != nil {
 			t.Error(err)
 		}
 		bothConfirm(b, "0x"+strings.Repeat("ee", 20))
@@ -308,7 +308,7 @@ func TestRefundChangedDuringSettle(t *testing.T) {
 	if open[0].Held || open[0].Sending != "broadcast 0x1" || !open[1].Held {
 		t.Fatalf("%+v", open)
 	}
-	if b.CancelRefund(open[0].ID) == nil {
+	if b.CancelRefund(open[0].ID, "") == nil {
 		t.Fatal("cancelled a transfer that may land")
 	}
 }
