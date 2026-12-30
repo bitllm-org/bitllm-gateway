@@ -794,7 +794,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// reverse proxy aborts the handler with a panic, and whatever was
 	// generated until then must still be counted, charged and logged.
 	defer func() {
-		defer func() { g.unreserve(k.ID, ip, reserved) }() // once the tokens are counted as used
+		defer func() { g.unreserve(k.ID, ip, reserved) }() // unless they were counted as used
 		defer g.billing.Release(k.ID, held)                // after the charge below
 		if r.Context().Err() != nil {
 			rec.Canceled = true
@@ -836,9 +836,15 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 			free = 0 // a fallback to a partner's model is never free
 		}
 		g.usage.Add(k.ID, in, out)
+		// From reserved to used in one step: a parallel request must not see
+		// them as both.
+		g.mu.Lock()
 		g.ipUsage.Add(freeKey(k.ID), free, 0) // paid tokens use up no free ones
 		g.ipUsage.Add(ip, free, 0)
 		g.free.add(time.Now(), free)
+		g.unreserveLocked(k.ID, ip, reserved)
+		reserved = 0
+		g.mu.Unlock()
 		price := g.sellPriceIn(sp, served)
 		charged, ethGwei, ethMicros := g.chargePaid(k.ID, price, free, in, m.cached, out, held) // never past what it held
 		rec.In, rec.Out, rec.Estimated, rec.Provider = in, out, estimated, provider
@@ -1204,6 +1210,10 @@ const poolResv = "\x00pool"
 func (g *Gateway) unreserve(key, ip string, n int64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.unreserveLocked(key, ip, n)
+}
+
+func (g *Gateway) unreserveLocked(key, ip string, n int64) {
 	for _, id := range []string{key, ip, poolResv} {
 		if g.resv[id] -= n; g.resv[id] <= 0 {
 			delete(g.resv, id)

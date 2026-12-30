@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -197,7 +198,8 @@ func (b *Billing) explained(ctx context.Context, rpc string, txs []ethTx, withdr
 }
 
 func (b *Billing) ethConfirmed(ctx context.Context, c ChainCfg, t ethTx) bool {
-	if c.VerifyRPC == "" {
+	url := cmp.Or(c.VerifyRPC, c.RPC) // with one RPC, that one must say it succeeded
+	if c.VerifyRPC == "" && strings.HasPrefix(t.Hash, internalPrefix) {
 		return true
 	}
 	if strings.HasPrefix(t.Hash, internalPrefix) { // the second RPC must show the same balances
@@ -234,14 +236,14 @@ func (b *Billing) ethConfirmed(ctx context.Context, c ChainCfg, t ethTx) bool {
 		BlockNumber string `json:"blockNumber"`
 	}
 	var tx ethTx
-	if b.rpc(ctx, c.VerifyRPC, "eth_getTransactionReceipt", []any{t.Hash}, &rcpt) != nil || rcpt.Status != "0x1" ||
-		b.rpc(ctx, c.VerifyRPC, "eth_getTransactionByHash", []any{t.Hash}, &tx) != nil {
+	if b.rpc(ctx, url, "eth_getTransactionReceipt", []any{t.Hash}, &rcpt) != nil || rcpt.Status != "0x1" ||
+		b.rpc(ctx, url, "eth_getTransactionByHash", []any{t.Hash}, &tx) != nil {
 		return false
 	}
 	blk, e1 := hexU(rcpt.BlockNumber)
 	want, e2 := hexU(t.BlockNumber)
 	var headHex string
-	if e1 != nil || e2 != nil || blk != want || b.rpc(ctx, c.VerifyRPC, "eth_blockNumber", []any{}, &headHex) != nil {
+	if e1 != nil || e2 != nil || blk != want || b.rpc(ctx, url, "eth_blockNumber", []any{}, &headHex) != nil {
 		return false
 	}
 	head, err := hexU(headHex)
@@ -433,8 +435,8 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 			}
 			if now.Sub(since) > pendingLimit(w.wasOK) {
 				b.st.Seen[id], b.st.SeenBlock[id] = true, blk
-				b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Currency: curETH, Tx: r.t.Hash, From: "unconfirmed by " + c.VerifyRPC, Units: gwei.Int64(), At: now})
-				logger.Warn("ETH transfer never confirmed by the second RPC", "tx", r.t.Hash)
+				b.st.Unmatched = append(b.st.Unmatched, Unmatched{Chain: c.Name, Currency: curETH, Tx: r.t.Hash, From: "unconfirmed by " + cmp.Or(c.VerifyRPC, c.RPC), Units: gwei.Int64(), At: now})
+				logger.Warn("ETH transfer never confirmed", "tx", r.t.Hash)
 			} else {
 				b.st.Pending = append(b.st.Pending, pendingLog{Chain: name, Log: r.t.asLog(), Since: since, Confirmed: w.wasOK || w.noTime})
 			}

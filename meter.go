@@ -222,11 +222,21 @@ func (m *meter) tokens() (in, out int64, estimated bool) {
 // first such chunk marks the time to first token. The role-only opening chunk
 // (OpenAI) and message_start / ping events (Anthropic) do not count.
 func carriesText(data []byte) bool {
-	for _, k := range [][]byte{[]byte(`"content":"`), []byte(`"text":"`), []byte(`"reasoning_content":"`), []byte(`"reasoning":"`), []byte(`"thinking":"`),
+	for _, k := range [][]byte{[]byte(`"content"`), []byte(`"text"`), []byte(`"reasoning_content"`), []byte(`"reasoning"`), []byte(`"thinking"`),
 		// Tool calls: OpenAI streams arguments, Anthropic partial_json.
-		[]byte(`"arguments":"`), []byte(`"partial_json":"`)} {
-		if i := bytes.Index(data, k); i >= 0 && i+len(k) < len(data) && data[i+len(k)] != '"' {
-			return true
+		[]byte(`"arguments"`), []byte(`"partial_json"`)} {
+		for rest := data; ; {
+			_, after, ok := bytes.Cut(rest, k)
+			if !ok {
+				break
+			}
+			rest = after
+			// JSON may have spaces around the colon.
+			v, ok := bytes.CutPrefix(bytes.TrimLeft(after, " \t\r\n"), []byte(":"))
+			v = bytes.TrimLeft(v, " \t\r\n")
+			if ok && len(v) > 1 && v[0] == '"' && v[1] != '"' {
+				return true
+			}
 		}
 	}
 	return false
