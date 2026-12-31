@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -1314,16 +1315,22 @@ func (b *Billing) CancelRefund(id, by string) error {
 	if err != nil {
 		return err
 	}
-	if again, err := resent(dir, id); err != nil {
+	again, earlier, err := refundSends(dir, id)
+	if err != nil {
 		return err
 	} else if again {
 		return fmt.Errorf("refund %s was set to be sent again: it can no longer be cancelled", id)
+	}
+	for _, e := range earlier { // looked at once more: none of them may have paid, or still land
+		if _, err := b.gone(j, e, cmp.Or(tookNonce(e), by)); err != nil {
+			return fmt.Errorf("refund %s: its earlier transfer %s went out or may have: it cannot be cancelled: %v", id, e.Tx, err)
+		}
 	}
 	if e, ok := j["refund:"+id]; ok && (e.Stage != "failed" || e.Tx != "") {
 		if e.Stage != "failed" && e.Stage != "broadcast" {
 			return fmt.Errorf("refund %s went out or may have (%s %s): it cannot be cancelled", id, e.Stage, e.Tx)
 		}
-		evidence, err := b.gone(j, e, by)
+		evidence, err := b.gone(j, e, cmp.Or(by, tookNonce(e)))
 		if err != nil {
 			return fmt.Errorf("refund %s went out or may have (%s %s): it cannot be cancelled: %v", id, e.Stage, e.Tx, err)
 		}

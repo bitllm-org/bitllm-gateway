@@ -384,8 +384,9 @@ func TestFailedRefundNeedsCertainty(t *testing.T) {
 	}
 }
 
-// The chain is looked at again before a refund set to be sent again is cancelled.
-func TestCancelLooksAgainAfterRetry(t *testing.T) {
+// Sending again and cancelling are one or the other: once a person chose, the
+// other is refused, also before settle has sent anything.
+func TestRetryIsNotTakenBack(t *testing.T) {
 	r := newFailRig(t)
 	r.chain(1, "0x0")
 	r.settle("-refunds")
@@ -393,17 +394,13 @@ func TestCancelLooksAgainAfterRetry(t *testing.T) {
 	if code, msg := r.post("/admin/refunds/retry", map[string]string{"id": id, "tx": failTx(1)}); code != 200 {
 		t.Fatal(code, msg)
 	}
-	r.n2.set(func() { r.n2.down = true })
-	if code, _ := r.post("/admin/refunds/cancel", map[string]string{"id": id}); code != 409 {
-		t.Fatal("cancelled without a look at the chain")
+	if code, _ := r.post("/admin/refunds/cancel", map[string]string{"id": id}); code != 409 || r.b.Balance("k1") != 0 {
+		t.Fatal("cancelled after the choice to send again")
 	}
-	r.n2.set(func() { r.n2.down = false })
-	if code, msg := r.post("/admin/refunds/cancel", map[string]string{"id": id}); code != 200 || r.b.Balance("k1") != 3_000_000 {
-		t.Fatal(code, msg, r.b.Balance("k1"))
-	}
+	r.chain(2, "0x1")
 	r.settle("-refunds")
-	if r.sent() != 1 {
-		t.Fatalf("sent %d", r.sent())
+	if r.sent() != 2 || r.b.Balance("k1") != 0 {
+		t.Fatalf("sent %d, balance %d", r.sent(), r.b.Balance("k1"))
 	}
 }
 

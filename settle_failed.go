@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -297,19 +298,58 @@ func (b *Billing) resend(kind, id, tx, by string) (again bool, err error) {
 	return false, nil
 }
 
-// resent: a person had this refund's dropped transfer sent again.
-func resent(data, id string) (bool, error) {
+// refundSends reads a refund's lines in the journal. again: a person had it sent
+// again and no new transfer is known yet; that choice is not taken back. Once
+// there is a new transfer, its own end decides. earlier: of a refund sent more
+// than once, the transfers before the one the journal ends with.
+func refundSends(data, id string) (again bool, earlier []journalEntry, err error) {
 	b, err := os.ReadFile(journalPath(data))
 	if err != nil && !os.IsNotExist(err) {
-		return false, err
+		return false, nil, err
 	}
+	var all []journalEntry // one per transaction, with all that its lines say
+	last, retried := "", false
 	for _, line := range strings.Split(string(b), "\n") {
 		var e journalEntry
-		if json.Unmarshal([]byte(line), &e) == nil && e.Kind == "refund" && e.ID == id && e.Stage == "failed" && e.Evidence != "" {
-			return true, nil
+		if json.Unmarshal([]byte(line), &e) != nil || e.Kind != "refund" || e.ID != id {
+			continue
+		}
+		if last = strings.ToLower(e.Tx); last == "" {
+			continue
+		}
+		i := slices.IndexFunc(all, func(x journalEntry) bool { return strings.EqualFold(x.Tx, e.Tx) })
+		if e.Stage == "failed" { // only a person's word that it be sent again names a transaction
+			again, retried = true, true
+		} else if e.Stage == "broadcast" && i < 0 {
+			again = false
+		}
+		if i < 0 {
+			all = append(all, e)
+			continue
+		}
+		if e.Nonce == nil {
+			e.From, e.Nonce = all[i].From, all[i].Nonce
+		}
+		if e.Evidence == "" {
+			e.Evidence = all[i].Evidence
+		}
+		all[i] = e
+	}
+	for _, e := range all {
+		if retried && !strings.EqualFold(e.Tx, last) {
+			earlier = append(earlier, e)
 		}
 	}
-	return false, nil
+	return again, earlier, nil
+}
+
+// tookNonce is the transaction that the evidence of a transfer names, or "".
+func tookNonce(e journalEntry) string {
+	by, _, _ := strings.Cut(strings.TrimPrefix(e.Evidence, "a person asked to cancel: "), " ")
+	if len(by) != 66 || !strings.HasPrefix(by, "0x") {
+		return ""
+	}
+	return by
 }
 
 // gone: settle's transfer e moved no money and never will. It failed on chain

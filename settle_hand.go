@@ -158,7 +158,11 @@ func checkPaidByHand(data string, rpc rpcFunc, c ChainCfg, j map[string]journalE
 	if err != nil {
 		return none, fmt.Errorf("cannot read when %s was mined, try again later: %v", tx, err)
 	}
-	if at.Before(hand["first:"+e.Kind+":"+e.ID].Add(-10 * time.Minute)) {
+	first := hand["first:"+e.Kind+":"+e.ID]
+	if first.IsZero() { // a registration without it: the journal has its time too
+		first = e.At
+	}
+	if at.Before(first.Add(-10 * time.Minute)) {
 		return none, fmt.Errorf("%s is older than the registration: it paid something else", tx)
 	}
 	return e, nil
@@ -249,19 +253,29 @@ func paysFor(rpc rpcFunc, c ChainCfg, tx string, e journalEntry, exact bool) err
 	return nil
 }
 
-func minedAt(rpc rpcFunc, c ChainCfg, tx string) (time.Time, error) {
+// minedAt is the earlier of the times that both RPCs give: one alone cannot
+// make a transfer look newer than it is.
+func minedAt(rpc rpcFunc, c ChainCfg, tx string) (at time.Time, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	var rc struct{ BlockNumber string }
-	if err := rpc(ctx, c.RPC, "eth_getTransactionReceipt", []any{tx}, &rc); err != nil {
-		return time.Time{}, err
+	for _, url := range []string{c.RPC, c.VerifyRPC} {
+		var rc struct{ BlockNumber string }
+		if err := rpc(ctx, url, "eth_getTransactionReceipt", []any{tx}, &rc); err != nil {
+			return time.Time{}, err
+		}
+		var blk struct{ Timestamp string }
+		if err := rpc(ctx, url, "eth_getBlockByNumber", []any{rc.BlockNumber, false}, &blk); err != nil {
+			return time.Time{}, err
+		}
+		n, err := hexU(blk.Timestamp)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if t := time.Unix(int64(n), 0); at.IsZero() || t.Before(at) {
+			at = t
+		}
 	}
-	var blk struct{ Timestamp string }
-	if err := rpc(ctx, c.RPC, "eth_getBlockByNumber", []any{rc.BlockNumber, false}, &blk); err != nil {
-		return time.Time{}, err
-	}
-	n, err := hexU(blk.Timestamp)
-	return time.Unix(int64(n), 0), err
+	return at, nil
 }
 
 // RefundByHand registers an open refund as one a person will pay.

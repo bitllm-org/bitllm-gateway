@@ -734,6 +734,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		if full <= 0 {
 			full = 32768 // no limit asked for: a long answer
 		}
+		full = min(full, 1<<30) // as much as afford looks for
 		var want int64
 		for _, c := range cands {
 			var credit int64

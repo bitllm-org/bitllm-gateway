@@ -459,6 +459,9 @@ status 0 in the same, final block) moved no money and waits for a person, who is
 program named in `BITLLM_GW_ALERT` gets the text; without it only the log). `GET /admin/refunds` and
 `GET /admin/payouts` show it with `"failed_on_chain": true` and its transaction. Then
 `POST /admin/refunds/retry {"id","tx"}` or `POST /admin/payouts/retry {"id","tx"}` has the next settle
-run send it again, or `POST /admin/refunds/cancel {"id"}` puts a refund back on the key's balance. Each
+run send it again, or `POST /admin/refunds/cancel {"id"}` puts a refund back on the key's balance.
+Sending again and cancelling is one choice, once: after a retry a refund can be cancelled only when the new
+transfer has failed on chain as well and every earlier one still cannot land. If its key is ended as leaked in
+between, it is neither sent nor cancelled and stays held for a person to sort out by hand. Each
 looks at the chain again first, and refuses while the outcome is not certain. Without gas on a chain nothing is sent
 on it. `GET /payouts` publishes every settled statement with its transactions.
