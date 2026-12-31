@@ -1285,6 +1285,10 @@ func (b *Billing) requestRefund(key, chain, address string, byPerson bool) ([]*R
 		}
 		return nil, fmt.Errorf("nothing to refund (at least $%.2f of USDC or %s ETH not in use)", float64(minUnits)/1e6, fmtETH(minGwei))
 	}
+	if !byPerson && b.KeysPath != "" && refundHolds(b.KeysPath)(key) { // the file as it is now: the request may be older
+		b.st.Balances[key], b.st.ETH[key] = usdc, eth
+		return nil, fmt.Errorf("this key was ended: a person sends its balance to the owner")
+	}
 	b.st.Refunds = append(b.st.Refunds, out...)
 	if err := b.saveErrLocked(); err != nil {
 		// Not on disk: undo, or a crash after settle pays it would leave the
@@ -1311,6 +1315,9 @@ func (b *Billing) CancelRefund(id, by string) error {
 		return err
 	}
 	defer unlock()
+	if b.justLeaked(id) {
+		return fmt.Errorf("the key of refund %s was reported leaked a moment ago, or the key file cannot be read: try again in %d seconds", id, leakedWait/time.Second)
+	}
 	j, err := readJournal(dir)
 	if err != nil {
 		return err
@@ -1369,6 +1376,28 @@ func (b *Billing) CancelRefund(id, by string) error {
 		return nil
 	}
 	return fmt.Errorf("no refund %s", id)
+}
+
+// leakedWait: within it every part of the gateway has seen that a key was ended.
+// The key file is read again after a second, and the date in it has whole seconds.
+const leakedWait = 11 * time.Second
+
+// justLeaked: what a cancel puts on the balance could still be used with the key.
+func (b *Billing) justLeaked(id string) bool {
+	if b.KeysPath == "" {
+		return false
+	}
+	kf, err := readKeyFile(b.KeysPath)
+	if err != nil || len(kf.Keys) == 0 { // a missing file reads as one without keys
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.ContainsFunc(b.st.Refunds, func(rf *Refund) bool {
+		return rf.ID == id && slices.ContainsFunc(kf.Keys, func(k *Key) bool {
+			return k.ID == rf.Key && k.RevokedWhy == whyLeaked && time.Since(k.Revoked) < leakedWait
+		})
+	})
 }
 
 func (b *Billing) isOpen(id string) bool {

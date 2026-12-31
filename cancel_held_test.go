@@ -205,6 +205,7 @@ func TestLeakedBalanceIsFrozen(t *testing.T) {
 		t.Fatal(body)
 	}
 	f.end(whyLeaked)
+	aMinuteLater(t, b.KeysPath)
 	id := b.st.Refunds[0].ID
 	if err := b.CancelRefund(id, ""); err != nil || b.Balance(f.keyID) != 7_000_000 {
 		t.Fatal(err, b.Balance(f.keyID))

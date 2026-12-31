@@ -214,6 +214,7 @@ func TestLeakedKeyPendingRefundIsHeld(t *testing.T) {
 	if err := RevokeKey(path, k.ID, whyLeaked); err != nil {
 		t.Fatal(err)
 	}
+	aMinuteLater(t, path)
 	h := b.AdminHandler("tok", func(id string) bool { return id == k.ID })
 	admin := httptest.NewServer(h)
 	defer admin.Close()

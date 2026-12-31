@@ -99,6 +99,7 @@ type KeyStore struct {
 	byHash  map[string]*Key
 	file    os.FileInfo // what byHash was read from
 	checked time.Time
+	logged  time.Time // the last failed reload in the log
 }
 
 func OpenKeyStore(path string) (*KeyStore, error) {
@@ -161,7 +162,11 @@ func (s *KeyStore) find(token string) (*Key, bool) {
 		s.checked = now
 		if err := s.reload(false); err != nil {
 			// Keep serving the last good set rather than lock everyone out.
-			logger.Error("key file reload failed", "err", err)
+			if now.Sub(s.logged) >= time.Minute { // anybody can cause a look
+				s.logged = now
+				logger.Error("key file reload failed", "err", err)
+			}
+			s.checked = time.Time{} // look again next time: what it says now may be old
 		}
 	}
 	k, ok := s.byHash[hashToken(token)]

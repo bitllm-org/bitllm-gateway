@@ -486,6 +486,15 @@ func (s *statusWriter) Write(b []byte) (int, error) {
 
 func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
+func (g *Gateway) refuseSuspended(w http.ResponseWriter, r *http.Request, k *Key) bool {
+	if !time.Now().Before(k.Suspended) {
+		return false
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(int(time.Until(k.Suspended).Seconds())+1))
+	apiError(w, r, http.StatusForbidden, "auth", fmt.Sprintf("this key is suspended until %s: %s. A second time revokes it", k.Suspended.Format(time.RFC3339), k.Reason))
+	return true
+}
+
 func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	sw := &statusWriter{ResponseWriter: w}
@@ -514,9 +523,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec.KeyID = k.ID
-	if time.Now().Before(k.Suspended) {
-		w.Header().Set("Retry-After", strconv.Itoa(int(time.Until(k.Suspended).Seconds())+1))
-		apiError(w, r, http.StatusForbidden, "auth", fmt.Sprintf("this key is suspended until %s: %s. A second time revokes it", k.Suspended.Format(time.RFC3339), k.Reason))
+	if g.refuseSuspended(w, r, k) {
 		return
 	}
 	if r.Method != method {
@@ -589,7 +596,17 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if paid { // a slow upload later: the balance may have been refunded or spent
+	// A slow upload later: the key may have been ended, and another key in the
+	// other header is not it.
+	now, ok := g.authenticate(r)
+	if !ok || now.ID != k.ID {
+		g.refuseKey(w, r, "missing or invalid API key")
+		return
+	}
+	if k = now; g.refuseSuspended(w, r, k) {
+		return
+	}
+	if paid { // and the balance may have been refunded or spent
 		paid = g.billing.Balance(k.ID) > 0
 	}
 	var meta struct {

@@ -397,7 +397,7 @@ asked for (`"held": true` in `GET /admin/refunds`). `leaked` cannot be changed b
 nothing here: ask for a signature from the wallet that paid the top-up, or from the wallet or staker
 address the key was given to. Then, on the admin listener:
 
-1. `POST /admin/refunds/cancel {"id"}` for each held refund puts it back on the balance. One with
+1. `POST /admin/refunds/cancel {"id"}` for each held refund, eleven seconds after the revoke at the earliest, puts it back on the balance. One with
    `"sending"` went out or may have, so it cannot be cancelled unless its transfer failed on chain (below).
    Check its transaction (without one, the pool
    wallet's history). Only if it certainly did not pay and can no longer land, add
