@@ -534,8 +534,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	maxConc, daily := g.limits(k)
 	bal := g.billing.Balance(k.ID)
 	if bal < -maxDebt {
-		apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
-			"this key owes $%.4f from requests that ran past its free tokens; prepay in USDC or ETH to go on: POST /billing/invoice {\"usd\": 5, \"chain\": \"ethereum\", \"currency\": \"USDC\"}", float64(-bal)/1e6))
+		refuseDebt(w, r, bal)
 		return
 	}
 	paid := bal > 0
@@ -606,9 +605,12 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if k = now; g.refuseSuspended(w, r, k) {
 		return
 	}
-	if paid { // and the balance may have been refunded or spent
-		paid = g.billing.Balance(k.ID) > 0
+	bal = g.billing.Balance(k.ID) // refunded or spent meanwhile, or a payment came in
+	if bal < -maxDebt {
+		refuseDebt(w, r, bal)
+		return
 	}
+	paid = bal > 0
 	var meta struct {
 		Model     string        `json:"model"`
 		Stream    bool          `json:"stream"`
@@ -1131,6 +1133,11 @@ func dropFields(body []byte, names ...string) []byte {
 // maxDebt: a key that owes more than this (micro-USD) is refused until it
 // prepays. Debt comes only from the one request that ran past the free tokens.
 const maxDebt = 10_000
+
+func refuseDebt(w http.ResponseWriter, r *http.Request, bal int64) {
+	apiError(w, r, http.StatusPaymentRequired, "quota", fmt.Sprintf(
+		"this key owes $%.4f from requests that ran past its free tokens; prepay in USDC or ETH to go on: POST /billing/invoice {\"usd\": 5, \"chain\": \"ethereum\", \"currency\": \"USDC\"}", float64(-bal)/1e6))
+}
 
 // afford is the output limit a paid request gets at price p, at most outCap (<= 0:
 // none asked for), and the most it can then be charged: in input tokens and out

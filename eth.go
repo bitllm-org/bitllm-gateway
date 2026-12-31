@@ -250,6 +250,20 @@ func (b *Billing) ethConfirmed(ctx context.Context, c ChainCfg, t ethTx) bool {
 	return err == nil && head >= blk+c.Confirmations && strings.EqualFold(tx.To, t.To) && strings.EqualFold(tx.Value, t.Value)
 }
 
+// inChain: both RPCs have the block of tx's receipt in their chain now, so the
+// receipt is not left over from a block that was replaced.
+func (b *Billing) inChain(ctx context.Context, c ChainCfg, tx string) bool {
+	for _, url := range []string{c.RPC, c.VerifyRPC} {
+		var rc struct{ BlockHash, BlockNumber string }
+		var blk struct{ Hash string }
+		if b.rpc(ctx, url, "eth_getTransactionReceipt", []any{tx}, &rc) != nil || rc.BlockHash == "" ||
+			b.rpc(ctx, url, "eth_getBlockByNumber", []any{rc.BlockNumber, false}, &blk) != nil || !strings.EqualFold(blk.Hash, rc.BlockHash) {
+			return false
+		}
+	}
+	return true
+}
+
 type ethBlock struct {
 	Transactions []ethTx                            `json:"transactions"`
 	Withdrawals  []struct{ Address, Amount string } `json:"withdrawals"`
@@ -351,6 +365,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 	type checked struct {
 		found
 		ok     bool
+		failed bool // on chain, for good: it moved nothing
 		noTime bool // confirmed, only its block's time is not known: it waits as long as it takes
 	}
 	var res []checked
@@ -361,7 +376,8 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 			continue
 		}
 		if !b.ethConfirmed(ctx, c, f.t) {
-			res = append(res, checked{found: f})
+			failed := !strings.HasPrefix(f.t.Hash, internalPrefix) && failedOnChain(b.rpc, c, f.t.Hash) == nil && b.inChain(ctx, c, f.t.Hash)
+			res = append(res, checked{found: f, failed: failed})
 			continue
 		}
 		n, _ := hexU(f.t.BlockNumber)
@@ -369,7 +385,7 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 			times[n] = b.blockTime(ctx, c, n) // not from the block above: that RPC must not set it
 		}
 		f.at = times[n]
-		res = append(res, checked{f, !f.at.IsZero(), f.at.IsZero()})
+		res = append(res, checked{found: f, ok: !f.at.IsZero(), noTime: f.at.IsZero()})
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -423,6 +439,11 @@ func (b *Billing) scanETH(ctx context.Context, c ChainCfg) error {
 		}
 		blk, _ := hexU(r.t.BlockNumber)
 		changed = true
+		if r.failed {
+			b.st.Seen[id], b.st.SeenBlock[id] = true, blk
+			logger.Info("a failed ETH transaction to the pool paid nothing", "tx", r.t.Hash)
+			continue
+		}
 		if !r.ok {
 			w := waits[strings.ToLower(r.t.Hash)]
 			since := w.since

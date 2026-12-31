@@ -77,7 +77,12 @@ func owedKey(provider string, eth bool) string {
 
 func settledProvider(pm string) string {
 	provider, _, _ := strings.Cut(pm, "\x00")
-	return owedKey(provider, strings.HasSuffix(pm, ethSuffix))
+	return owedKey(provider, isETHPart(pm))
+}
+
+// isETHPart: pm is provider, model and ethSuffix. A model may be called eth.
+func isETHPart(pm string) bool {
+	return strings.HasSuffix(pm, ethSuffix) && strings.Count(pm, "\x00") > 1
 }
 
 // covers: the ledger entries a payout to addr settles.
@@ -200,7 +205,7 @@ func (c *settleCfg) recordPayouts() error {
 			run.PayTo[o.Who], run.Txs = o.Amount, map[string]string{o.Who: e.Tx}
 		}
 		for pm, t := range o.Settle {
-			if t.After(l.Settled[pm]) {
+			if isETHPart(pm) == strings.HasSuffix(id, ":eth") && t.After(l.Settled[pm]) {
 				l.Settled[pm] = t
 			}
 		}

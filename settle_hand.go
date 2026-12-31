@@ -131,7 +131,7 @@ func checkPaidByHand(data string, rpc rpcFunc, c ChainCfg, j map[string]journalE
 		}
 		// A payment to this address that a person has under way may be what it was.
 		for k, o := range j {
-			if k != e.Kind+":"+e.ID && o.Stage == "intent" && strings.EqualFold(o.To, e.To) {
+			if k != e.Kind+":"+e.ID && o.Stage == "intent" && (o.Chain == c.Name || o.Chain == "") && strings.EqualFold(o.To, e.To) {
 				return none, fmt.Errorf("%s %s to the same address is under way: settle that one first", o.Kind, o.ID)
 			}
 		}

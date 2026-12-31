@@ -903,7 +903,7 @@ func settlePayouts(c *settleCfg, to time.Time) error {
 		if wait[provider] || held[settledProvider(pm)] {
 			continue
 		}
-		if strings.HasSuffix(pm, ethSuffix) {
+		if isETHPart(pm) {
 			if owedETH[provider] && !paidETH[owner[provider]] {
 				continue
 			}

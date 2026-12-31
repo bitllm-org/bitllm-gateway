@@ -23,6 +23,8 @@
         "min_tok_s": 20
       },
       "free": true,
+      "net_model": "deepseek-v4.1-flash",
+      "peer": "12D3KooW...your-own-node-1",
       "brand": "BitLLM ring"
     }
   },
