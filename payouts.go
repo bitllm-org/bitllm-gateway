@@ -128,6 +128,11 @@ func LoadSpec(path string) (*PoolSpec, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseSpec(path, b)
+}
+
+// parseSpec is LoadSpec for the content b of path.
+func parseSpec(path string, b []byte) (*PoolSpec, error) {
 	var s PoolSpec
 	if err := json.Unmarshal(b, &s); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)

@@ -688,7 +688,6 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// requests cannot spend the same remainder; a free request's output
 	// limit is lowered to what is left. Past the free tokens, a key with a
 	// positive balance goes on and pays per token.
-	est := int64(len(body))/4 + 1
 	outCap := meta.MaxTokens
 	if meta.MaxCompl > 0 {
 		outCap = meta.MaxCompl
@@ -696,6 +695,7 @@ func (g *Gateway) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// One answer per request: n or best_of would multiply the output past
 	// what the request held and what its limits allow.
 	body = dropFields(body, "n", "best_of")
+	est := int64(len(body))/4 + 1 // of what is sent on
 	// Input tokens can be no more than the body's bytes, plus room for
 	// images sent by URL, which cost tokens without bytes. A paid request
 	// holds input at this bound, not at the estimate, so what it is charged
@@ -1123,11 +1123,13 @@ func dropFields(body []byte, names ...string) []byte {
 	if !changed {
 		return body
 	}
-	out, err := json.Marshal(m)
-	if err != nil {
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false) // "<" as \u003c is six bytes for one
+	if enc.Encode(m) != nil {
 		return body
 	}
-	return out
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n"))
 }
 
 // maxDebt: a key that owes more than this (micro-USD) is refused until it

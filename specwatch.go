@@ -41,7 +41,7 @@ func (g *Gateway) watchSpec(ctx context.Context, path string, every time.Duratio
 			continue
 		}
 		last = b
-		spec, err := LoadSpec(path)
+		spec, err := parseSpec(path, b) // these bytes, not a second read: the file may be changing
 		if err == nil {
 			err = spec.checkPayCap(g.defaultSell)
 		}
