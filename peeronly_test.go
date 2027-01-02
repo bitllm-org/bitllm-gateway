@@ -23,3 +23,11 @@ func TestPeerWithoutNetModelIsBound(t *testing.T) {
 		t.Errorf("listed %q, want m: its node answered", got)
 	}
 }
+
+// A tee/ model is not offered by the gateway, and is not bound either.
+func TestPeerOnlyTEEModelIsNotBound(t *testing.T) {
+	sp, err := parseSpec("pool.json", []byte(`{"models":{"tee/m":{"peer":"A","pay_usd_per_m":{"fast":{"in":0.1},"economy":{"in":0.1}}}}}`))
+	if err != nil || sp.Models["tee/m"].NetModel != "" {
+		t.Fatalf("%v %+v", err, sp)
+	}
+}

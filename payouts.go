@@ -162,7 +162,7 @@ func parseSpec(path string, b []byte) (*PoolSpec, error) {
 		}
 	}
 	for name, m := range s.Models {
-		if m.Peer != "" && m.NetModel == "" {
+		if m.Peer != "" && m.NetModel == "" && !teeModel(name) { // tee/ models are not offered here
 			m.NetModel = name // a model bound to a node, under its own name
 		}
 	}

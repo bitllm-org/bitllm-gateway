@@ -489,6 +489,9 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 			mine++
 		}
 	}
+	if mine >= maxOpenPerKey {
+		return nil, fmt.Errorf("this key has %d unpaid invoices; pay one, or each frees up 50 h after it was made", mine)
+	}
 	if b.MaxBalance > 0 && !priced && b.holdsETHLocked(key) {
 		return nil, fmt.Errorf("no current ETH price to check this key's balance cap; try again later")
 	}
@@ -507,11 +510,12 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 		}
 		// Only here, before a new invoice: a payment that arrives is always credited.
 		if have := b.valueLocked(key) + pending + back; have+worth(&Invoice{Units: base, Currency: currency}) > b.MaxBalance {
-			return nil, b.overCap(have, back)
+			least, step := int64(1e6), int64(0) // the smallest top-up, and what rounding may add to one
+			if currency == curETH {
+				least, step = max(least, gweiToMicros(minGwei, price)+1), gweiToMicros(ethStep, price)+1
+			}
+			return nil, b.overCap(have+step, have, back, least)
 		}
-	}
-	if mine >= maxOpenPerKey {
-		return nil, fmt.Errorf("this key has %d unpaid invoices; pay one, or each frees up 50 h after it was made", mine)
 	}
 	if open >= maxOpenInvoice {
 		return nil, fmt.Errorf("too many open invoices right now, try again later")
@@ -537,17 +541,18 @@ func (b *Billing) NewInvoice(key, chain string, usd float64, currency string) (*
 }
 
 // overCap tells a key that has have micro-USD in the pool, back of it in refunds
-// not sent yet, why it gets no invoice, and what it can top up now and later.
-func (b *Billing) overCap(have, back int64) error {
-	usd := func(v int64) string { return fmt.Sprintf("$%d.%02d", v/1e6, v%1e6/1e4) } // rounded down
+// not sent yet, why it gets no invoice, and what it can top up now and later: what
+// stays free above used, when that is at least the smallest top-up.
+func (b *Billing) overCap(used, have, back, least int64) error {
+	usd := func(v int64) string { v = min(v, 10000e6); return fmt.Sprintf("$%d.%02d", v/1e6, v%1e6/1e4) } // rounded down; one invoice is at most $10000
 	s := fmt.Sprintf("a key may hold at most $%d (balance plus unpaid invoices plus refunds not sent yet), so that what you could lose if this pool disappears stays small; you have $%.2f", b.MaxBalance/1e6, float64(have)/1e6)
 	if back > 0 {
-		s += fmt.Sprintf(". $%.2f of that is a refund you asked for that is not sent yet. It is sent automatically, usually within an hour (GET /billing shows when), and then no longer counts", float64(back)/1e6)
-		if room := b.MaxBalance - have + back; room >= 1e6 { // the smallest top-up is $1
+		s += fmt.Sprintf(". $%.2f of that is a refund you asked for that is not sent yet. Refunds go out every hour (later while gas is dear or if a transfer fails; GET /billing shows whether it was sent). Once sent, it no longer counts", float64(back)/1e6)
+		if room := b.MaxBalance - used + back; room >= least {
 			s += ": after that you can top up, up to " + usd(room)
 		}
 	}
-	if room := b.MaxBalance - have; room >= 1e6 {
+	if room := b.MaxBalance - used; room >= least {
 		s += ". You can top up up to " + usd(room) + " now"
 	}
 	return errors.New(s)

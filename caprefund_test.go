@@ -1,6 +1,9 @@
 package main
 
 import (
+	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +30,7 @@ func TestCapCountsRefundNotSentYet(t *testing.T) {
 	if r.StatusCode != 400 {
 		t.Fatalf("60 asked back + 60 new over the cap: %d %s", r.StatusCode, body)
 	}
-	for _, want := range []string{"at most $100", "$60.00 of that is a refund you asked for that is not sent yet", "usually within an hour", "up to $100.00", "up to $40.00 now", "GET /billing"} {
+	for _, want := range []string{"at most $100", "$60.00 of that is a refund you asked for that is not sent yet", "Refunds go out every hour", "up to $100.00", "up to $40.00 now", "GET /billing"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the answer lacks %q: %s", want, body)
 		}
@@ -108,5 +111,46 @@ func TestCapNeverStopsAPaymentOnItsWay(t *testing.T) {
 	scanOnce(t, b)
 	if b.Balance("k") != inv.Units || len(b.st.Unmatched) != 0 {
 		t.Fatalf("the payment was not credited: balance %d, unmatched %+v", b.Balance("k"), b.st.Unmatched)
+	}
+}
+
+// The amounts a refusal names are accepted, in both currencies, and with too
+// many open invoices it says that instead of naming any.
+func TestCapNamesAmountsThatWork(t *testing.T) {
+	named := regexp.MustCompile(`up to \$([0-9.]+) now`)
+	for _, cur := range []string{"", curETH} {
+		for i := range int64(400) {
+			b := ethBilling(t, "http://127.0.0.1:9")
+			b.MaxBalance = 100_000_000
+			b.SetETHPrice(1500+float64(i)*7.77, time.Now())
+			back := 1_000_000 + i*237_913
+			b.st.Refunds = []*Refund{{ID: "r", Key: "k", Units: back}}
+			_, err := b.NewInvoice("k", "ethereum", 101, cur)
+			if err == nil {
+				t.Fatal("not refused")
+			}
+			m := named.FindStringSubmatch(err.Error())
+			if m == nil {
+				if back < 98_000_000 {
+					t.Fatalf("%s $%d asked back: no amount in %v", cur, back, err)
+				}
+				continue
+			}
+			usd, _ := strconv.ParseFloat(m[1], 64)
+			if _, err := b.NewInvoice("k", "ethereum", usd, cur); err != nil {
+				t.Fatalf("%s %s named, then refused: %v", cur, m[1], err)
+			}
+		}
+	}
+	b, _ := newTestBilling(t, t.TempDir())
+	b.MaxBalance = 100_000_000
+	b.st.Refunds = []*Refund{{ID: "r", Key: "k", Units: 40_000_000}}
+	for range maxOpenPerKey {
+		if _, err := b.NewInvoice("k", "base", 5, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.NewInvoice("k", "base", 60, ""); err == nil || !strings.Contains(err.Error(), fmt.Sprint("this key has ", maxOpenPerKey, " unpaid invoices")) {
+		t.Fatalf("%d open invoices: %v", maxOpenPerKey, err)
 	}
 }
