@@ -131,7 +131,7 @@ func (g *Gateway) serveIndex(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(&b, "   smart wallets (Safe, smart accounts) and exchanges included.\n")
 		}
 		if bl.MaxBalance > 0 {
-			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small.\n", bl.MaxBalance/1e6)
+			fmt.Fprintf(&b, "   A key holds at most $%d. Money sits in the pool's wallet until used: that is trust in\n   this pool, so the cap keeps what anyone could lose small. A refund you\n   asked for counts until it is sent.\n", bl.MaxBalance/1e6)
 		}
 		fmt.Fprintf(&b, "   Unused balance back: POST %s/billing/refund {\"address\": \"0x...your wallet\", \"chain\": \"ethereum\"}.\n", base)
 		fmt.Fprintf(&b, "   At least $%.2f of USDC or %s ETH; the transfer's network fee is taken from it. GET %s/billing shows its progress.\n", float64(minUnits)/1e6, strings.TrimRight(fmtETH(minGwei), "0"), base)

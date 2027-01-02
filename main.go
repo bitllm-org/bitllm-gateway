@@ -118,7 +118,7 @@ func serve(args []string) error {
 	priceIn := fs.Float64("price-in", 0.015, "paid usage: USD per million input tokens")
 	priceCached := fs.Float64("price-cached", 0.004, "paid usage: USD per million input tokens served from the prefix cache")
 	priceOut := fs.Float64("price-out", 0.20, "paid usage: USD per million output tokens")
-	maxBal := fs.Float64("max-balance", 100, "most USD a key may hold (balance plus unpaid invoices); bounds what anyone can lose if the pool disappears")
+	maxBal := fs.Float64("max-balance", 100, "most USD a key may hold (balance plus unpaid invoices plus refunds not sent yet); bounds what anyone can lose if the pool disappears")
 	topupFee := fs.Float64("topup-fee", 0.01, "share of each top-up (USDC or ETH) kept by the pool as its fee (token prices pass through)")
 	freeConc := fs.Int("free-concurrent", 0, "requests on free tokens served at once, for all keys together, so they cannot crowd out buyers who pay; 0 = no limit")
 	paidConc := fs.Int("paid-concurrent", 8, "concurrent requests for a key with a positive balance")

@@ -376,8 +376,10 @@ Reports are counted per node and per address (20 a day each) and for the pool (5
 
 ### Balance cap and refunds
 
-- `-max-balance` (default $100): a key's balance plus its unpaid invoices may not pass it. Money
-  sits in the pool wallet until used, so this bounds what anyone could lose if the pool vanished.
+- `-max-balance` (default $100): a key's balance plus its unpaid invoices plus the refunds it
+  asked for that are not sent yet may not pass it. Money sits in the pool wallet until used, so this
+  bounds what anyone could lose if the pool vanished. Only a new invoice is refused, and the answer
+  says what can be topped up now and after the refund; a payment that arrives is always credited.
 - `POST /billing/refund {"address": "0x...", "chain": "ethereum"}` moves a key's unused balance (not
   held by requests in flight) into a refund to an address the buyer names: paying back to the
   address a top-up came from would often reach an exchange hot wallet. Each currency comes back as
